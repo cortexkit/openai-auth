@@ -262,6 +262,23 @@ function isDefaultConfigPath(configPath: string): boolean {
   )
 }
 
+export function explicitAccountStatePath(): string | undefined {
+  return process.env.OPENCODE_OPENAI_AUTH_STATE_FILE?.trim() || undefined
+}
+
+export function stateHomeAccountStatePath(
+  location: RuntimeLayoutLocation,
+): string {
+  return join(location.stateHomeDir, ACCOUNT_STATE_FILE_NAME)
+}
+
+/** True when the explicit override names the default file in this runtime folder. */
+export function hasStateHomeAccountStateOverride(
+  location: RuntimeLayoutLocation,
+): boolean {
+  return explicitAccountStatePath() === stateHomeAccountStatePath(location)
+}
+
 /**
  * The state file a user chose rather than the runtime folder: the
  * OPENCODE_OPENAI_AUTH_STATE_FILE override, or the file beside a custom
@@ -270,7 +287,7 @@ function isDefaultConfigPath(configPath: string): boolean {
 export function chosenAccountStatePath(
   configPath = getAccountStoragePath(),
 ): string | undefined {
-  const explicit = process.env.OPENCODE_OPENAI_AUTH_STATE_FILE?.trim()
+  const explicit = explicitAccountStatePath()
   if (explicit) return explicit
   return isDefaultConfigPath(configPath)
     ? undefined
@@ -288,7 +305,7 @@ export function customAccountConfigPath(
 }
 
 export function getAccountStatePath(configPath = getAccountStoragePath()) {
-  const explicit = process.env.OPENCODE_OPENAI_AUTH_STATE_FILE?.trim()
+  const explicit = explicitAccountStatePath()
   if (explicit) {
     if (accountPathsCollide(configPath, explicit)) {
       throw new Error(

@@ -21,6 +21,7 @@ import { flushForTest, setLogLevel } from '../logger'
 import {
   ACTIVE_ROUTING_MAX_AGE_MS,
   type AccountQuota,
+  accountServesOnCredits,
   clearSidebarStickyAssignment,
   computeQuotaPacing,
   DEFAULT_SIDEBAR_STATE,
@@ -149,11 +150,52 @@ test('malformed sidebar quota members do not discard sibling readings from any a
     expect(getCollapsedQuotaSummary(state.main.quota).text).toContain('75%')
     expect<unknown>(state.fallbacks[0]!.quota).toStrictEqual({
       primary: { checkedAt },
+      spendControl: { reached: true },
     })
     expect<unknown>(state.vaultAccounts![0]!.quota).toStrictEqual({
       checkedAt,
       primary: { windowMinutes: 300 },
       spendControl,
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a malformed optional budget amount does not label an exhausted vault account as serving on credits', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sidebar-malformed-budget-'))
+  const file = join(dir, 'sidebar.json')
+  const now = Date.parse('2026-12-01T12:00:00Z')
+  const resetsAt = '2026-12-01T13:00:00Z'
+  try {
+    writeFileSync(
+      file,
+      JSON.stringify({
+        vaultAccounts: [
+          {
+            id: 'vault',
+            quota: {
+              primary: { usedPercent: 100, remainingPercent: 0, resetsAt },
+              credits: { hasCredits: true, unlimited: false, checkedAt: now },
+              spendControl: { reached: true, resetsAt, limit: 10, used: 'bad' },
+            },
+          },
+        ],
+      }),
+    )
+    const state = await getSidebarState(file)
+    const quota = state.vaultAccounts![0]!.quota
+    expect(
+      {
+        budgetReset: spendControlExhaustedResetAt(quota, now)?.resetsAt,
+        servingOnCredits: accountServesOnCredits(quota, now),
+      },
+      'A malformed budget amount must not erase a reached budget with a future reset',
+    ).toEqual({ budgetReset: resetsAt, servingOnCredits: false })
+    expect(quota?.spendControl).toStrictEqual({
+      reached: true,
+      resetsAt,
+      limit: 10,
     })
   } finally {
     rmSync(dir, { recursive: true, force: true })

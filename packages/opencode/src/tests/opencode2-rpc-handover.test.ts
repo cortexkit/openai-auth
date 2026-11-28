@@ -238,12 +238,15 @@ async function controlPlaneLocation() {
         locations: Map<string, unknown>
       }
     ).locations
+  const servers = () =>
+    (
+      globals[Symbol.for(RPC_SERVER_REGISTRY_KEY)] as {
+        servers: Map<string, RpcServerHandle>
+      }
+    ).servers
   cleanups.push(async () => {
-    const { servers } = globals[Symbol.for(RPC_SERVER_REGISTRY_KEY)] as {
-      servers: Map<string, RpcServerHandle>
-    }
-    await servers.get(dir)?.stop()
-    servers.delete(dir)
+    await servers().get(dir)?.stop()
+    servers().delete(dir)
     locations().delete(directory)
     rmSync(directory, { recursive: true, force: true })
   })
@@ -264,8 +267,33 @@ async function controlPlaneLocation() {
     },
     hasLocation: () => locations().has(directory),
     portFile: join(dir, `port-${process.pid}.json`),
+    rpcServer: () => servers().get(dir),
   }
 }
+
+test('OpenCode 2 removes the host command when RPC release rejects during disposal', async () => {
+  const f = await controlPlaneLocation()
+  const host = f.host()
+  const dispose = await f.install(host.ctx)
+  expect(host.commands).toHaveLength(1)
+  const server = f.rpcServer()!
+  const stop = server.stop.bind(server)
+  const failure = new Error('RPC shutdown failed')
+  const stopWithFailure = spyOn(server, 'stop').mockImplementation(async () => {
+    await stop()
+    throw failure
+  })
+  try {
+    await expect(dispose()).rejects.toBe(failure)
+    expect(stopWithFailure).toHaveBeenCalledTimes(1)
+    expect(
+      host.commands,
+      'RPC release failure must not leave /openai registered',
+    ).toHaveLength(0)
+  } finally {
+    stopWithFailure.mockRestore()
+  }
+})
 
 test('OpenCode 2 rolls back the replacement when predecessor command disposal rejects', async () => {
   const f = await controlPlaneLocation()

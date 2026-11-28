@@ -61,6 +61,10 @@ import {
 } from '../core/runtime-layout'
 import { acquireOpenCodeVault } from '../core/shared-vault'
 import { processHeartbeatDir } from '../core/version-fence'
+import {
+  CodexSessionStore,
+  opencode2CodexSessionsPath,
+} from '../v2/codex-sessions'
 import type { LayoutPhaseMessage } from './fixtures/runtime-layout-process'
 import { restoreEnv, unsetEnv } from './setup-env'
 
@@ -1479,6 +1483,20 @@ describe('paths the move must not touch', () => {
     )
   })
 
+  it('a differently named state file inside the destination keeps the legacy layout even with a marker', async () => {
+    const files = oldLayout()
+    seed(configDir(), files)
+    expect(await prepare()).toBe('state-home')
+    resetProcess()
+    const chosen = join(runtimeDir(), 'custom-state.json')
+    writePrivate(chosen, '{"chosen":true}\n')
+    process.env.OPENCODE_OPENAI_AUTH_STATE_FILE = chosen
+    expect(await prepare()).toBe('legacy')
+    expect(getAccountPaths().statePath).toBe(chosen)
+    expect(readFileSync(chosen, 'utf8')).toBe('{"chosen":true}\n')
+    expect(present(runtimeDir(), files)).toEqual(files)
+  })
+
   it('an explicit state file inside the destination is never overwritten or deleted', async () => {
     seed(configDir(), oldLayout())
     const destination = join(runtimeDir(), 'openai-auth-state.json')
@@ -1690,6 +1708,45 @@ describe('an approved vault enrollment and older versions', () => {
       expect(present(runtimeDir(), files)).toEqual(files)
     },
   )
+
+  it('keeps migrated OpenCode 2 sessions when following the kept-vault recovery', async () => {
+    seed(configDir(), oldLayout('recovery'))
+    expect(await prepare()).toBe('state-home')
+    expect(marker()?.oldFilesRemoved).toBe(true)
+    const sessionsPath = join(
+      runtimeDir(),
+      'openai-auth-sessions-opencode2.json',
+    )
+    const newStatePath = join(runtimeDir(), 'openai-auth-state.json')
+
+    process.env.OPENCODE_OPENAI_AUTH_STATE_FILE = join(
+      configDir(),
+      'openai-auth-state.json',
+    )
+    resetProcess()
+    const refusal = await prepare().catch((error: unknown) => error)
+    expect(refusal).toMatchObject({ errorClass: 'tokenless-vault-override' })
+    if (!(refusal instanceof Error))
+      throw new Error('Expected a layout refusal')
+    expect(refusal.message).toContain(`point it at ${newStatePath}`)
+
+    process.env.OPENCODE_OPENAI_AUTH_STATE_FILE = newStatePath
+    resetProcess()
+    await prepare()
+    expect(getAccountPaths().statePath).toBe(newStatePath)
+    expect(await authority()).toBe('vault')
+    const sessions = new CodexSessionStore(opencode2CodexSessionsPath())
+    expect(
+      {
+        path: sessions.path,
+        threadID: sessions.sessions.get('ses_2')?.threadID,
+      },
+      'Vault recovery must keep the migrated OpenCode 2 session store',
+    ).toEqual({ path: sessionsPath, threadID: 't2-recovery' })
+    expect(getCodexSessionsPath('opencode1')).toBe(
+      join(runtimeDir(), 'openai-auth-sessions.json'),
+    )
+  })
 
   it('honours the old state path override if the state-home enrollment has no token either', async () => {
     seed(configDir(), oldLayout())

@@ -213,7 +213,13 @@ export async function installControlPlane(
     location.closed.abort()
     if (state.locations.get(directory) === location)
       state.locations.delete(directory)
-    await rpc?.release()
-    await location.registration?.dispose()
+    // Neither release depends on the other. Wait for both before reporting a
+    // failure so a rejected RPC shutdown cannot leave the command registered.
+    const [released, unregistered] = await Promise.allSettled([
+      (async () => rpc?.release())(),
+      (async () => location.registration?.dispose())(),
+    ])
+    if (released.status === 'rejected') throw released.reason
+    if (unregistered.status === 'rejected') throw unregistered.reason
   }
 }

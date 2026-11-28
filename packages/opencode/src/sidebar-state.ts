@@ -451,20 +451,31 @@ function readQuotaWindow(value: unknown): Partial<QuotaWindow> | undefined {
   }
 }
 
-function quotaSpendControl(value: unknown): boolean {
-  return (
-    quotaRecord(value) &&
-    (value.limit === undefined || quotaNumber(value.limit)) &&
-    (value.used === undefined || quotaNumber(value.used)) &&
-    (value.remaining === undefined || quotaNumber(value.remaining)) &&
-    (value.usedPercent === undefined || quotaNumber(value.usedPercent)) &&
-    (value.remainingPercent === undefined ||
-      quotaNumber(value.remainingPercent)) &&
-    typeof value.reached === 'boolean' &&
-    (value.resetsAt === undefined || typeof value.resetsAt === 'string') &&
-    (value.unit === undefined || typeof value.unit === 'string') &&
-    (value.source === undefined || typeof value.source === 'string')
+function readQuotaSpendControl(
+  value: unknown,
+): SpendControlReading | undefined {
+  if (!quotaRecord(value)) return undefined
+  const { reached, resetsAt, unit, source } = value
+  if (
+    typeof reached !== 'boolean' ||
+    (resetsAt !== undefined && typeof resetsAt !== 'string') ||
+    (unit !== undefined && typeof unit !== 'string') ||
+    (source !== undefined && typeof source !== 'string')
   )
+    return undefined
+
+  // The budget verdict does not depend on the optional amount or percentages.
+  const reading = { ...value }
+  for (const key of [
+    'limit',
+    'used',
+    'remaining',
+    'usedPercent',
+    'remainingPercent',
+  ]) {
+    if (!quotaNumber(reading[key])) delete reading[key]
+  }
+  return { ...reading, reached }
 }
 
 function quotaCredits(value: unknown): boolean {
@@ -488,7 +499,9 @@ function readAccountQuota(value: unknown): AccountQuota | null {
     else delete quota[key]
   }
   if (!quotaNumber(quota.checkedAt)) delete quota.checkedAt
-  if (!quotaSpendControl(quota.spendControl)) delete quota.spendControl
+  const spendControl = readQuotaSpendControl(quota.spendControl)
+  if (spendControl) quota.spendControl = spendControl
+  else delete quota.spendControl
   if (quota.spendControlCleared !== true) delete quota.spendControlCleared
   if (!quotaNumber(quota.resetCreditsAvailable))
     delete quota.resetCreditsAvailable

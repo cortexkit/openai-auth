@@ -21,8 +21,9 @@
 //   moves files or writes the marker. A process with OPENCODE_OPENAI_AUTH_FILE
 //   naming a custom file or with OPENCODE_OPENAI_AUTH_STATE_FILE set follows
 //   an existing marker for the files it does not override, and otherwise
-//   stays on the legacy layout. If an override names a file of the state-home
-//   folder, it stays on the legacy layout and that file is never touched.
+//   stays on the legacy layout. Overrides inside the state-home folder keep
+//   the legacy layout, except that an explicit override to the default moved
+//   state file can follow an existing marker.
 // - The move, and the fresh install's marker, wait while any other live
 //   process could still write the old files: one that runs an older version,
 //   or one on the legacy layout (its heartbeat says so, `process-heartbeat.ts`).
@@ -117,6 +118,8 @@ import {
   chosenAccountStatePath,
   customAccountConfigPath,
   decidedRuntimeLayout,
+  explicitAccountStatePath,
+  hasStateHomeAccountStateOverride,
   OPENCODE1_CODEX_SESSIONS_FILE,
   OPENCODE2_CODEX_SESSIONS_FILE,
   RUNTIME_CONFIG_DIR_NOTE_FILE,
@@ -125,6 +128,7 @@ import {
   type RuntimeLayoutLocation,
   runtimeLayoutLocation,
   setRuntimeLayout,
+  stateHomeAccountStatePath,
 } from './account-paths'
 import { recordProcessLayout } from './process-heartbeat'
 import {
@@ -477,7 +481,8 @@ async function decide(
   const stateDir = location.stateHomeDir
   const markerPath = join(stateDir, RUNTIME_LAYOUT_MARKER_FILE)
   const files = layoutFiles(location)
-  const overrides = overridePaths()
+  const customConfig = customAccountConfigPath()
+  const overrides = overridePaths(customConfig)
   const overriding = overrides.length > 0
   const overrideInDestination = overrides.some((path) =>
     insideOrSame(path, stateDir),
@@ -574,6 +579,14 @@ async function decide(
     if (!aliased) await writeOwnerNote(location, observe)
 
     if (overrideInDestination) {
+      // Without a marker, sessions may still be in the config folder. An
+      // exact state-file override can follow a validated move but not start one.
+      if (
+        marker &&
+        hasStateHomeAccountStateOverride(location) &&
+        !(customConfig && insideOrSame(customConfig, stateDir))
+      )
+        return await stateHome()
       logOnce(`${location.key}\0override`, () =>
         log.warn(
           "openai-auth keeps its runtime files in OpenCode's config folder: a path set by OPENCODE_OPENAI_AUTH_STATE_FILE or OPENCODE_OPENAI_AUTH_FILE is inside its state folder, which it never touches",
@@ -677,10 +690,9 @@ function logDeferral(
 }
 
 /** Every path an override in effect resolves to; empty without overrides. */
-function overridePaths(): string[] {
+function overridePaths(config: string | undefined): string[] {
   const state = chosenAccountStatePath()
   if (state === undefined) return []
-  const config = customAccountConfigPath()
   return [state, vaultStateDir(state), ...(config ? [config] : [])]
 }
 
@@ -1008,7 +1020,7 @@ async function takeDataLocks(
 
 function layoutFiles(location: RuntimeLayoutLocation): LayoutFiles {
   const oldState = join(location.configDir, ACCOUNT_STATE_FILE_NAME)
-  const nextState = join(location.stateHomeDir, ACCOUNT_STATE_FILE_NAME)
+  const nextState = stateHomeAccountStatePath(location)
   return {
     state: { old: oldState, next: nextState },
     vault: { old: vaultStateDir(oldState), next: vaultStateDir(nextState) },
@@ -1093,7 +1105,7 @@ async function refuseKeptVaultOverride(
   files: LayoutFiles,
   observe?: LayoutObserver,
 ): Promise<void> {
-  const override = process.env.OPENCODE_OPENAI_AUTH_STATE_FILE?.trim()
+  const override = explicitAccountStatePath()
   if (
     !override ||
     !accountPathsCollide(vaultStateDir(override), files.vault.old)
