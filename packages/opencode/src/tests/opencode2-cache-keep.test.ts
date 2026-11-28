@@ -966,57 +966,52 @@ describe('OpenCode 2 keep-warm holders', () => {
     'target replacement',
     'last release',
   ] as const) {
-    // Session deletion and replacement need common-auth 0.60.3: the manager aborts a removed target's in-flight send.
-    const check = change === 'last release' ? test : test.skip
-    check(
-      `${change} drops a background request waiting on preparation`,
-      async () => {
-        const fake = served()
-        fake.state.authority = 'vault'
-        fake.state.owned.add('V')
-        fake.state.accounts.set('ses', 'V')
-        fake.state.receiptIdentity.set('V', 'chatgpt-V')
-        const { lease, clock } = acquire(fake.location)
-        const target = { accountId: 'V', mode: 'vault' } as const
-        await lease.capture(captured('ses', target))
+    // The manager aborts a removed target's in-flight send, so a warm that is
+    // still preparing when its target goes away must never reach the provider.
+    test(`${change} drops a background request waiting on preparation`, async () => {
+      const fake = served()
+      fake.state.authority = 'vault'
+      fake.state.owned.add('V')
+      fake.state.accounts.set('ses', 'V')
+      fake.state.receiptIdentity.set('V', 'chatgpt-V')
+      const { lease, clock } = acquire(fake.location)
+      const target = { accountId: 'V', mode: 'vault' } as const
+      await lease.capture(captured('ses', target))
 
-        const preparing = Promise.withResolvers<void>()
-        const resume = Promise.withResolvers<'vault'>()
-        spyOn(fake.location.vault, 'authority').mockImplementationOnce(() => {
-          preparing.resolve()
-          return resume.promise
-        })
-        const tick = advance(lease, clock, 4 * MINUTE)
-        let release: Promise<void> | undefined
-        try {
-          const entered = await Promise.race([
-            preparing.promise.then(() => true),
-            tick.then(() => false),
-          ])
-          expect(entered).toBe(true)
-          expect(fake.state.vaultSends).toBe(0)
-          if (change === 'session deletion') {
-            lease.forget('ses')
-            expect(lease.manager.status().tracked).toBe(0)
-          } else if (change === 'target replacement') {
-            await lease.capture(
-              captured('ses', { ...target, model: 'gpt-5.6' }),
-            )
-            expect(lease.manager.status().targets).toMatchObject([
-              { sessionKey: 'ses', ttlMs: 30 * MINUTE },
-            ])
-          } else {
-            release = lease.release()
-          }
-        } finally {
-          resume.resolve('vault')
-          await tick
-          await release
-        }
-        expect(fake.sent).toHaveLength(0)
+      const preparing = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<'vault'>()
+      spyOn(fake.location.vault, 'authority').mockImplementationOnce(() => {
+        preparing.resolve()
+        return resume.promise
+      })
+      const tick = advance(lease, clock, 4 * MINUTE)
+      let release: Promise<void> | undefined
+      try {
+        const entered = await Promise.race([
+          preparing.promise.then(() => true),
+          tick.then(() => false),
+        ])
+        expect(entered).toBe(true)
         expect(fake.state.vaultSends).toBe(0)
-      },
-    )
+        if (change === 'session deletion') {
+          lease.forget('ses')
+          expect(lease.manager.status().tracked).toBe(0)
+        } else if (change === 'target replacement') {
+          await lease.capture(captured('ses', { ...target, model: 'gpt-5.6' }))
+          expect(lease.manager.status().targets).toMatchObject([
+            { sessionKey: 'ses', ttlMs: 30 * MINUTE },
+          ])
+        } else {
+          release = lease.release()
+        }
+      } finally {
+        resume.resolve('vault')
+        await tick
+        await release
+      }
+      expect(fake.sent).toHaveLength(0)
+      expect(fake.state.vaultSends).toBe(0)
+    })
   }
 
   test('the last release joins the warm in flight', async () => {
