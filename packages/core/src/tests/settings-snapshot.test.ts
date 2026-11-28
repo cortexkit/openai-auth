@@ -201,6 +201,60 @@ describe('shared settings snapshot', () => {
     ])
   })
 
+  it('applies an explicit OpenCode warm window over a malformed default', async () => {
+    const opencode = [{ start_hour: 9, end_hour: 18 }]
+    const { snapshot, handle } = await fixture({
+      cache_keep_enabled: true,
+      cache_keep_window: { default: 'bad window', opencode },
+    })
+    expect(await handle.get('cache_keep_window', { host: 'opencode' })).toEqual(
+      opencode,
+    )
+    expect(snapshot.report()).toMatchObject([
+      { keyPath: ['cache_keep_window', 'default'], reason: 'invalid-value' },
+    ])
+    const warm = cacheKeepSettings(snapshot.view())
+    expect(warm?.enabled).toBe(true)
+    expect(
+      [warm?.startHour, warm?.endHour],
+      'The malformed default must not remove the explicit OpenCode hours',
+    ).toEqual([9, 18])
+  })
+
+  it('applies quota minima from a valid level despite a malformed sibling level', async () => {
+    const minima: SnapshotValues['quota_minimum_remaining'] = [
+      { window: 'primary', floor: 30 },
+    ]
+    const { file, snapshot } = await fixture({
+      quota_minimum_remaining: { default: 'invalid', opencode: minima },
+    })
+    expect(snapshot.get('quota_minimum_remaining')).toEqual(minima)
+    expect(snapshot.report()).toMatchObject([
+      {
+        keyPath: ['quota_minimum_remaining', 'default'],
+        reason: 'invalid-value',
+      },
+    ])
+
+    const updated: SnapshotValues['quota_minimum_remaining'] = [
+      { window: 'secondary', floor: 40 },
+    ]
+    await writeFile(
+      file,
+      JSON.stringify({
+        quota_minimum_remaining: { default: updated, opencode: 'invalid' },
+      }),
+    )
+    await snapshot.refresh()
+    expect(snapshot.get('quota_minimum_remaining')).toEqual(updated)
+    expect(snapshot.report()).toMatchObject([
+      {
+        keyPath: ['quota_minimum_remaining', 'opencode'],
+        reason: 'invalid-value',
+      },
+    ])
+  })
+
   it('reads at startup, but request getters and views never call the handle', async () => {
     const diskRead = spyOn(SettingsFs, 'readFile')
     try {

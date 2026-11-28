@@ -438,6 +438,7 @@ export type CacheKeepLocalCredentialOptions =
       /** The bearer for the target's own account; a throw backs it off. */
       resolveLocal: (
         target: CacheKeepTargetView<OpenAICacheKeepMeta>,
+        signal: AbortSignal,
       ) => Promise<CacheKeepLocalAccess>
     }
 
@@ -489,6 +490,7 @@ export function createOpenAICacheKeepAdapter(
               ),
         }
         await options.verifyCredential?.(check)
+        signal.throwIfAborted()
         const capturedIdentity =
           target.meta.chatgptAccountId ?? target.meta.effectiveAccountId
         if (check.identity !== capturedIdentity) {
@@ -646,15 +648,17 @@ export function createOpenAICacheKeepAdapter(
         throw new Error(
           'local accounts are not warmed while this host is connected to the vault',
         )
+      signal.throwIfAborted()
 
       let accessToken: string
       let identity: string | undefined
       let onAuthFailure: ((status: number) => Promise<void>) | undefined
       const resolved = options.resolveLocal
-        ? await options.resolveLocal(target)
+        ? await options.resolveLocal(target, signal)
         : target.accountId && target.accountId !== 'main'
           ? await options.refreshFallback(target.accountId)
           : await options.getMainToken()
+      signal.throwIfAborted()
       if (typeof resolved === 'string') {
         accessToken = resolved
       } else {

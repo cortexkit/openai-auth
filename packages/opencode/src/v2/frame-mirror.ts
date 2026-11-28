@@ -407,10 +407,13 @@ export class FrameMirror {
 }
 
 const registryKey = Symbol.for('@cortexkit/openai-auth/opencode2-frame-mirror')
+// Bump when the retained state or capture rules change across plugin copies.
+const registryShape = 1
+type RegisteredMirror = FrameMirror & { registryShape: number }
 const processState = globalThis as typeof globalThis & {
-  [registryKey]?: Map<string, FrameMirror>
+  [registryKey]?: Map<string, RegisteredMirror>
 }
-const entries = processState[registryKey] ?? new Map<string, FrameMirror>()
+const entries = processState[registryKey] ?? new Map<string, RegisteredMirror>()
 processState[registryKey] = entries
 
 /** Shared across location reloads, independently bounded for each account store. */
@@ -420,8 +423,11 @@ export function acquireFrameMirror(paths: AccountPaths): FrameMirror {
     resolve(paths.statePath),
   ])
   let mirror = entries.get(key)
-  if (!mirror) {
-    mirror = new FrameMirror()
+  if (mirror?.registryShape !== registryShape) {
+    // Old hooks finish captures on the sockets they already own. A fresh
+    // mirror refuses deltas until it has seen a full baseline, so it cannot
+    // publish a capture reconstructed from incompatible state.
+    mirror = Object.assign(new FrameMirror(), { registryShape })
     entries.set(key, mirror)
   }
   return mirror

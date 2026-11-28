@@ -515,6 +515,84 @@ describe('OpenCode 2 frame mirror', () => {
     expect(replay(mirror)).toBeUndefined()
   })
 
+  test('an in-process upgrade applies the new replay rules to a store with a legacy mirror', async () => {
+    const registryKey = Symbol.for(
+      '@cortexkit/openai-auth/opencode2-frame-mirror',
+    )
+    const processState = globalThis as typeof globalThis & {
+      [registryKey]?: Map<string, unknown>
+    }
+    const previous = processState[registryKey]
+    const registry = previous ?? new Map<string, unknown>()
+    const root = `.frame-mirror-${randomUUID()}`
+    const paths = { configPath: `${root}/c.json`, statePath: `${root}/s.json` }
+    const key = JSON.stringify([
+      resolve(paths.configPath),
+      resolve(paths.statePath),
+    ])
+    const baseline = new FrameMirror()
+    let instructions: string | undefined
+    const legacy = {
+      setEnabled: baseline.setEnabled.bind(baseline),
+      receive: baseline.receive.bind(baseline),
+      replay: baseline.replay.bind(baseline),
+      forget: baseline.forget.bind(baseline),
+      send(sessionID: string, frame: string) {
+        const body = JSON.parse(frame)
+        // The v1.21.0 mirror keeps the initial fields on a linked request.
+        if (body.previous_response_id) body.instructions = instructions
+        else instructions = body.instructions
+        baseline.send(sessionID, JSON.stringify(body))
+      },
+    }
+    registry.set(key, legacy)
+    processState[registryKey] = registry
+    try {
+      const liveSession = randomUUID()
+      const liveResponse = randomUUID()
+      legacy.setEnabled(true)
+      legacy.send(liveSession, full([user('on the old socket')]))
+
+      const reload = '../v2/frame-mirror.ts?legacy-registry-test'
+      const upgraded: typeof import('../v2/frame-mirror') = await import(reload)
+      const mirror = upgraded.acquireFrameMirror(paths)
+      expect(acquireFrameMirror(paths)).toBe(mirror)
+      const sessionId = randomUUID()
+      const firstResponse = randomUUID()
+      const nextResponse = randomUUID()
+      mirror.setEnabled(true)
+      mirror.send(sessionId, full([user('first')], { instructions: 'before' }))
+      complete(mirror, sessionId, firstResponse)
+      expect(replay(mirror, sessionId)?.instructions).toBe('before')
+
+      mirror.send(
+        sessionId,
+        delta(firstResponse, [user('next')], { instructions: 'after' }),
+      )
+      const tracked: FrameMirrorCapture[] = []
+      complete(mirror, sessionId, nextResponse, [], (capture) =>
+        tracked.push(capture),
+      )
+      expect(
+        tracked.map(({ bodyText }) => JSON.parse(bodyText).instructions),
+        'The upgraded mirror must not publish a warm replay for changed instructions',
+      ).toEqual([])
+
+      const liveCaptures: FrameMirrorCapture[] = []
+      const track = (capture: FrameMirrorCapture) => liveCaptures.push(capture)
+      complete(baseline, liveSession, liveResponse, [], track)
+      complete(mirror, liveSession, liveResponse, [], track)
+      mirror.send(liveSession, delta(liveResponse, [user('no full baseline')]))
+      complete(mirror, liveSession, randomUUID(), [], track)
+      expect(liveCaptures.map(({ responseID }) => responseID)).toEqual([
+        liveResponse,
+      ])
+    } finally {
+      registry.delete(key)
+      if (previous === undefined) delete processState[registryKey]
+    }
+  })
+
   test('incremental bytes equal serialized payload bytes through every state transition and the exact cap boundary', () => {
     const mirror = new FrameMirror(true)
     const fields = { model: 'gpt-5.5', instructions: '密\\"' }

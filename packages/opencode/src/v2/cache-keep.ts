@@ -232,10 +232,10 @@ function createEntry(
     manager.remove(sessionKey)
     live()?.log?.debug(`cachekeep dropped target (${reason})`, { sessionKey })
   }
-  const localAccess = async (target: {
-    accountId: string | undefined
-    meta: OpenAICacheKeepMeta
-  }) => {
+  const localAccess = async (
+    target: { accountId: string | undefined; meta: OpenAICacheKeepMeta },
+    signal: AbortSignal,
+  ) => {
     // A target captured through the vault never reads a local token, even
     // when a pool row has the same id.
     if (target.meta.credentialMode !== 'local')
@@ -244,10 +244,9 @@ function createEntry(
       )
     const accountId = target.accountId ?? 'main'
     const location = need()
-    const access = await location.source.accessFor(
-      accountId,
-      await location.storage(),
-    )
+    const storage = await location.storage()
+    signal.throwIfAborted()
+    const access = await location.source.accessFor(accountId, storage)
     if (!access) throw new Error(`pool row ${accountId} has no usable token`)
     return { token: access.token, identity: access.row.identity }
   }
@@ -348,6 +347,7 @@ function createEntry(
       send: async (routeId, dispatch, options) => {
         const location = need()
         const authority = await location.vault.authority()
+        options.signal?.throwIfAborted()
         if (authority !== 'vault' && authority !== 'host') return undefined
         return location.vault.send(routeId, dispatch, options)
       },
@@ -478,11 +478,11 @@ export function acquireCacheKeep(
       )
         return
       if (input.kind !== 'primary' && input.kind !== 'generate') return
-      // Share the pending identity across locations, without keeping a
-      // tombstone for each session the host has deleted.
-      pending = captures.get(sessionID) ?? { count: 0 }
+      // Give each capture a new identity, shared across locations, so an
+      // older capture cannot publish after a newer one starts. Keep the count
+      // field for any older plugin copy that still uses the same registry.
+      pending = { count: 1 }
       captures.set(sessionID, pending)
-      pending.count++
       if (input.kind !== 'primary') {
         if (isHostWarm(await input.request.clone().text())) {
           if (released || captures.get(sessionID) !== pending) return
@@ -528,11 +528,7 @@ export function acquireCacheKeep(
         error: error instanceof Error ? error.message : String(error),
       })
     } finally {
-      if (
-        pending &&
-        --pending.count === 0 &&
-        captures.get(sessionID) === pending
-      )
+      if (pending && captures.get(sessionID) === pending)
         captures.delete(sessionID)
     }
   }

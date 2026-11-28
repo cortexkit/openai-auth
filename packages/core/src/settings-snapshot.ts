@@ -256,10 +256,22 @@ export async function createSettingsSnapshot(options: {
       readReport.some((entry) => {
         if (entry.reason !== 'invalid-value' || entry.keyPath[0] !== setting)
           return false
-        // Report invalid keep-warm hours for both hosts, but don't let one
-        // host's malformed hours block an update on the other host.
-        if (setting === 'cache_keep_window')
-          return (host === 'pi') === (entry.keyPath[1] === 'pi')
+        if (
+          setting === 'cache_keep_window' ||
+          setting === 'quota_minimum_remaining'
+        ) {
+          const level = entry.keyPath[1]
+          if (level === 'opencode' || level === 'pi') {
+            if (level !== host) return false
+          } else if (setting === 'cache_keep_window' && host === 'pi') {
+            // Pi gets keep-warm hours only from its explicit override.
+            return false
+          }
+          // The handle has already dropped the malformed level. Apply a
+          // surviving list; an empty result may be the declared fallback.
+          if (level === 'default' || level === host)
+            return next[setting].length === 0
+        }
         return true
       })
     const retain = <K extends SnapshotSetting>(setting: K) => {

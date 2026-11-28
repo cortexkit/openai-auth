@@ -550,6 +550,51 @@ describe('OpenCode 2 keep-warm capture and replay', () => {
     expect(lease.manager.status().tracked).toBe(0)
   })
 
+  test('a late primary capture does not overwrite the newer vault warm target', async () => {
+    const sessionId = randomUUID()
+    const accountId = randomUUID()
+    const fake = served(sessionId)
+    fake.state.authority = 'vault'
+    fake.state.owned.add(accountId)
+    fake.state.accounts.set(sessionId, accountId)
+    fake.state.receiptIdentity.set(accountId, `chatgpt-${accountId}`)
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<undefined>()
+    let calls = 0
+    fake.location.parentOf = async () => {
+      if (++calls !== 1) return undefined
+      entered.resolve()
+      return resume.promise
+    }
+    const primary = (content: string) =>
+      captured(sessionId, {
+        accountId,
+        mode: 'vault',
+        body: JSON.stringify({
+          model: 'gpt-5.5',
+          input: [{ role: 'user', content }],
+        }),
+      })
+    const { lease, clock } = acquire(fake.location)
+    const older = lease.capture(primary('older turn'))
+    try {
+      await entered.promise
+      await lease.capture(primary('newer turn'))
+      expect(lease.manager.status().targets).toMatchObject([
+        { sessionKey: sessionId, accountId },
+      ])
+    } finally {
+      resume.resolve(undefined)
+      await older
+    }
+    await advance(lease, clock, 4 * MINUTE)
+    expect(fake.sent).toHaveLength(1)
+    expect(
+      fake.sent[0]?.body.input,
+      'The vault warm request must replay the newer primary body',
+    ).toEqual([{ role: 'user', content: 'newer turn' }])
+  })
+
   test('a transient warm failure retries before cache expiry and then retires', async () => {
     const fake = served()
     fake.state.status = 500
@@ -915,6 +960,64 @@ describe('OpenCode 2 keep-warm holders', () => {
     await advance(lease, clock, 4 * MINUTE)
     expect(fake.sent).toHaveLength(0)
   })
+
+  for (const change of [
+    'session deletion',
+    'target replacement',
+    'last release',
+  ] as const) {
+    // Session deletion and replacement need common-auth 0.60.3: the manager aborts a removed target's in-flight send.
+    const check = change === 'last release' ? test : test.skip
+    check(
+      `${change} drops a background request waiting on preparation`,
+      async () => {
+        const fake = served()
+        fake.state.authority = 'vault'
+        fake.state.owned.add('V')
+        fake.state.accounts.set('ses', 'V')
+        fake.state.receiptIdentity.set('V', 'chatgpt-V')
+        const { lease, clock } = acquire(fake.location)
+        const target = { accountId: 'V', mode: 'vault' } as const
+        await lease.capture(captured('ses', target))
+
+        const preparing = Promise.withResolvers<void>()
+        const resume = Promise.withResolvers<'vault'>()
+        spyOn(fake.location.vault, 'authority').mockImplementationOnce(() => {
+          preparing.resolve()
+          return resume.promise
+        })
+        const tick = advance(lease, clock, 4 * MINUTE)
+        let release: Promise<void> | undefined
+        try {
+          const entered = await Promise.race([
+            preparing.promise.then(() => true),
+            tick.then(() => false),
+          ])
+          expect(entered).toBe(true)
+          expect(fake.state.vaultSends).toBe(0)
+          if (change === 'session deletion') {
+            lease.forget('ses')
+            expect(lease.manager.status().tracked).toBe(0)
+          } else if (change === 'target replacement') {
+            await lease.capture(
+              captured('ses', { ...target, model: 'gpt-5.6' }),
+            )
+            expect(lease.manager.status().targets).toMatchObject([
+              { sessionKey: 'ses', ttlMs: 30 * MINUTE },
+            ])
+          } else {
+            release = lease.release()
+          }
+        } finally {
+          resume.resolve('vault')
+          await tick
+          await release
+        }
+        expect(fake.sent).toHaveLength(0)
+        expect(fake.state.vaultSends).toBe(0)
+      },
+    )
+  }
 
   test('the last release joins the warm in flight', async () => {
     const fake = served()
