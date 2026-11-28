@@ -42,7 +42,11 @@ const receipt = {
 } as const
 
 function inspectionFixture(transport: 'http' | 'ws') {
-  const { openai, request, reportUsage } = fixture(true, 'ordered', now)
+  const { openai, request, reportUsage, routes, readRoutes } = fixture(
+    true,
+    'ordered',
+    now,
+  )
   const attempt: Attempt<OpenAIAttemptData> = {
     ...request,
     attemptId: 'inspection-test',
@@ -50,7 +54,7 @@ function inspectionFixture(transport: 'http' | 'ws') {
     transport,
     data: { kind: 'vault', routeId: 'vault:a', receipt },
   }
-  return { openai, attempt, reportUsage }
+  return { openai, attempt, reportUsage, routes, readRoutes }
 }
 
 const compact = [
@@ -214,6 +218,45 @@ test('text deltas take zero JSON parses and a vault quota frame takes one', () =
     expect(counts).toEqual({ deltas: 0, quota: 1, fallback: 1 })
   } finally {
     parse.mockRestore()
+    openai.dispose()
+  }
+})
+
+test('ordinary vault frames do not read routes but a failed frame retains its limit', () => {
+  const transport = 'http'
+  const { openai, attempt, routes, readRoutes } = inspectionFixture(transport)
+  const resetAt = now() + 60_000
+  try {
+    Object.assign(routes[0]!.quota.limits[0]!, {
+      resetsAt: new Date(resetAt).toISOString(),
+    })
+    const inspect = openai.adapter.inspectEvent!
+    const types = [
+      'response.output_item.added',
+      'response.content_part.added',
+      'response.output_item.done',
+    ]
+    readRoutes.mockClear()
+    for (let sequence_number = 0; sequence_number < 20; sequence_number++) {
+      const data = JSON.stringify({
+        type: types[sequence_number % types.length],
+        sequence_number,
+      })
+      expect(inspect({ transport, attempt, data })?.outputStarted).toBe(true)
+    }
+    const ordinaryRouteReads = readRoutes.mock.calls.length
+
+    const failure = JSON.stringify({
+      type: 'response.failed',
+      response: { failed: { rate_limit_reached_type: 'primary' } },
+    })
+    const limit = inspect({ transport, attempt, data: failure })?.limit
+    expect(limit).toMatchObject({
+      reason: 'primary',
+      windows: [{ window: 'primary', confirmed: true, resetAt }],
+    })
+    expect(ordinaryRouteReads).toBe(0)
+  } finally {
     openai.dispose()
   }
 })

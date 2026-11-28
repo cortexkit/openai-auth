@@ -444,6 +444,8 @@ export class OpenAiVault {
     })
   }
 
+  // Without a host marker, each authority check stats the enrollment files so
+  // a revoked or replaced enrollment stops serving on the next request.
   #enrollmentKey(): string {
     if (hasVaultHost()) return 'host'
     return [this.paths.tokenPath, this.paths.statePath]

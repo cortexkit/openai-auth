@@ -419,15 +419,23 @@ export interface CodexEventVerdict extends EventVerdict<CodexQuotaReading> {
   readonly limit?: OpenAILimitSignal
 }
 
+type QuotaReading = ReturnType<typeof windowsFromQuotaMap>
+type LimitReading = QuotaReading | (() => QuotaReading)
+
 function toLimit(
   signal: { window: string; resetAt?: number },
   now: number,
   status?: number,
-  reading?: ReturnType<typeof windowsFromQuotaMap>,
+  reading?: LimitReading,
 ): OpenAILimitSignal {
   return {
     reason: signal.window,
-    windows: openAiSignalWindows(signal, now, reading, now),
+    windows: openAiSignalWindows(
+      signal,
+      now,
+      typeof reading === 'function' ? reading() : reading,
+      now,
+    ),
     observedAt: now,
     ...(signal.resetAt !== undefined
       ? { resetAt: signal.resetAt, resetSource: 'provider' as const }
@@ -448,7 +456,7 @@ function toLimit(
 export function limitOfEvent(
   event: Record<string, unknown>,
   now: number,
-  reading?: ReturnType<typeof windowsFromQuotaMap>,
+  reading?: LimitReading,
 ): OpenAILimitSignal | undefined {
   // A failed envelope's own type is not the provider error code, even when
   // the envelope also carries HTTP status 429.
@@ -504,7 +512,7 @@ export function inspectCodexEvent(
 function inspectParsedCodexEvent(
   event: unknown,
   now: number,
-  reading?: ReturnType<typeof windowsFromQuotaMap>,
+  reading?: LimitReading,
 ): CodexEventVerdict | undefined {
   if (!isRecord(event)) return undefined
   const type = typeof event.type === 'string' ? event.type : undefined
@@ -525,7 +533,7 @@ function inspectParsedCodexEvent(
 function routedFrameLimit(
   event: Record<string, unknown>,
   observedAt: number,
-  reading: ReturnType<typeof windowsFromQuotaMap>,
+  reading: LimitReading,
 ): OpenAILimitSignal | undefined {
   if (event.type !== 'error' && !vaultRoutingStreamFailed(event))
     return undefined
@@ -2646,17 +2654,21 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         }
       }
       const observedAt = now()
-      const reading = quotaFor(
-        attempt.accountId,
-        attempt.data?.kind === 'vault',
-      )
-      let verdict = inspectParsedCodexEvent(event, observedAt, reading)
+      // Only a classified limit needs an account's cached quota. Both
+      // classifiers can handle the same refusal, so share the reading.
+      let reading: QuotaReading | null = null
+      const readQuota = () => {
+        if (reading === null)
+          reading = quotaFor(attempt.accountId, attempt.data?.kind === 'vault')
+        return reading
+      }
+      let verdict = inspectParsedCodexEvent(event, observedAt, readQuota)
       if (
         attempt.data?.kind === 'vault' &&
         hasVaultRoutingAccessor() &&
         isRecord(event)
       ) {
-        const limit = routedFrameLimit(event, observedAt, reading)
+        const limit = routedFrameLimit(event, observedAt, readQuota)
         if (limit) {
           verdict = { ...verdict, outputStarted: false, limit }
           if (!routingLimitsHandled?.has(attempt)) {

@@ -132,6 +132,7 @@ export function fixture(
     kind: 'oauth' as const,
     quota: quotaMap(10, now()),
   }))
+  const readRoutes = mock(() => routes)
   const refused = new Set<string>()
   const authorized: string[] = []
   const reportUsage = mock<
@@ -150,7 +151,7 @@ export function fixture(
     storage: async () => storage,
     pins,
     vault: {
-      routes: () => routes,
+      routes: readRoutes,
       identities: () => new Set(routes.map((route) => route.identity)),
       enrolled: () => vaultMode,
       authority: async () => (vaultMode ? 'vault' : 'local'),
@@ -191,6 +192,7 @@ export function fixture(
     pins,
     storage,
     routes,
+    readRoutes,
     refused,
     authorized,
     request,

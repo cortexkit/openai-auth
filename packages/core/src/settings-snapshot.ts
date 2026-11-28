@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type {
   ReportEntry,
   SettingsHandle,
@@ -26,7 +27,7 @@ export type SettingsView = AccountStorage & {
 }
 
 export interface SettingsSnapshot {
-  /** Memory only, including after disposal. Not evidence that an account store exists. */
+  /** Memory only, including after disposal. Shared preferences are frozen; supplied account state stays caller-owned. */
   view(store?: AccountStorage | null): SettingsView
   get<K extends SnapshotSetting>(name: K): SnapshotValues[K]
   report(): ReportEntry[]
@@ -122,7 +123,7 @@ function preferences(values: SnapshotValues, host: SnapshotHost): SettingsView {
       ],
     },
     waitForReset: values.wait_for_reset,
-    fallbackOn: values.fallback_on,
+    fallbackOn: [...values.fallback_on],
     refresh: {
       enabled: values.refresh_enabled,
       refreshBeforeExpiryMinutes: values.refresh_before_expiry_minutes,
@@ -196,6 +197,14 @@ function withAccountState(
       mainLastQuotaApiError: store?.quota?.mainLastQuotaApiError,
     },
   }
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    for (const child of Object.values(value)) deepFreeze(child)
+    Object.freeze(value)
+  }
+  return value
 }
 
 /** Shared authority without a snapshot uses the same protections as a failed startup read. */
@@ -292,7 +301,8 @@ export async function createSettingsSnapshot(options: {
         next.killswitch_default_secondary
     }
     values = next
-    current = preferences(next, host)
+    const nextView = withAccountState(preferences(next, host))
+    if (!isDeepStrictEqual(current, nextView)) current = deepFreeze(nextView)
     if (!disposed) for (const callback of callbacks) callback()
   }
   const refresh = () => {
@@ -311,7 +321,7 @@ export async function createSettingsSnapshot(options: {
   }
   return {
     view(store) {
-      return withAccountState(structuredClone(current), store)
+      return store ? withAccountState(current, store) : current
     },
     get(name) {
       return structuredClone(values[name])

@@ -289,6 +289,28 @@ describe('shared settings snapshot', () => {
     }
   })
 
+  it('does not clone unchanged settings for every view', async () => {
+    const { snapshot } = await fixture({ routing_mode: 'sticky-balanced' })
+    const clone = spyOn(globalThis, 'structuredClone')
+    try {
+      const first = snapshot.view()
+      const second = snapshot.view()
+      const fullClones = clone.mock.calls.filter(
+        ([value]) =>
+          value !== null &&
+          typeof value === 'object' &&
+          Object.hasOwn(value, 'routing') &&
+          Object.hasOwn(value, 'killswitch') &&
+          Object.hasOwn(value, 'cacheKeep'),
+      ).length
+      expect(first.routing?.mode).toBe('sticky-balanced')
+      expect(second.routing?.mode).toBe('sticky-balanced')
+      expect(fullClones).toBeLessThanOrEqual(1)
+    } finally {
+      clone.mockRestore()
+    }
+  })
+
   it('replaces every old preference while retaining roster, refresh and quota state', async () => {
     const { snapshot } = await fixture()
     const error = { checkedAt: 123, message: 'backoff' }
@@ -385,6 +407,10 @@ describe('shared settings snapshot', () => {
     expect(view.reset).toBe(store.reset)
     expect(view.mainAccountId).toBe('main-id')
     expect(store.routing?.mode).toBe('fallback-first')
+    expect(view.routing).toBe(snapshot.view().routing)
+    store.quota!.mainQuotaCheckedAt = 456
+    expect(snapshot.view(store).quota?.mainQuotaCheckedAt).toBe(456)
+    expect(view.quota?.mainQuotaCheckedAt).toBe(123)
   })
 
   for (const host of ['opencode', 'pi'] as const) {
@@ -470,14 +496,37 @@ describe('shared settings snapshot', () => {
     expect(view.quota?.minimumRemaining?.secondary ?? 10).toBe(10)
   })
 
-  it('returns copies of settings, diagnostics and preferences', async () => {
+  it('returns copies of settings and diagnostics and freezes shared preferences', async () => {
     const { snapshot } = await fixture({ unknown_setting: true })
     snapshot.get('fallback_on').push(500)
-    snapshot.view().routing!.mode = 'fallback-first'
     snapshot.report()[0]!.keyPath.push('changed')
+    const view = snapshot.view()
+    expect(Object.isFrozen(view)).toBe(true)
+    expect(Object.isFrozen(view.fallbackOn)).toBe(true)
+    expect(Object.isFrozen(view.killswitch!.defaults)).toBe(true)
+    expect(Reflect.set(view.routing!, 'mode', 'fallback-first')).toBe(false)
     expect(snapshot.get('fallback_on')).toEqual([401, 403, 429])
     expect(snapshot.view().routing?.mode).toBe('main-first')
     expect(snapshot.report()[0]?.keyPath).toEqual(['unknown_setting'])
+  })
+
+  it('reuses the frozen view until effective settings change', async () => {
+    const { file, snapshot } = await fixture({
+      routing_mode: 'sticky-balanced',
+    })
+    const first = snapshot.view()
+    expect(snapshot.view()).toBe(first)
+
+    await snapshot.refresh()
+    expect(snapshot.view(null)).toBe(first)
+
+    await writeFile(file, JSON.stringify({ routing_mode: 'fallback-first' }))
+    await snapshot.refresh()
+    const second = snapshot.view()
+    expect(second).not.toBe(first)
+    expect(second.routing?.mode).toBe('fallback-first')
+    expect(snapshot.view()).toBe(second)
+    expect(first.routing?.mode).toBe('sticky-balanced')
   })
 })
 
