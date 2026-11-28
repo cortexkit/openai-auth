@@ -97,6 +97,58 @@ function make(overrides: Partial<SidebarState>): SidebarState {
 // validating shape. normalizeSidebarState() must guarantee a well-formed
 // SidebarState for every possible input.
 // ---------------------------------------------------------------------------
+test.each(['windowMinutes', 'remainingPercent'])(
+  'malformed %s does not make an exhausted vault account appear active',
+  async (field) => {
+    const dir = mkdtempSync(join(tmpdir(), 'sidebar-exhausted-quota-'))
+    const file = join(dir, 'sidebar.json')
+    const now = Date.UTC(2026, 10, 28, 12)
+    const sessionId = 'quota-session'
+    const primary = {
+      usedPercent: 100,
+      remainingPercent: 0,
+      windowMinutes: 300,
+      checkedAt: now,
+      resetsAt: new Date(now + 60_000).toISOString(),
+    }
+    const snapshot = (reading: Record<string, unknown>) => ({
+      route: 'sticky-balanced',
+      activeRouting: {
+        [sessionId]: {
+          activeId: 'vault:exhausted',
+          route: 'sticky-balanced',
+          updatedAt: now,
+        },
+      },
+      vaultAccounts: [
+        {
+          id: 'vault:exhausted',
+          enabled: true,
+          quota: { primary: reading },
+        },
+        { id: 'vault:available', enabled: true, quota: null },
+      ],
+    })
+    try {
+      writeFileSync(file, JSON.stringify(snapshot(primary)))
+      const activeId = async () =>
+        resolveSessionSidebarRouting(
+          await getSidebarState(file),
+          sessionId,
+          now,
+        ).activeId
+      expect(await activeId()).toBe('vault:available')
+
+      writeFileSync(
+        file,
+        JSON.stringify(snapshot({ ...primary, [field]: 'bad' })),
+      )
+      expect(await activeId()).toBe('vault:available')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  },
+)
 
 test('malformed sidebar quota members do not discard sibling readings from any account source', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sidebar-malformed-quota-'))

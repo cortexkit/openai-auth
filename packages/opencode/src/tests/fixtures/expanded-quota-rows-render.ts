@@ -43,7 +43,8 @@ const { default: plugin } = await import(
   new URL('../../tui/entry.mjs', import.meta.url).href
 )
 const now = Date.now()
-Date.now = () => now
+let clock = now
+Date.now = () => clock
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 
@@ -515,6 +516,45 @@ try {
         `the no reading row is not muted ${at}`,
       )
     }
+  }
+  if (process.argv.includes('--stale-vault')) {
+    publish({
+      lastUpdated: now + 6,
+      route: 'sticky-balanced',
+      vaultAccounts: [
+        {
+          id: 'vault:work',
+          label: 'Work',
+          enabled: true,
+          quota: {
+            checkedAt: now,
+            primary: {
+              usedPercent: 42,
+              remainingPercent: 58,
+              windowMinutes: 300,
+              resetsAt: new Date(now + 4 * HOUR).toISOString(),
+            },
+          },
+        },
+      ],
+    })
+    await Promise.all([...polls.values()].map((refresh) => refresh()))
+    await drawAt(FULL_WIDTH)
+    const fresh = view.captureCharFrame()
+    assert.match(fresh, /5h .*58% left/)
+    assert.doesNotMatch(fresh, /\bchecked\b/)
+
+    clock += 3 * HOUR
+    await Promise.all([...polls.values()].map((refresh) => refresh()))
+    await drawAt(FULL_WIDTH)
+    assert.match(
+      contentLines()
+        .map((line) => line.trimEnd())
+        .filter(Boolean)
+        .join('\n'),
+      /\bchecked 3h ago\b/,
+      'an expanded vault reading must show its age without a new sidebar snapshot',
+    )
   }
 } finally {
   cleanup()

@@ -1,8 +1,16 @@
 import { expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { loadAccounts } from '@cortexkit/openai-auth-core/internal'
 import type { Plugin } from '@opencode/plugin/tui'
+import { type OpenCodeMenuContext, openOpenAiMenu } from '../commands'
+import { openAccountPool } from '../core/pool-accounts'
 import type { ApplyResult, OpenDialogPayload } from '../rpc/protocol'
 import { setupTui } from '../tui/v2'
 import { openControlDialog } from '../tui/v2-dialog'
+import { createControlPlaneMenu } from '../v2/menu'
+import { seedPool } from './fixtures/pool-install'
 
 test('OpenCode 2 transport stays invisible without a menu or sidebar owner', async () => {
   let slots = 0
@@ -120,6 +128,88 @@ test('OpenCode 2 native dialog retains its menu on a menu-less apply result', as
   expect(alerts).toEqual([{ title: 'OpenAI', message: 'Account added' }])
   expect(titles).toEqual(['OpenAI', 'Accounts\nCurrent accounts', 'OpenAI'])
 })
+
+test.each([[false], [true]] as const)(
+  'OpenCode 2 native cache toggles label the saved value when the setting is %s',
+  async (enabled) => {
+    const root = mkdtempSync(join(tmpdir(), 'oc2-cache-toggle-'))
+    const configPath = join(root, 'accounts.json')
+    const statePath = join(root, 'state.json')
+    try {
+      seedPool({ configFile: configPath, stateFile: statePath }, [], {
+        cacheKeep: { enabled, subagents: enabled, sustain: enabled },
+      })
+      const context: OpenCodeMenuContext = {
+        accountStoragePath: configPath,
+        accountStatePath: statePath,
+        packageVersion: 'test',
+        loadAccounts,
+        store: () => openAccountPool({ configPath, statePath }),
+        migration: async () => ({ migrated: true }),
+        cacheKeepManager: {
+          status: () => ({
+            running: false,
+            sustain: enabled,
+            tracked: 0,
+            generatedAt: 0,
+            ttlMs: 300_000,
+            leadMs: 75_000,
+            maxIdleWarmMs: 3_600_000,
+            maxSubagentIdleMs: 1_800_000,
+            targets: [],
+          }),
+          start: () => {},
+          stop: () => {},
+          remove: () => {},
+        },
+      }
+      const session = 'cache-toggle-session'
+      const menu = await createControlPlaneMenu(context).open(session)
+      const v1 = await openOpenAiMenu(context, session)
+      const current = enabled ? 'On' : 'Off'
+      const proposed = enabled ? 'Off' : 'On'
+      const cache = (payload: OpenDialogPayload) =>
+        payload.menu.sections.find((section) => section.id === 'cache')!
+      for (const actionId of ['enabled', 'subagents', 'sustain']) {
+        const label = cache(menu).actions.find(
+          (action) => action.id === actionId,
+        )!.label
+        const toggleOptions: Array<{ title: string; value: unknown }> = []
+        let step = 0
+        const dialog = {
+          async select(input: {
+            options: Array<{ title: string; value: unknown }>
+          }) {
+            step++
+            if (step === 1) return 'cache'
+            if (step === 2)
+              return input.options.find((option) => option.title === label)
+                ?.value
+            if (step === 3) toggleOptions.push(...input.options)
+            return undefined
+          },
+        } as unknown as Plugin.Context['ui']['dialog']
+        await openControlDialog(dialog, menu, async () => {
+          throw new Error('must not apply')
+        })
+
+        expect(toggleOptions).toContainEqual({
+          title: proposed,
+          value: !enabled,
+        })
+        expect(toggleOptions).toContainEqual({
+          title: `${current} (current)`,
+          value: enabled,
+        })
+        expect(
+          cache(v1).actions.find((action) => action.id === actionId)?.knobs[0],
+        ).toMatchObject({ value: !enabled })
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  },
+)
 
 for (const cancel of [false, true]) {
   test(`OpenCode 2 native menu collects typed knobs and ${cancel ? 'cancels' : 'confirms'} removal`, async () => {

@@ -105,7 +105,7 @@ export async function setupTui(
         })
 
   const poll = async () => {
-    if (disposed || inFlight || dialogOpen) return
+    if (disposed || inFlight) return
     const route = context.ui.router.current()
     if (route.type !== 'session') return
     const sessionId = route.sessionID
@@ -173,19 +173,28 @@ export async function setupTui(
           sessionId,
           Math.max(state.lastIds.get(sessionId) ?? 0, message.id),
         )
-        if (isNotifyPayload(message.payload))
+        const { payload } = message
+        if (isNotifyPayload(payload))
           context.ui.toast.show({
-            message: message.payload.notify.message,
+            message: payload.notify.message,
             sessionID: sessionId,
           })
-        else {
+        else if (!dialogOpen) {
+          // Keep draining notices while the menu is open, but don't replace
+          // it or reopen it when the user has already asked for the menu.
           dialogOpen = true
-          await openDialog(message.payload, (request) => {
-            if (disposed) throw new Error('The OpenAI dialog was closed')
-            return rpc.apply({ ...request, sessionId }, 90_000)
-          }).finally(() => {
-            dialogOpen = false
-          })
+          void (async () => {
+            try {
+              await openDialog(payload, (request) => {
+                if (disposed) throw new Error('The OpenAI dialog was closed')
+                return rpc.apply({ ...request, sessionId }, 90_000)
+              })
+            } catch (error) {
+              if (!disposed) notePollFailure(error)
+            } finally {
+              dialogOpen = false
+            }
+          })()
         }
       }
     } catch (error) {

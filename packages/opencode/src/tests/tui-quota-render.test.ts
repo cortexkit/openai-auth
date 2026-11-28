@@ -800,7 +800,7 @@ describe('collapsed sidebar frame on OpenCode 1 and OpenCode 2', () => {
 })
 
 describe('expanded sidebar frame on OpenCode 1 and OpenCode 2', () => {
-  test('quota rows fit from 42 to 16 columns and unreadable windows show a muted no reading row', async () => {
+  async function renderExpandedFixture(...args: string[]) {
     const child = Bun.spawn(
       [
         process.execPath,
@@ -808,6 +808,7 @@ describe('expanded sidebar frame on OpenCode 1 and OpenCode 2', () => {
         '--preload',
         '@opentui/solid/runtime-plugin-support',
         'src/tests/fixtures/expanded-quota-rows-render.ts',
+        ...args,
       ],
       {
         cwd: join(import.meta.dir, '..', '..'),
@@ -820,7 +821,18 @@ describe('expanded sidebar frame on OpenCode 1 and OpenCode 2', () => {
       new Response(child.stderr).text(),
       child.exited,
     ])
-    expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
+    return { exitCode, stderr, stdout }
+  }
+
+  test('quota rows fit from 42 to 16 columns and unreadable windows show a muted no reading row', async () => {
+    const { stdout, ...outcome } = await renderExpandedFixture()
+    expect(outcome).toEqual({ exitCode: 0, stderr: '' })
+    expect(stdout).toContain('expanded-quota-rows-render passed')
+  }, 30_000)
+
+  test('the expanded vault sidebar marks an unchanged reading as stale after time passes', async () => {
+    const { stdout, ...outcome } = await renderExpandedFixture('--stale-vault')
+    expect(outcome).toEqual({ exitCode: 0, stderr: '' })
     expect(stdout).toContain('expanded-quota-rows-render passed')
   }, 30_000)
 })

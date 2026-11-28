@@ -1243,10 +1243,11 @@ async function initializeOpenAIAuth(
               setCacheKeepWindow: (window) => cacheKeep.configure({ window }),
               afterWrite: () => source.load(),
               refreshSidebar: () => sidebar.publish(),
-              clearStickyRouting: async (sessionId) => {
-                const existed = pins.get(sessionId) !== undefined
+              clearStickyRouting: async (sessionId, expected) => {
+                if (expected === undefined || pins.get(sessionId) !== expected)
+                  return false
                 pins.forget(sessionId)
-                return existed
+                return true
               },
               vault,
             }),

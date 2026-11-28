@@ -112,6 +112,8 @@ export interface OpenCodeMenuContext {
   > | null
   /** Host-specific limits to show alongside the keep-warm status. */
   cacheKeepNotice?: string
+  /** The native dialog labels toggle values as current rather than preselecting them. */
+  cacheTogglesShowCurrent?: boolean
   /**
    * A one-time status line about the runtime files' location, such as old
    * files found again in OpenCode's config folder; undefined when there is
@@ -124,8 +126,12 @@ export interface OpenCodeMenuContext {
   setCacheKeepWindow?: (
     window: { startHour: number; endHour: number } | undefined,
   ) => void
-  clearStickyRouting?: (sessionId: string) => Promise<boolean>
+  clearStickyRouting?: (
+    sessionId: string,
+    expectedPin?: string,
+  ) => Promise<boolean>
   getStickyRouting?: (sessionId: string) => Promise<string | undefined>
+  sessionPinActionId?: (pin: string) => string
   resolveResetTarget?: (accountKey: string) => Promise<ResetTargetIdentity>
   refreshResetTargetQuota?: (
     accountKey: string,
@@ -261,6 +267,8 @@ function cacheSection(ctx: OpenCodeMenuContext) {
       const enabled = stored?.enabled === true
       const subagents = stored?.subagents === true
       const status = mgr.status()
+      const toggleValue = (current: boolean) =>
+        ctx.cacheTogglesShowCurrent ? current : !current
       const windowLabel = status.window
         ? hourLabel(status.window)
         : 'always (no window)'
@@ -300,7 +308,7 @@ function cacheSection(ctx: OpenCodeMenuContext) {
                 kind: 'toggle' as const,
                 id: 'enabled',
                 label: 'Keep-warm',
-                value: !enabled,
+                value: toggleValue(enabled),
               },
             ],
             run: async ({ values }: { values: Record<string, unknown> }) => {
@@ -335,7 +343,7 @@ function cacheSection(ctx: OpenCodeMenuContext) {
                 kind: 'toggle' as const,
                 id: 'subagents',
                 label: 'Subagent warming',
-                value: !subagents,
+                value: toggleValue(subagents),
               },
             ],
             run: async ({ values }: { values: Record<string, unknown> }) => {
@@ -357,7 +365,7 @@ function cacheSection(ctx: OpenCodeMenuContext) {
                 kind: 'toggle' as const,
                 id: 'sustain',
                 label: 'Sustain',
-                value: !status.sustain,
+                value: toggleValue(status.sustain),
               },
             ],
             run: async ({ values }: { values: Record<string, unknown> }) => {
@@ -675,6 +683,9 @@ export function createOpenCodeMenu(ctx: OpenCodeMenuContext) {
       sessionSection({
         ...(ctx.getStickyRouting ? { getPin: ctx.getStickyRouting } : {}),
         ...(ctx.clearStickyRouting ? { clearPin: ctx.clearStickyRouting } : {}),
+        ...(ctx.sessionPinActionId
+          ? { pinActionId: ctx.sessionPinActionId }
+          : {}),
       }),
       ...(ctx.vault
         ? [vaultSection({ vault: ctx.vault, changed: ctx.afterWrite })]

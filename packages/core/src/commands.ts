@@ -669,7 +669,9 @@ export interface SessionSectionDeps {
   /** The session's sticky pin, when sticky-balanced routing has one. */
   getPin?(sessionId: string): Promise<string | undefined>
   /** Clears the session's pin only; the account rows are not touched. */
-  clearPin?(sessionId: string): Promise<unknown>
+  clearPin?(sessionId: string, expectedPin?: string): Promise<unknown>
+  /** When present, the action names the shown pin and clearing must compare it. */
+  pinActionId?(pin: string): string
 }
 
 /** This session's sticky routing pin, and clearing it. */
@@ -681,24 +683,34 @@ export function sessionSection(deps: SessionSectionDeps): PluginExtraSection {
       const sessionId = invocation.sessionId
       if (!sessionId) return { lines: ['No current session'] }
       const pin = await deps.getPin?.(sessionId)
+      const actionId = deps.pinActionId
+        ? pin && deps.pinActionId(pin)
+        : 'clear-pin'
       return {
         lines: [pin ? `Pinned to ${pin}` : 'No sticky pin'],
-        actions: deps.clearPin
-          ? [
-              {
-                id: 'clear-pin',
-                label: "Clear this session's pin",
-                description:
-                  'The next request may still choose the same account.',
-                run: async ({ invocation: current }) => {
-                  if (!current.sessionId) return 'No current session.'
-                  await deps.clearPin?.(current.sessionId)
-                  log.info('routing session pin cleared')
-                  return "This session's pin was cleared. The next request may choose the same account if it remains the best selection."
+        actions:
+          deps.clearPin && actionId
+            ? [
+                {
+                  id: actionId,
+                  label: "Clear this session's pin",
+                  description:
+                    'The next request may still choose the same account.',
+                  run: async ({ invocation: current }) => {
+                    if (!current.sessionId) return 'No current session.'
+                    if (deps.pinActionId) {
+                      if (!(await deps.clearPin?.(current.sessionId, pin)))
+                        throw new CommandError(
+                          'pin-changed',
+                          'The session pin changed.',
+                        )
+                    } else await deps.clearPin?.(current.sessionId)
+                    log.info('routing session pin cleared')
+                    return "This session's pin was cleared. The next request may choose the same account if it remains the best selection."
+                  },
                 },
-              },
-            ]
-          : [],
+              ]
+            : [],
       }
     },
   }

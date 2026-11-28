@@ -29,6 +29,7 @@ import { setupOpenAIAuth } from '../v2/setup'
 import { acquireSessionPins } from '../v2/shared-pins'
 import {
   fakeOpenCode2Host,
+  openMenuForSession,
   poolFiles,
   type RoutingModeSeed,
   scope,
@@ -329,12 +330,14 @@ test('OpenCode 2 publisher: pin clear preserves two other sessions and subagent 
   expect(
     new Set([parent.activeId, other.activeId, subagent.activeId]).size,
   ).toBe(3)
+  const menu = await openMenuForSession(f.b, 'parent')
+  const actionId = menu.sections.find((s) => s.id === 'session')!.actions[0]!.id
   expect(
     (
       await f.b.client.apply({
         command: 'openai',
         sectionId: 'session',
-        actionId: 'clear-pin',
+        actionId,
         sessionId: 'parent',
       })
     ).ok,

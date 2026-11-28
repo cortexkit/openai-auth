@@ -427,25 +427,20 @@ function readQuotaWindow(value: unknown): Partial<QuotaWindow> | undefined {
   if (!quotaRecord(value)) return undefined
   const { checkedAt, usedPercent, remainingPercent, resetsAt, windowMinutes } =
     value
-  if (
-    (resetsAt !== undefined && typeof resetsAt !== 'string') ||
-    (windowMinutes !== undefined && !quotaNumber(windowMinutes))
-  )
-    return undefined
+  if (resetsAt !== undefined && typeof resetsAt !== 'string') return undefined
 
   // A structurally safe window can keep its label and a valid freshness stamp
   // without supplying a percentage. A corrupt stamp invalidates the figures:
   // the renderer must not make them look current using the quota-level stamp.
   const hasReading =
     quotaNumber(usedPercent) &&
-    (remainingPercent === undefined || quotaNumber(remainingPercent)) &&
     (checkedAt === undefined || quotaNumber(checkedAt))
   return {
     ...(resetsAt !== undefined ? { resetsAt } : {}),
-    ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+    ...(quotaNumber(windowMinutes) ? { windowMinutes } : {}),
     ...(quotaNumber(checkedAt) ? { checkedAt } : {}),
     ...(hasReading ? { usedPercent } : {}),
-    ...(hasReading && remainingPercent !== undefined
+    ...(hasReading && quotaNumber(remainingPercent)
       ? { remainingPercent }
       : {}),
   }

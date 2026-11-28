@@ -28,6 +28,7 @@ import {
   OpenAiVault,
   QuotaManager,
 } from '@cortexkit/openai-auth-core/internal'
+import type { Plugin } from '@opencode/plugin/tui'
 import type { Config, PluginInput } from '@opencode-ai/plugin'
 import {
   applyOpenAiMenu,
@@ -40,6 +41,8 @@ import { MAIN_REFRESH_LOCK_NAME } from '../core/host-slot'
 import { openAccountPool } from '../core/pool-accounts'
 import { CodexAuthPlugin } from '../index'
 import { setLogLevel } from '../logger'
+import { openControlDialog } from '../tui/v2-dialog'
+import { createControlPlaneMenu } from '../v2/menu'
 import { quotaMap, readJson, seedPool } from './fixtures/pool-install'
 import { FLOOR_AUTH_FILE, FLOOR_STATE_FILE } from './setup-env'
 
@@ -822,6 +825,83 @@ describe('/openai on a migrated install', () => {
     })
     expect(result.ok).toBe(true)
     expect(cleared).toEqual(['session-a'])
+  })
+
+  test('the native session dialog does not clear a replacement pin it did not show', async () => {
+    seed()
+    const pins = new Map([['session-a', 'alpha']])
+    let writes = 0
+    const server = createControlPlaneMenu(
+      context({
+        getStickyRouting: async (sessionId) => pins.get(sessionId),
+        clearStickyRouting: async (sessionId, expected) =>
+          expected !== undefined &&
+          pins.get(sessionId) === expected &&
+          pins.delete(sessionId),
+        afterWrite: () => writes++,
+      }),
+    )
+    const menu = await server.open('session-a')
+    let step = 0
+    let shown: string | undefined
+    let action: string | undefined
+    const alerts: string[] = []
+    const dialog = {
+      async select(input: {
+        title: string
+        options: Array<{ title: string; value: unknown }>
+      }) {
+        step++
+        if (step === 1) return 'session'
+        if (step === 2) {
+          shown = input.title
+          action = input.options[0]?.title
+          pins.set('session-a', 'main')
+          return input.options[0]?.value
+        }
+        return undefined
+      },
+      async alert({ message }: { message: string }) {
+        alerts.push(message)
+      },
+    } as unknown as Plugin.Context['ui']['dialog']
+    await openControlDialog(dialog, menu, (request) =>
+      server.apply({ ...request, sessionId: 'session-a' }),
+    )
+
+    expect(shown).toContain('Pinned to alpha')
+    expect(action).toMatch(/clear.*pin/i)
+    expect(pins.get('session-a')).toBe('main')
+    expect(alerts).toEqual(['The session pin changed. Pinned to main'])
+    expect(writes).toBe(0)
+
+    const request = {
+      command: 'openai',
+      sectionId: 'session',
+      sessionId: 'session-a',
+    }
+    const session = (await server.open('session-a')).menu.sections.find(
+      (s) => s.id === 'session',
+    )
+    const current = session!.actions[0]!.id
+    for (const actionId of [
+      'clear-pin',
+      `${current}=`,
+      current.replace('sticky-balanced', 'ordered'),
+    ]) {
+      const result = await server.apply({ ...request, actionId })
+      expect(result.code).toBe('pin-changed')
+      expect(
+        result.menu?.sections.find((s) => s.id === 'session')?.lines,
+      ).toEqual(['Pinned to main'])
+      expect(pins.get('session-a')).toBe('main')
+    }
+    expect(writes).toBe(0)
+
+    const result = await server.apply({ ...request, actionId: current })
+    expect(result.ok).toBe(true)
+    expect(pins.has('session-a')).toBe(false)
+    expect(writes).toBe(1)
   })
 
   test('the Vault section says this host is not connected and offers Connect', async () => {

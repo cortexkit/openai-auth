@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { adoptRpcServer } from '@cortexkit/common-auth/rpc'
 import type { Plugin } from '@opencode/plugin'
 import { createLogger } from '../logger'
@@ -35,6 +36,7 @@ type Registry = {
 const KEY = Symbol.for('cortexkit.openai-auth.v2.commands')
 const log = createLogger('v2-command')
 const RPC_HANDOVER_WAIT_MS = 5_000
+const RPC_HANDOVER_BACKOFF_MS = [100, 200]
 
 function isLocation(value: unknown): value is Location {
   if (!value || typeof value !== 'object') return false
@@ -77,14 +79,19 @@ export async function installControlPlane(
   const rpcDir = await resolveRpcDir(directory)
   setupTrace('after resolveRpcDir', directory)
   let rpc: Awaited<ReturnType<typeof adoptRpcServer>> | undefined
-  const handover = (async () => {
+  const signal = location.closed.signal
+  const ownsCommand = () =>
+    !signal.aborted && state.locations.get(directory) === location
+  const adopt = async (retry = false) => {
     try {
       setupTrace('before adoptRpcServer', directory)
       const adopted = await adoptRpcServer(
         RPC_SERVER_REGISTRY_KEY,
         rpcDir.dir,
-        () =>
-          startRpcServer({
+        () => {
+          if (retry && !ownsCommand())
+            throw new Error('The OpenAI menu location was closed')
+          return startRpcServer({
             ...rpcDir,
             drain: drainNotifications,
             apply: (request) => {
@@ -93,18 +100,20 @@ export async function installControlPlane(
                 throw new Error('The OpenAI menu location was closed')
               return owner.menu.apply(request)
             },
-          }),
+          })
+        },
       )
       setupTrace('after adoptRpcServer', directory)
       // A timed-out setup can be disposed or replaced while adoption is still
       // waiting for the previous server. Never leave its late server behind.
-      if (location.closed.signal.aborted) await adopted.release()
+      if (signal.aborted) await adopted.release()
       else rpc = adopted
+      return true
     } catch {
-      // Server errors can contain request data; log only the affected folder.
-      log.warn('OpenAI menu RPC hand-over failed', { directory })
+      return false
     }
-  })()
+  }
+  const handover = adopt()
   let timer: ReturnType<typeof setTimeout> | undefined
   setupTrace('before RPC hand-over wait', directory)
   try {
@@ -206,6 +215,21 @@ export async function installControlPlane(
     await rpc?.release()
     throw error
   }
+  void (async () => {
+    if (await handover) return
+    for (const backoff of RPC_HANDOVER_BACKOFF_MS) {
+      if (!ownsCommand()) return
+      try {
+        await delay(backoff, undefined, { signal, ref: false })
+      } catch {
+        return // Location closed during the backoff.
+      }
+      if (!ownsCommand() || (await adopt(true))) return
+    }
+    // Server errors can contain request data; log only the affected folder.
+    if (ownsCommand())
+      log.warn('OpenAI menu RPC hand-over failed', { directory })
+  })()
   let disposed = false
   return async () => {
     if (disposed) return

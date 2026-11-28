@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { Plugin } from '@opencode/plugin/tui'
 import { flushForTest } from '../logger'
 import type { OpenDialogPayload, RpcNotification } from '../rpc/protocol'
@@ -170,6 +170,105 @@ test('OpenCode 2 TUI shows one slow-server toast after failed polls, then opens 
     // Every poll passed the longer timeout, not the shared 2 s default.
     expect(timeouts).toEqual(Array(timeouts.length).fill(POLL_TIMEOUT_MS))
   } finally {
+    dispose()
+  }
+})
+
+test('OpenCode 2 TUI shows the enrollment result while the Connect alert is still open', async () => {
+  const directory = dirname(await logFile())
+  const sessionId = 'enrollment-session'
+  const toasts: Array<{ message: string; sessionID?: string }> = []
+  const context = fakeContext(sessionId, directory, toasts)
+  const timers = fakeTimers()
+  const alertOpened = Promise.withResolvers<string>()
+  const closeAlert = Promise.withResolvers<void>()
+  const waiting = 'Waiting for the approval; you are told here when it lands.'
+  const approved = 'Vault enrollment approved.'
+  let enrollmentFinished = false
+  const cursors: number[] = []
+  const menu: OpenDialogPayload = {
+    command: 'openai',
+    menu: {
+      command: 'openai',
+      title: 'OpenAI',
+      sections: [
+        {
+          id: 'vault',
+          slot: 'extra',
+          title: 'Vault',
+          lines: ['Not connected'],
+          items: [],
+          actions: [{ id: 'connect', label: 'Connect', knobs: [] }],
+        },
+      ],
+    },
+  }
+  let step = 0
+  const dialog = {
+    async select(input: { options: Array<{ value: unknown }> }) {
+      return ++step <= 2 ? input.options[0]?.value : undefined
+    },
+    async alert(input: { message: string }) {
+      alertOpened.resolve(input.message)
+      await closeAlert.promise
+    },
+    clear: () => closeAlert.resolve(),
+  } as unknown as Plugin.Context['ui']['dialog']
+  const dispose = await setupTui(
+    { ...context, ui: { ...context.ui, dialog } },
+    {
+      createRpcClient: () => ({
+        async pending(lastReceivedId) {
+          cursors.push(lastReceivedId)
+          if (lastReceivedId === 0)
+            return [{ id: 1, type: 'open-dialog', payload: menu, sessionId }]
+          if (lastReceivedId !== 1 || !enrollmentFinished) return []
+          return [
+            { id: 2, type: 'open-dialog', payload: menu, sessionId },
+            {
+              id: 3,
+              type: 'open-dialog',
+              sessionId,
+              payload: {
+                command: 'openai',
+                notify: { message: approved, kind: 'info' },
+              },
+            },
+          ]
+        },
+        async apply(request) {
+          expect(request).toEqual({
+            command: 'openai',
+            sectionId: 'vault',
+            actionId: 'connect',
+            sessionId,
+          })
+          return { command: 'openai', ok: true, text: waiting, menu: menu.menu }
+        },
+      }),
+      setIntervalImpl: timers.setIntervalImpl,
+      clearIntervalImpl: timers.clearIntervalImpl,
+    },
+  )
+  try {
+    expect(await alertOpened.promise).toBe(waiting)
+    enrollmentFinished = true
+    timers.callbacks[0]!()
+    await settle()
+    const toastsWhileOpen = [...toasts]
+    expect(step).toBe(2)
+
+    closeAlert.resolve()
+    await settle()
+    timers.callbacks[0]!()
+    await settle()
+    const expected = [{ message: approved, sessionID: sessionId }]
+    expect(toasts).toEqual(expected)
+    expect(toastsWhileOpen).toEqual(expected)
+    expect(cursors).toEqual([0, 1, 3])
+    expect(step).toBe(3)
+  } finally {
+    closeAlert.resolve()
     dispose()
   }
 })

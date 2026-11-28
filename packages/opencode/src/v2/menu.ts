@@ -5,6 +5,23 @@ import {
 } from '../commands'
 import type { ControlPlaneMenu } from './control-plane'
 
+// SessionPins tracks only sticky-balanced pins. The action names the route
+// and pool row key without sending the row's ChatGPT identity or credentials.
+const PIN_ACTION_PREFIX = 'clear-pin:sticky-balanced:'
+
+function pinActionId(accountKey: string) {
+  return PIN_ACTION_PREFIX + Buffer.from(accountKey).toString('base64url')
+}
+
+function isPinAction(actionId: string): boolean {
+  if (!actionId.startsWith(PIN_ACTION_PREFIX)) return false
+  const key = actionId.slice(PIN_ACTION_PREFIX.length)
+  return (
+    /^[\w-]+$/.test(key) &&
+    pinActionId(Buffer.from(key, 'base64url').toString()) === actionId
+  )
+}
+
 /** Only the menu actions supported by this host may run. */
 function allowed(request: {
   sectionId: string
@@ -29,7 +46,7 @@ function allowed(request: {
         ? request.actionId === 'floors'
         : request.actionId === 'killswitch'
     case 'session':
-      return !item && request.actionId === 'clear-pin'
+      return !item && isPinAction(request.actionId)
     case 'vault':
       return item
         ? ['enable', 'disable'].includes(request.actionId)
@@ -58,10 +75,12 @@ export function createControlPlaneMenu(
     ...context,
     allowAction: allowed,
     unavailableSections: [],
+    cacheTogglesShowCurrent: true,
+    sessionPinActionId: pinActionId,
   }
   return {
     open: (sessionId) => openOpenAiMenu(controls, sessionId),
-    apply: (input) => {
+    apply: async (input) => {
       const request =
         input !== null && typeof input === 'object'
           ? (input as Record<string, unknown>)
@@ -80,7 +99,7 @@ export function createControlPlaneMenu(
               ),
             )
           : undefined
-      return applyOpenAiMenu(controls, {
+      const result = await applyOpenAiMenu(controls, {
         command: 'openai',
         sectionId:
           typeof request.sectionId === 'string' ? request.sectionId : '',
@@ -94,6 +113,24 @@ export function createControlPlaneMenu(
           ? { sessionId: request.sessionId }
           : {}),
       })
+      // The menu resolves actions against the current pin, so a stale ID
+      // cannot reach the action. Use the freshly built menu's pin in the alert.
+      if (
+        request.sectionId === 'session' &&
+        request.itemId === undefined &&
+        !controls.readOnly &&
+        (result.code === 'unavailable' || result.code === 'pin-changed')
+      ) {
+        const current = result.menu?.sections.find((s) => s.id === 'session')
+          ?.lines[0]
+        if (current)
+          return {
+            ...result,
+            code: 'pin-changed',
+            text: `The session pin changed. ${current}`,
+          }
+      }
+      return result
     },
   }
 }

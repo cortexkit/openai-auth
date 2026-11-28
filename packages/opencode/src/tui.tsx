@@ -637,6 +637,7 @@ function QuotaSidebar(props: {
   const prefs = props.controller.prefs
   const collapsed = props.controller.collapsed
   const [state, setState] = createSignal<SidebarState>(DEFAULT_SIDEBAR_STATE)
+  const [now, setNow] = createSignal(Date.now())
   let lastUpdated = 0
   let debounce: ReturnType<typeof setTimeout> | null = null
   let disposed = false
@@ -662,7 +663,11 @@ function QuotaSidebar(props: {
   // sync through the state file) plus event-driven refreshes for low latency.
   // The interval rebuilds whenever pollMs changes.
   createEffect(() => {
-    const timer = setInterval(refresh, prefs().pollMs)
+    const timer = setInterval(() => {
+      // Quota age and reset times move even if the writer has stopped.
+      setNow(Date.now())
+      return refresh()
+    }, prefs().pollMs)
     onCleanup(() => clearInterval(timer))
   })
   const unsubs = [
@@ -691,7 +696,7 @@ function QuotaSidebar(props: {
       : state().main?.quota != null || enabledFallbacks().length > 0
 
   const sessionRouting = () =>
-    resolveSessionSidebarRouting(state(), props.sessionId)
+    resolveSessionSidebarRouting(state(), props.sessionId, now())
   const sessionState = (): SidebarState => ({
     ...state(),
     activeId: sessionRouting().activeId,
@@ -700,18 +705,17 @@ function QuotaSidebar(props: {
   const activeAccount = () => resolveActiveAccount(sessionState())
   const collapsedLines = () =>
     getCollapsedAccountLines(sessionState(), {
+      now: now(),
       showFallbacks: prefs().sections.fallbackAccounts,
     })
   const quotaLabelWidth = () => computeQuotaLabelWidth(renderedQuotas(state()))
   const activeQuotaSummary = () =>
-    getCollapsedQuotaSummary(activeAccount().quota)
+    getCollapsedQuotaSummary(activeAccount().quota, now())
   const activePacingDeficit = () => {
     if (!prefs().sections.pacing) return false
-    return buildQuotaRowsForDisplay(
-      activeAccount().quota,
-      Date.now(),
-      true,
-    ).some((row) => row.pacing?.state === 'deficit')
+    return buildQuotaRowsForDisplay(activeAccount().quota, now(), true).some(
+      (row) => row.pacing?.state === 'deficit',
+    )
   }
   const activeQuotaTone = (): Tone => {
     const summary = activeQuotaSummary()
@@ -783,11 +787,8 @@ function QuotaSidebar(props: {
           .map((raw) => ({ raw, muted: false }))
     return selected.map(({ raw, muted }) => {
       const active = sessionRouting().activeId === raw.id
-      const quota = sidebarQuotaProjection(raw.quota, Date.now())
-      const parts = quotaWindowParts(quota, {
-        now: Date.now(),
-        staleAfterMs: Number.POSITIVE_INFINITY,
-      }).windows
+      const quota = sidebarQuotaProjection(raw.quota, now())
+      const parts = quotaWindowParts(quota, { now: now() }).windows
       return {
         id: raw.id,
         label: raw.label,
@@ -807,7 +808,7 @@ function QuotaSidebar(props: {
           {
             rows: buildQuotaRowsForDisplay(
               raw.quota,
-              Date.now(),
+              now(),
               prefs().sections.pacing,
             ).flatMap((row) => {
               const part = parts.find((part) => part.name === row.label)
@@ -848,7 +849,7 @@ function QuotaSidebar(props: {
       theme={theme()}
       appearance={prefs().appearance}
       showQuota={prefs().sections.quota}
-      now={Date.now()}
+      now={now()}
       collapsed={collapsed()}
       onToggle={props.controller.toggleCollapsed}
       beforeQuota={(account) => {
@@ -873,7 +874,7 @@ function QuotaSidebar(props: {
               raw?.quota?.spendControl,
               accountCreditsText(raw?.quota ?? null),
               sessionRouting().activeId === account.id &&
-                accountServesOnCredits(raw?.quota ?? null, Date.now()),
+                accountServesOnCredits(raw?.quota ?? null, now()),
             )}
           >
             {(row) => (

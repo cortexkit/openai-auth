@@ -51,7 +51,7 @@ async function until(check: () => boolean) {
   expect(check()).toBe(true)
 }
 
-async function blockedLocation() {
+async function blockedLocation(rejectRetries = false) {
   const root = mkdtempSync(join(tmpdir(), 'oc2-rpc-handover-'))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   const oldLog = process.env.OPENCODE_OPENAI_AUTH_LOG_FILE
@@ -78,10 +78,15 @@ async function blockedLocation() {
   const registry = globals[key]
   const stopped = deferred<void>()
   const entered = deferred<void>()
+  let stopAttempts = 0
   const previous: RpcServerHandle = {
     port: 1,
     token: 'fixture',
     stop: () => {
+      if (++stopAttempts > 1)
+        return rejectRetries
+          ? Promise.reject(new Error('secret-from-a-server-error'))
+          : Promise.resolve()
       entered.resolve()
       return stopped.promise
     },
@@ -147,6 +152,7 @@ async function blockedLocation() {
     stopped,
     logFile,
     registry,
+    stopAttempts: () => stopAttempts,
     lateServer: () => lateServer,
   }
 }
@@ -214,19 +220,59 @@ test('OpenCode 2 dispose before late RPC hand-over leaves no live server or port
   ).rejects.toThrow()
 }, 10_000)
 
-test('OpenCode 2 late rejected RPC hand-over logs only the folder and leaves setup registered', async () => {
+test('OpenCode 2 retries a late rejected RPC hand-over and serves the registered menu', async () => {
   const f = await blockedLocation()
   await f.setup
   f.stopped.reject(new Error('secret-from-a-server-error'))
   await f.registry.pending.get(f.dir)?.catch(() => {})
   expect(f.host.commands).toHaveLength(1)
-  expect(f.lateServer()).toBeUndefined()
+
+  await until(() => f.lateServer() !== undefined)
+  expect(f.stopAttempts()).toBe(2)
   flushForTest()
   const log = readFileSync(f.logFile, 'utf8')
-  expect(log).toContain('OpenAI menu RPC hand-over failed')
+  expect(log).not.toContain('OpenAI menu RPC hand-over failed')
+  expect(log).not.toContain('secret-from-a-server-error')
+  const client = createRpcClient(f.dir, process.pid)
+  await client.pending(0, 'retried')
+  await f.host.commands[0]!.execute({ sessionID: 'retried' })
+  const pending = await client.pending(0, 'retried')
+  expect(pending.map((entry) => entry.payload)).toEqual([
+    {
+      command: 'openai',
+      menu: { command: 'openai', title: 'Late RPC menu', sections: [] },
+    },
+  ])
+}, 10_000)
+
+test('OpenCode 2 gives up after three failed RPC hand-over attempts and warns once without error text', async () => {
+  const f = await blockedLocation(true)
+  f.stopped.reject(new Error('secret-from-a-server-error'))
+  await f.setup
+  let log = ''
+  await until(() => {
+    flushForTest()
+    log = existsSync(f.logFile) ? readFileSync(f.logFile, 'utf8') : ''
+    return log.includes('OpenAI menu RPC hand-over failed')
+  })
+  expect(f.stopAttempts()).toBe(3)
+  expect(f.lateServer()).toBeUndefined()
+  expect(log.match(/OpenAI menu RPC hand-over failed/g)).toHaveLength(1)
   expect(log).toContain(f.root)
   expect(log).not.toContain('secret-from-a-server-error')
-}, 10_000)
+})
+
+test('OpenCode 2 disposal cancels the backoff after a rejected hand-over', async () => {
+  const f = await blockedLocation()
+  f.stopped.reject(new Error('fixture hand-over fault'))
+  const dispose = await f.setup
+  await dispose()
+  // Exceed the first retry delay, so an uncancelled retry would have run.
+  await Bun.sleep(200)
+  expect(f.stopAttempts()).toBe(1)
+  expect(f.host.commands).toHaveLength(0)
+  expect(f.lateServer()).toBeUndefined()
+})
 
 async function controlPlaneLocation() {
   const directory = mkdtempSync(join(tmpdir(), 'oc2-command-handover-'))

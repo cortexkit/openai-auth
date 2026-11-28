@@ -6,12 +6,31 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Credential } from '@opencode/plugin'
+import { isNotifyPayload } from '../../rpc/protocol'
+import type { RpcClient } from '../../rpc/rpc-client'
 
 type Hook = {
   name: string
   callback: (draft: never) => unknown
   providerID: string | undefined
   disposed: boolean
+}
+
+export async function openMenuForSession(
+  location: { host: ReturnType<typeof fakeOpenCode2Host>; client: RpcClient },
+  sessionID: string,
+) {
+  const { host, client } = location
+  const prior = await client.pending(0, sessionID)
+  const cursor = Math.max(0, ...prior.map((entry) => entry.id))
+  const command = host.commands.find(({ name }) => name === 'openai')
+  if (!command) throw new Error('Expected a registered /openai command')
+  await command.execute({ sessionID })
+  const messages = await client.pending(cursor, sessionID)
+  const payload = messages.at(-1)?.payload
+  if (!payload || isNotifyPayload(payload))
+    throw new Error('Expected an OpenAI menu')
+  return payload.menu
 }
 
 export type RegisteredMethod = {

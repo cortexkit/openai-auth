@@ -29,6 +29,7 @@ import { setupOpenAIAuth } from '../v2/setup'
 import { acquireSessionPins } from '../v2/shared-pins'
 import {
   fakeOpenCode2Host,
+  openMenuForSession,
   poolFiles,
   quotaMap,
   scope,
@@ -370,7 +371,14 @@ for (const enrolled of [false, true]) {
         request,
         invocation,
       )
-      const got = await actual.menu().apply({ ...request, sessionId: 'S' })
+      const menu = actual.menu()
+      const actionId =
+        row.name === 'clear-pin'
+          ? (await menu.open('S')).menu.sections.find(
+              (s) => s.id === 'session',
+            )!.actions[0]!.id
+          : request.actionId
+      const got = await menu.apply({ ...request, actionId, sessionId: 'S' })
       expect({ ok: got.ok, code: got.code, text: got.text }).toEqual({
         ok: expected.ok,
         code: expected.code,
@@ -902,28 +910,22 @@ test('OpenCode 2 two locations share menu pins and live routing settings', async
   const t = pins.get('T')
   expect(pins.get('S')).toBeDefined()
   expect(t).toBeDefined()
-  expect(
-    (
-      await apply(b.client, {
-        sectionId: 'session',
-        actionId: 'clear-pin',
-        sessionId: 'S',
-      })
-    ).ok,
-  ).toBe(true)
+  const clearPin = async (location: typeof a) => {
+    const menu = await openMenuForSession(location, 'S')
+    const actionId = menu.sections.find((s) => s.id === 'session')!.actions[0]!
+      .id
+    return apply(location.client, {
+      sectionId: 'session',
+      actionId,
+      sessionId: 'S',
+    })
+  }
+  expect((await clearPin(b)).ok).toBe(true)
   expect(pins.get('S')).toBeUndefined()
   expect(pins.get('T')).toBe(t)
   await headers(b.host, 'S')
   expect(pins.get('S')).toBeDefined()
-  expect(
-    (
-      await apply(a.client, {
-        sectionId: 'session',
-        actionId: 'clear-pin',
-        sessionId: 'S',
-      })
-    ).ok,
-  ).toBe(true)
+  expect((await clearPin(a)).ok).toBe(true)
   expect(pins.get('S')).toBeUndefined()
   expect(pins.get('T')).toBe(t)
   expect(
