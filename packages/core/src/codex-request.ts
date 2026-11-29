@@ -98,8 +98,9 @@ export function updateHttpTurnMetadata(
   } else if (!metadata.turnStartedAt) {
     metadata.turnStartedAt = (runtime?.now ?? Date.now)()
   }
-  // Keep one host snapshot even above the canonical cache cap. The shaper
-  // can change the input array, but shares only unchanged item paths.
+  // Keep one frozen copy of the input OpenCode sent, even when it exceeds the
+  // canonical cache limit, so the next turn can be compared with it by value.
+  // The shaper can change the input array, but shares only unchanged item paths.
   // Without recursive canonicalization, very deeply nested HTTP history that
   // used to throw RangeError can now be sent if it fits the JSON codec's limits.
   if (input) {
@@ -287,7 +288,10 @@ interface PrepareCodexRequestOptions {
   rewriteLite?: (body: Record<string, unknown>) => void
 }
 
-/** OpenCode's request policy, including the legacy unstamped pass-through. */
+/**
+ * OpenCode's request policy. A request without session metadata passes
+ * through unchanged.
+ */
 export function prepareCodexRequest(
   input: PrepareCodexRequestOptions & { init: RequestInit | undefined },
 ): { init: RequestInit | undefined } {

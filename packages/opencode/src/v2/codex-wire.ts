@@ -273,8 +273,9 @@ function parseObject(text: string): Record<string, unknown> | undefined {
   }
 }
 
-// The string builder used to receive null for overflow and zero for negative zero.
-// Keep those values without serializing the parsed body.
+// Earlier versions rebuilt the body by re-serializing it, which turned an
+// overflowing number into null and negative zero into zero. Normalize numbers
+// the same way here without serializing the parsed body.
 // Only use this walk on values from `JSON.parse`.
 function normalizeParsedJson(value: unknown, copy = false): unknown {
   if (typeof value === 'number') return wireJsonNumber(value)
