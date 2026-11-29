@@ -1314,7 +1314,7 @@ describe('Pi and the Claustrum vault', () => {
       const localRouting = local.find((section) => section.id === 'routing')!
       expect(localRouting.actions.map((action) => action.id)).toEqual([
         'mode',
-        'order',
+        expect.stringMatching(/^order:[A-Za-z0-9_-]{43}$/),
         'maxSameAccountWait',
       ])
       const wait = localRouting.actions.find(
