@@ -392,21 +392,45 @@ export function frameInputKept(
 }
 
 function frameInputMatches(host: unknown, sent: unknown): boolean {
-  if (JSON.stringify(host) === JSON.stringify(sent)) return true
+  if (sameFrameJson(host, sent)) return true
   if (
     !Array.isArray(host) ||
     !Array.isArray(sent) ||
     sent.length !== host.length + 1
   )
     return false
-  const at = sent.findIndex(
-    (item, index) => JSON.stringify(item) !== JSON.stringify(host[index]),
-  )
+  const at = sent.findIndex((item, index) => !sameFrameJson(item, host[index]))
+  if (at < 0 || !isConfigurationUpdate(sent[at]) || !isUserMessage(sent[at + 1]))
+    return false
+  for (let index = at; index < host.length; index++) {
+    if (!sameFrameJson(host[index], sent[index + 1])) return false
+  }
+  return true
+}
+
+function sameFrameJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true
+  // JSON.parse can return infinity for a number that overflows. It goes out as null.
+  if (typeof left === 'number' && !Number.isFinite(left)) left = null
+  if (typeof right === 'number' && !Number.isFinite(right)) right = null
+  if (left === right) return true
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false
+    for (let index = 0; index < left.length; index++) {
+      if (!sameFrameJson(left[index], right[index])) return false
+    }
+    return true
+  }
+  if (!isRecord(left) || !isRecord(right)) return false
+  // The prompt cache depends on the order of keys as well as their values.
+  const leftKeys = Object.keys(left)
+  const rightKeys = Object.keys(right)
   return (
-    at >= 0 &&
-    isConfigurationUpdate(sent[at]) &&
-    isUserMessage(sent[at + 1]) &&
-    JSON.stringify(sent.slice(at + 1)) === JSON.stringify(host.slice(at))
+    leftKeys.length === rightKeys.length &&
+    leftKeys.every(
+      (key, index) =>
+        key === rightKeys[index] && sameFrameJson(left[key], right[key]),
+    )
   )
 }
 
