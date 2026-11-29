@@ -13,6 +13,7 @@ import { CodexSessionStore } from '../v2/codex-sessions'
 import {
   CodexHttpState,
   MidConversationEffort,
+  rewriteCodexFrame,
   rewriteCodexHttpRequest,
 } from '../v2/codex-wire'
 import {
@@ -75,6 +76,98 @@ function runtime(prefix = 'turn') {
 }
 
 const SESSION = 'ses_1'
+
+describe('deep JSON wire parity', () => {
+  const scope = { sessionID: SESSION, kind: 'primary' }
+  const leaf = 'deep-json-leaf'
+  const nested = (depth: number) =>
+    `${'['.repeat(depth)}${JSON.stringify(leaf)}${']'.repeat(depth)}`
+  const frame = (depth: number, append: boolean) =>
+    `{"type":"response.create","model":"gpt-6.2-sol","input":[${JSON.stringify(user('opening'))},{"type":"message","role":"assistant","content":${nested(depth)}}${append ? `,${JSON.stringify(user('follow-up'))}` : ''}]}`
+
+  function maxDepth() {
+    const accepts = (depth: number) => {
+      const text = frame(depth, true)
+      try {
+        return JSON.stringify(JSON.parse(text)) === text
+      } catch {
+        return false
+      }
+    }
+    let low = 0
+    let high = 1_000
+    while (accepts(high)) {
+      low = high
+      high *= 10
+    }
+    while (high - low > 1) {
+      const mid = Math.floor((high + low) / 2)
+      if (accepts(mid)) low = mid
+      else high = mid
+    }
+    expect(low).toBeGreaterThanOrEqual(1_000)
+    return low
+  }
+
+  let probedDepth: number | undefined
+  for (const transport of ['HTTP', 'WebSocket']) {
+    it(`${transport} preserves wire bytes and turns at Bun's JSON depth limit`, async () => {
+      probedDepth ??= maxDepth()
+      const depth = probedDepth
+      const makeSender = () => {
+        const { clock, runtime: rt } = runtime()
+        const effort = new MidConversationEffort(
+          new CodexHttpState(rt, 'installation'),
+        )
+        return async (text: string) => {
+          clock.now += 1_000
+          if (transport === 'WebSocket') {
+            const body = rewriteCodexFrame(text, scope, effort)
+            if (body === undefined) throw new Error('No WebSocket frame')
+            return {
+              body,
+              turn: JSON.parse(body).client_metadata['x-codex-turn-metadata'],
+            }
+          }
+          const request = await rewriteCodexHttpRequest(
+            new Request('https://codex.test/v1/responses', {
+              method: 'POST',
+              body: text,
+            }),
+            scope,
+            effort,
+            false,
+          )
+          if (!request) throw new Error('No HTTP request')
+          return {
+            body: await request.text(),
+            turn: request.headers.get('x-codex-turn-metadata'),
+          }
+        }
+      }
+      const shallow = makeSender()
+      const deep = makeSender()
+      const turns: unknown[] = []
+      for (const append of [false, false, true]) {
+        const expected = await shallow(frame(0, append))
+        const actual = await deep(frame(depth, append)).catch((cause) => {
+          throw new Error(`${transport} depth ${depth}, appended=${append}`, {
+            cause,
+          })
+        })
+        expect(actual.body).toBe(
+          expected.body.replace(JSON.stringify(leaf), nested(depth)),
+        )
+        expect(actual.turn).toBe(expected.turn)
+        expect(typeof actual.turn).toBe('string')
+        turns.push(actual.turn)
+      }
+      expect(turns[1]).toBe(turns[0])
+      expect(turns[2]).not.toBe(turns[1])
+      console.info(`${transport} maximum JSON depth: ${depth}`)
+    }, 30_000)
+  }
+})
 
 describe('WebSocket frame turn rule', () => {
   it('gives turns 1,1,2,3,4,4,5 across a tool step, compaction, a refused turn and a failover resend, keeping each turn start', () => {

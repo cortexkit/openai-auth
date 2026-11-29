@@ -8,12 +8,7 @@ import {
   supportsResponsesLite,
 } from './codex-lite'
 import { DUMP_SESSION_HEADER } from './dump'
-import {
-  type CanonicalInput,
-  canonicalInput,
-  canonicalPrefixLength,
-  retainedInput,
-} from './util/canonical-input'
+import { matchesJsonInputPrefix } from './util/canonical-input'
 import { isRecord } from './util/record'
 import { uuidV7 } from './util/uuid-v7'
 
@@ -44,8 +39,14 @@ export interface CodexSessionMetadata extends CodexEffortState {
   turnID: string
   windowID: string
   turnStartedAt?: number
-  input?: unknown[]
-  canonicalInput?: CanonicalInput
+  input?: readonly unknown[]
+  /**
+   * Older plugin generations can share this record in one process and prefer
+   * their canonical cache to `input`. This generation never reads the cache
+   * and removes it when recording `input`, so older generations fall back to
+   * the current history.
+   */
+  canonicalInput?: unknown
 }
 
 export interface CodexRequestRuntime {
@@ -68,44 +69,42 @@ function parseJsonObject(input: unknown) {
 }
 
 function startsHttpUserTurn(
-  metadata: CodexSessionMetadata,
+  prior: readonly unknown[] | undefined,
   input: unknown[],
-  canonical: CanonicalInput,
 ) {
-  if (!metadata.input) return input.length > 0
-  const prior = metadata.canonicalInput ?? canonicalInput(metadata.input)
-  if (canonicalPrefixLength(prior, canonical) === undefined) return true
-  const suffix = input.slice(metadata.input.length)
-  return suffix.some(
-    (item) =>
-      isMessageWithRole(item, 'user') || isMessageWithRole(item, 'developer'),
-  )
+  if (!prior) return input.length > 0
+  if (!matchesJsonInputPrefix(prior, input)) return true
+  for (let index = prior.length; index < input.length; index++) {
+    const item = input[index]
+    if (isMessageWithRole(item, 'user') || isMessageWithRole(item, 'developer'))
+      return true
+  }
+  return false
 }
 
+/** Records an owned, decoded request. Copy an input item before you change it. */
 export function updateHttpTurnMetadata(
   metadata: CodexSessionMetadata,
   body: Record<string, unknown> | undefined,
   runtime?: CodexRequestRuntime,
 ) {
   const input = Array.isArray(body?.input) ? body.input : undefined
-  const canonical = input
-    ? canonicalInput(input, metadata.canonicalInput)
-    : undefined
   if (
     input &&
-    canonical &&
-    (startsHttpUserTurn(metadata, input, canonical) || !metadata.turnID)
+    (startsHttpUserTurn(metadata.input, input) || !metadata.turnID)
   ) {
     metadata.turnID = (runtime?.uuid ?? uuidV7)()
     metadata.turnStartedAt = (runtime?.now ?? Date.now)()
   } else if (!metadata.turnStartedAt) {
     metadata.turnStartedAt = (runtime?.now ?? Date.now)()
   }
-  // Copy host history before rewriting input, so tool continuations do
-  // not mistake injected input items for the beginning of another user turn.
-  if (input && canonical) {
-    metadata.input = input.slice()
-    metadata.canonicalInput = retainedInput(canonical)
+  // Keep one host snapshot even above the canonical cache cap. The shaper
+  // can change the input array, but shares only unchanged item paths.
+  // Without recursive canonicalization, very deeply nested HTTP history that
+  // used to throw RangeError can now be sent if it fits the JSON codec's limits.
+  if (input) {
+    metadata.input = Object.freeze(input.slice())
+    delete metadata.canonicalInput
   }
 }
 
@@ -265,9 +264,7 @@ function stampCodexBodyMetadata(
   input.body.client_metadata = clientMetadata
 }
 
-/** OpenCode's request policy, including the legacy unstamped pass-through. */
-export function prepareCodexRequest(input: {
-  init: RequestInit | undefined
+interface PrepareCodexRequestOptions {
   headers: Headers
   metadata: CodexSessionMetadata | undefined
   installationID: string
@@ -280,20 +277,40 @@ export function prepareCodexRequest(input: {
   preserveInstructions?: boolean
   /** OpenCode 2 owns the history of frames it sends with previous_response_id. */
   skipCallStatusRestore?: boolean
-  /** Each host owns its effort policy; it runs once, after host-history capture. */
+  /** Runs once after history capture. Copy input items before you change them. */
   applyEffort?: (
     body: Record<string, unknown>,
     metadata: CodexSessionMetadata,
     agent: string | null,
   ) => void
+  /** Copy input items before you change them. */
   rewriteLite?: (body: Record<string, unknown>) => void
-}): { init: RequestInit | undefined } {
+}
+
+/** OpenCode's request policy, including the legacy unstamped pass-through. */
+export function prepareCodexRequest(
+  input: PrepareCodexRequestOptions & { init: RequestInit | undefined },
+): { init: RequestInit | undefined } {
+  const body = input.metadata ? parseJsonObject(input.init?.body) : undefined
+  const prepared = prepareCodexRequestBody({ ...input, body })
+  return {
+    init: prepared
+      ? { ...input.init, body: JSON.stringify(prepared) }
+      : input.init,
+  }
+}
+
+/** Shape an owned body in place and return it in wire key order. */
+export function prepareCodexRequestBody(
+  input: PrepareCodexRequestOptions & {
+    body: Record<string, unknown> | undefined
+  },
+): Record<string, unknown> | undefined {
   // Remove the private agent tag even when no session metadata is available.
   const agent = input.headers.get(OPENAI_AGENT_HEADER)
   input.headers.delete(OPENAI_AGENT_HEADER)
-  const metadata = input.metadata
-  if (!metadata) return { init: input.init }
-  const body = parseJsonObject(input.init?.body)
+  const { metadata, body } = input
+  if (!metadata) return undefined
   const now = input.runtime?.now ?? Date.now
   if (!input.skipTurnUpdate) {
     if (!input.websocket) updateHttpTurnMetadata(metadata, body, input.runtime)
@@ -301,12 +318,12 @@ export function prepareCodexRequest(input: {
     if (!metadata.turnStartedAt) metadata.turnStartedAt = now()
   }
   applyCodexClientHeaders(input)
-  const stamp = { ...input, metadata, body, now }
+  const stamp = { ...input, metadata, now }
   const turnMetadata = stampCodexSessionIdentity(stamp)
   if (input.dumpSessionID)
     input.headers.set(DUMP_SESSION_HEADER, input.dumpSessionID)
 
-  if (!body) return { init: input.init }
+  if (!body) return undefined
   const useResponsesLite =
     input.responsesLite && supportsResponsesLite(body.model)
   shapeCodexBody(body, input.headers, {
@@ -319,9 +336,7 @@ export function prepareCodexRequest(input: {
     rewriteLite: input.rewriteLite,
   })
   stampCodexBodyMetadata(stamp, turnMetadata, useResponsesLite)
-  return {
-    init: { ...input.init, body: JSON.stringify(orderCodexBody(body)) },
-  }
+  return orderCodexBody(body)
 }
 
 // Match Codex's function-tool shape, preserving third-party extensions.

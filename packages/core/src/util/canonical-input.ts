@@ -1,9 +1,7 @@
 import { stableStringify } from './stable-json'
 
-// The canonical texts of a request's input are kept until the next request
-// (once per HTTP session or WebSocket pool entry) only below these sizes.
-// Larger inputs are still compared exactly; their texts are just rebuilt
-// instead of being held in memory between sends.
+// The WebSocket pool keeps canonical text between sends only below these
+// limits. Larger inputs still get an exact comparison without this cache.
 const MAX_CACHED_ITEMS = 512
 const MAX_CACHED_CHARS = 2 * 1024 * 1024
 
@@ -15,48 +13,104 @@ export interface CanonicalInput {
   retainable: boolean
 }
 
-// Request bodies came from JSON.parse. Comparing their values against a
-// detached snapshot avoids sorting/copying/stringifying unchanged items, but
-// still checks every value (identity, length and ids alone are not sufficient).
+type JsonCursor =
+  | { left: unknown[]; right: unknown[]; index: number; length: number }
+  | {
+      left: Record<string, unknown>
+      right: Record<string, unknown>
+      index: number
+      keys: string[]
+    }
+
+// Compare all JSON values to avoid sorting and serialization for unchanged items.
 function sameJson(snapshot: unknown, value: unknown): boolean {
-  if (typeof snapshot === 'function' || typeof value === 'function')
-    return false
-  // A serialization hook can hide function-valued keys from its detached
-  // snapshot. Keep objects and arrays with their own hook off the fast path.
-  if (
-    value !== null &&
-    typeof value === 'object' &&
-    Object.hasOwn(value, 'toJSON') &&
-    typeof (value as { toJSON?: unknown }).toJSON === 'function'
-  )
-    return false
-  if (snapshot === value) return true
-  if (Array.isArray(snapshot)) {
-    return (
-      Array.isArray(value) &&
-      snapshot.length === value.length &&
-      snapshot.every((item, index) => sameJson(item, value[index]))
+  const cursors: JsonCursor[] = []
+  let left = snapshot
+  let right = value
+  for (;;) {
+    if (typeof left === 'function' || typeof right === 'function') return false
+    // A serialization hook can hide function-valued keys from its detached
+    // snapshot. Keep objects and arrays with their own hook off the fast path.
+    if (
+      right !== null &&
+      typeof right === 'object' &&
+      Object.hasOwn(right, 'toJSON') &&
+      typeof (right as { toJSON?: unknown }).toJSON === 'function'
     )
+      return false
+    // JSON.parse can produce non-finite numbers. JSON.stringify treats them as null.
+    if (
+      left !== right &&
+      !(
+        (left === null ||
+          (typeof left === 'number' && !Number.isFinite(left))) &&
+        (right === null ||
+          (typeof right === 'number' && !Number.isFinite(right)))
+      )
+    ) {
+      if (Array.isArray(left)) {
+        if (!Array.isArray(right) || left.length !== right.length) return false
+        cursors.push({ left, right, index: 0, length: left.length })
+      } else {
+        if (
+          left === null ||
+          right === null ||
+          typeof left !== 'object' ||
+          typeof right !== 'object' ||
+          Array.isArray(right)
+        )
+          return false
+        const keys = Object.keys(left)
+        if (keys.length !== Object.keys(right).length) return false
+        cursors.push({
+          left: left as Record<string, unknown>,
+          right: right as Record<string, unknown>,
+          index: 0,
+          keys,
+        })
+      }
+    }
+
+    // Preserve the old canonical cache fast path's property read order and
+    // short-circuiting, not the reads of a full serialization.
+    for (;;) {
+      const cursor = cursors[cursors.length - 1]
+      if (!cursor) return true
+      const index = cursor.index++
+      if ('keys' in cursor) {
+        const key = cursor.keys[index]
+        if (key === undefined) {
+          cursors.pop()
+          continue
+        }
+        if (!Object.prototype.propertyIsEnumerable.call(cursor.right, key))
+          return false
+        left = cursor.left[key]
+        right = cursor.right[key]
+      } else {
+        if (index >= cursor.length) {
+          cursors.pop()
+          continue
+        }
+        if (!(index in cursor.left)) continue
+        left = cursor.left[index]
+        right = cursor.right[index]
+      }
+      break
+    }
   }
-  if (
-    snapshot === null ||
-    value === null ||
-    typeof snapshot !== 'object' ||
-    typeof value !== 'object' ||
-    Array.isArray(value)
-  )
-    return false
-  const left = snapshot as Record<string, unknown>
-  const right = value as Record<string, unknown>
-  const keys = Object.keys(left)
-  return (
-    keys.length === Object.keys(right).length &&
-    keys.every(
-      (key) =>
-        Object.prototype.propertyIsEnumerable.call(right, key) &&
-        sameJson(left[key], right[key]),
-    )
-  )
+}
+
+/** Compare decoded JSON history, not arbitrary JavaScript objects. */
+export function matchesJsonInputPrefix(
+  prefix: readonly unknown[],
+  input: readonly unknown[],
+): boolean {
+  if (prefix.length > input.length) return false
+  for (let index = 0; index < prefix.length; index++) {
+    if (!sameJson(prefix[index], input[index])) return false
+  }
+  return true
 }
 
 export function canonicalInput(

@@ -1,0 +1,1 @@
+{"model":"gpt-6.2-sol","previous_response_id":"resp_1","input":[{"type":"function_call_output","call_id":"c1","output":"ok"}],"parallel_tool_calls":true,"reasoning":{"effort":"low"},"prompt_cache_key":"00000000-0000-7000-8000-000000000001","client_metadata":{"x-codex-installation-id":"installation-1","x-codex-window-id":"00000000-0000-7000-8000-000000000001:0"}}

@@ -1,5 +1,124 @@
 import { expect, test } from 'bun:test'
-import { shapeCodexRequest, stampCodexSession } from '../codex-request'
+import {
+  type CodexSessionMetadata,
+  prepareCodexRequest,
+  shapeCodexRequest,
+  stampCodexSession,
+  updateHttpTurnMetadata,
+} from '../codex-request'
+
+function httpSession() {
+  const metadata: CodexSessionMetadata = {
+    threadID: 'thread',
+    turnID: '',
+    windowID: 'thread:0',
+  }
+  let nextTurn = 0
+  const runtime = {
+    now: () => nextTurn * 1_000,
+    uuid: () => `turn-${++nextTurn}`,
+  }
+  return { metadata, runtime }
+}
+
+test('HTTP compares nested history exactly beyond the old item cap', () => {
+  const { metadata, runtime } = httpSession()
+  const history = (item: string) => [
+    ...Array.from({ length: 512 }, () => null),
+    JSON.parse(item),
+  ]
+  const original = history('{"id":"same","content":[{"a":1,"b":2},3]}')
+  const reordered = history('{"content":[{"b":2,"a":1},3],"id":"same"}')
+  const edited = history('{"content":[3,{"b":2,"a":1}],"id":"same"}')
+  const tool = { type: 'function_call_output', output: 'ok' }
+  const developer = { role: 'developer', content: 'new instruction' }
+  const user = { role: 'user', content: 'new question' }
+
+  for (const [input, turn] of [
+    [original, 'turn-1'],
+    [[...reordered, tool], 'turn-1'],
+    [[...edited, tool], 'turn-2'],
+    [[...edited, tool, developer], 'turn-3'],
+    [[...edited, tool, developer, user], 'turn-4'],
+    [[user], 'turn-5'],
+  ] as const) {
+    updateHttpTurnMetadata(metadata, { input }, runtime)
+    expect(metadata.turnID).toBe(turn)
+  }
+})
+
+test('recording HTTP input clears the canonical copy an older plugin generation left', () => {
+  const { metadata, runtime } = httpSession()
+  // Older plugin generations in the same process share this record and
+  // prefer `canonicalInput` over `input`; a stale copy would make them see
+  // a new turn after this generation records different history.
+  metadata.canonicalInput = { stale: true }
+  updateHttpTurnMetadata(
+    metadata,
+    { input: [{ role: 'user', content: 'question' }] },
+    runtime,
+  )
+  expect('canonicalInput' in metadata).toBe(false)
+  expect(metadata.input).toEqual([{ role: 'user', content: 'question' }])
+})
+
+test('HTTP turn comparison preserves canonical equality for numbers outside the finite range', () => {
+  const { metadata, runtime } = httpSession()
+  updateHttpTurnMetadata(
+    metadata,
+    JSON.parse('{"input":[{"content":[1e309,-0]}]}'),
+    runtime,
+  )
+  updateHttpTurnMetadata(metadata, { input: [{ content: [null, 0] }] }, runtime)
+
+  expect(metadata.turnID).toBe('turn-1')
+})
+
+test('Lite shaping and restored call status leave the HTTP baseline intact for tool continuation', () => {
+  const { metadata, runtime } = httpSession()
+  const history = [
+    {
+      role: 'user',
+      content: [
+        { type: 'input_image', image_url: 'fixture.jpg', detail: 'high' },
+      ],
+    },
+    { type: 'function_call', name: 'read', call_id: 'c1', arguments: '{}' },
+  ]
+  const send = (input: unknown[]) => {
+    const { init } = prepareCodexRequest({
+      init: {
+        body: JSON.stringify({
+          model: 'gpt-6.2-sol',
+          instructions: 'brief',
+          input,
+        }),
+      },
+      headers: new Headers(),
+      metadata,
+      installationID: 'installation',
+      websocket: false,
+      responsesLite: true,
+      runtime,
+    })
+    return JSON.parse(String(init?.body)).input
+  }
+
+  const first = send(history)
+  expect(first[1].role).toBe('developer')
+  expect(first[2].content[0]).not.toHaveProperty('detail')
+  expect(first[3].status).toBe('completed')
+  expect(metadata.input).toEqual(history)
+
+  const continued = [
+    ...history,
+    { type: 'function_call_output', call_id: 'c1', output: 'ok' },
+  ]
+  expect(send(continued).slice(0, -1)).toEqual(first)
+  expect(metadata.turnID).toBe('turn-1')
+  expect(metadata.turnStartedAt).toBe(1_000)
+  expect(metadata.input).toEqual(continued)
+})
 
 test('a sessionless HTTP helper shapes replayed calls, tools and instructions without a session stamp', () => {
   const body = {

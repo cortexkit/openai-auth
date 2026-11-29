@@ -14,6 +14,7 @@ import { CODEX_USER_AGENT, CODEX_VERSION } from '../index'
 import {
   CODEX_CLIENT_HEADERS,
   CodexHttpState,
+  frameInputKept,
   MidConversationEffort,
   RESPONSES_LITE_HEADER,
   rewriteCodexFrame,
@@ -134,6 +135,27 @@ function effortEdit(
     ? undefined
     : { reasoning: sent.reasoning, input: sent.input }
 }
+
+it('compares frame input in key order and skips a later getter after a mismatch', () => {
+  const reads: string[] = []
+  const host = [
+    {
+      get a() {
+        reads.push('a')
+        return 1
+      },
+      get z() {
+        reads.push('z')
+        return 2
+      },
+    },
+  ]
+  expect(frameInputKept(host, [{ a: 0, z: 2 }])).toBe(false)
+  expect(reads).toEqual(['a'])
+  reads.length = 0
+  expect(frameInputKept(host, [{ a: 1, z: 2 }])).toBe(true)
+  expect(reads).toEqual(['a', 'z'])
+})
 
 describe('mid-conversation effort on WebSocket frames', () => {
   it('pins the first effort, then adds the update before the new user message of an incremental frame and changes nothing else', () => {

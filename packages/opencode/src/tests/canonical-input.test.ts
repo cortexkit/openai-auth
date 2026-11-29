@@ -32,6 +32,24 @@ function legacyPrefix(prefix: unknown[], input: unknown[]) {
 }
 
 describe('canonical input', () => {
+  test('reads a later getter only on the canonical fallback after an earlier mismatch', () => {
+    const prior = canonicalInput([{ a: 0, z: 0 }])
+    let reads = 0
+    const next = canonicalInput(
+      [
+        {
+          a: 1,
+          get z() {
+            return reads++
+          },
+        },
+      ],
+      prior,
+    )
+    expect(next.texts).toEqual(['{"a":1,"z":0}'])
+    expect(reads).toBe(1)
+  })
+
   test('does not match non-enumerable properties in place of enumerable keys', () => {
     const prior = canonicalInput([{ a: 1 }])
     const value = Object.defineProperty({ b: 2 }, 'a', { value: 1 })
