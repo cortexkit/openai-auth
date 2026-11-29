@@ -33,7 +33,10 @@
 
 import { resolve } from 'node:path'
 import type { CacheKeepLogger } from '@cortexkit/common-auth/cachekeep'
-import type { Attempt } from '@cortexkit/common-auth/opencode2'
+import {
+  type Attempt,
+  DEFAULT_MAX_RECORDS,
+} from '@cortexkit/common-auth/opencode2'
 import { isQuotaMap } from '@cortexkit/common-auth/quota'
 import {
   type AccountPaths,
@@ -171,11 +174,16 @@ export interface CacheKeepLease {
   readonly manager: OpenAICacheKeepManager
   /** Updates the settings shared by every location over this account store. */
   configure(settings: Partial<CacheKeepSettingsView>): void
+  /** Claims the session's next capture at the primary transport's send hook. */
+  beginPrimary(sessionID: string, transport: 'http' | 'ws'): symbol | undefined
   /**
    * Tracks an owned agent-loop request while keep-warm is on. Never throws:
    * a capture that cannot be made logs one warning and the request goes on.
    */
-  capture(input: CacheKeepCaptureInput): Promise<void>
+  capture(
+    input: CacheKeepCaptureInput,
+    order: symbol | undefined,
+  ): Promise<void>
   /** Drops a session's target, for a session the host deleted. */
   forget(sessionID: string): void
   /**
@@ -187,16 +195,19 @@ export interface CacheKeepLease {
 
 type Holder = { location: CacheKeepLocation }
 type Entry = {
+  registryShape: number
   manager: OpenAICacheKeepManager
   settings: CacheKeepSettingsView
   holders: Holder[]
   joinTimeoutMs: number
-  captures?: Map<string, { count: number }>
+  pendingPrimaries: Map<string, symbol>
 }
 
 // OpenCode 1 and OpenCode 2 are separate bundle entries that one process may
 // load more than once, so the registry lives on a process-wide symbol.
 const registryKey = Symbol.for('@cortexkit/openai-auth/opencode2-cache-keep')
+// Bump when a new bundle cannot reuse a previous bundle's manager or state.
+const registryShape = 1
 const processState = globalThis as typeof globalThis & {
   [registryKey]?: Map<string, Entry>
 }
@@ -397,10 +408,12 @@ function createEntry(
     },
   })
   return {
+    registryShape,
     manager,
     settings,
     holders,
     joinTimeoutMs: setup.joinTimeoutMs ?? CACHE_KEEP_JOIN_MS,
+    pendingPrimaries: new Map(),
   }
 }
 
@@ -452,13 +465,18 @@ export function acquireCacheKeep(
     resolve(paths.statePath),
   ])
   let entry = entries.get(key)
-  if (!entry) {
+  if (entry?.registryShape !== registryShape) {
+    if (entry) {
+      // Old leases can still finish captures after stop(), and tracking would
+      // rearm the old manager. Retire that instance before publishing the new one.
+      entry.manager.track = () => ({ tracked: false, reason: 'unsupported' })
+      entry.manager.stop()
+    }
     entry = createEntry(setup, location.settings())
     entries.set(key, entry)
   }
   const owned = entry
-  owned.captures ??= new Map<string, { count: number }>()
-  const captures = owned.captures
+  const pending = owned.pendingPrimaries
   const mirror = acquireFrameMirror(paths)
   mirror.setEnabled(owned.settings.enabled)
   const holder: Holder = {
@@ -466,21 +484,28 @@ export function acquireCacheKeep(
   }
   owned.holders.push(holder)
   let released = false
+  const active = () => !released && entries.get(key) === owned
 
-  const capture = async (input: CacheKeepCaptureInput) => {
+  const capture = async (
+    input: CacheKeepCaptureInput,
+    order: symbol | undefined,
+  ) => {
     const { sessionID } = input
-    let pending: { count: number } | undefined
+    const currentPrimary = () =>
+      input.kind === 'primary' &&
+      order !== undefined &&
+      pending.get(sessionID) === order
     try {
       const settings = holder.location.settings()
       if (
-        released ||
+        !active() ||
         !shouldCaptureSessionCache(input.sessionID, settings.enabled)
       )
         return
       if (input.kind !== 'primary' && input.kind !== 'generate') return
       if (input.kind !== 'primary') {
         if (isHostWarm(await input.request.clone().text())) {
-          if (released) return
+          if (!active()) return
           // The shared manager cannot defer an existing target without resetting
           // its idle and retry counters. Let the host own warming until the next
           // real request instead of replaying the same cache twice.
@@ -488,6 +513,7 @@ export function acquireCacheKeep(
         }
         return
       }
+      if (!currentPrimary()) return
       const data = input.attempt.data
       const credentialMode =
         data?.kind === 'pool'
@@ -496,12 +522,6 @@ export function acquireCacheKeep(
             ? 'vault'
             : undefined
       if (!credentialMode) return
-      // Only a primary can publish a target. Give each one a new identity,
-      // shared across locations, so an older primary cannot publish after a
-      // newer one starts. Keep the count field for any older plugin copy that
-      // still uses the same registry.
-      pending = { count: 1 }
-      captures.set(sessionID, pending)
       const headers = input.request.headers
       const isSubagent =
         PARENT_HEADERS.some((name) => headers.has(name)) ||
@@ -509,7 +529,7 @@ export function acquireCacheKeep(
           (await location.parentOf(input.sessionID)) !== undefined)
       if (isSubagent && !settings.subagents) return
       const bodyText = await input.request.clone().text()
-      if (released || captures.get(sessionID) !== pending) return
+      if (!active() || !currentPrimary()) return
       const chatgptAccountId = headers.get('chatgpt-account-id') ?? undefined
       owned.manager.track({
         sessionKey: input.sessionID,
@@ -529,8 +549,7 @@ export function acquireCacheKeep(
         error: error instanceof Error ? error.message : String(error),
       })
     } finally {
-      if (pending && captures.get(sessionID) === pending)
-        captures.delete(sessionID)
+      if (currentPrimary()) pending.delete(sessionID)
     }
   }
 
@@ -540,9 +559,26 @@ export function acquireCacheKeep(
       Object.assign(owned.settings, settings)
       mirror.setEnabled(owned.settings.enabled)
     },
+    beginPrimary: (sessionID, transport) => {
+      if (!active()) return undefined
+      // Claim at send, not completion: an earlier WebSocket response may end
+      // after a newer HTTP fallback has already published its warm target.
+      pending.delete(sessionID)
+      // While the WebSocket builds a new baseline, do not warm the old body.
+      if (transport === 'ws') owned.manager.remove(sessionID)
+      if (!shouldCaptureSessionCache(sessionID, owned.settings.enabled))
+        return undefined
+      const order = Symbol()
+      pending.set(sessionID, order)
+      if (pending.size > DEFAULT_MAX_RECORDS) {
+        const oldest = pending.keys().next().value
+        if (oldest !== undefined) pending.delete(oldest)
+      }
+      return order
+    },
     capture,
     forget: (sessionID) => {
-      captures.delete(sessionID)
+      pending.delete(sessionID)
       owned.manager.remove(sessionID)
     },
     async release() {

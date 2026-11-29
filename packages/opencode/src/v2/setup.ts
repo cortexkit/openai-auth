@@ -120,7 +120,7 @@ import {
 } from './adapter'
 import {
   acquireCacheKeep,
-  type CacheKeepCaptureInput,
+  type CacheKeepLease,
   type CacheKeepManagerSetup,
   cacheKeepSettingsOf,
   cacheKeepWarming,
@@ -328,14 +328,17 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   codex = new CodexHttpState(),
   // Sees every owned request in its final form, with its account attempt.
   // Keep-warm captures agent-loop requests here.
-  onOwnedRequest?: (input: {
-    sessionID: string
-    kind: string
-    request: Request
-    attempt: Attempt<A>
-  }) => Promise<void>,
+  onOwnedRequest?: (
+    input: {
+      sessionID: string
+      kind: string
+      request: Request
+      attempt: Attempt<A>
+    },
+    order: symbol | undefined,
+  ) => Promise<void>,
   mirror?: FrameMirror,
-  onOwnedFrame?: (sessionID: string) => void,
+  onPrimarySend?: CacheKeepLease['beginPrimary'],
 ) {
   const dumps = new RequestDumps(log)
   const refusals = new WeakMap<
@@ -373,10 +376,10 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   const recordPrimaryWebSocketFrame = (
     sent: SessionHooks['experimental.ws.send'],
   ) => {
-    // Remove this session's saved keep-warm request before the next send.
-    // Otherwise a missing response baseline could leave stale history warming.
-    onOwnedFrame?.(sent.sessionID)
-    mirror?.send(sent.sessionID, sent.frame)
+    // The mirror carries this send's identity through to the completed body.
+    mirror?.send(sent.sessionID, sent.frame, () =>
+      onPrimarySend?.(sent.sessionID, 'ws'),
+    )
   }
   const context: OpenCode2HookContext = {
     session: {
@@ -428,16 +431,22 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               // uses its identity to attribute responses to the account attempt.
               const threadID = request.request.headers.get('thread-id')
               if (threadID) request.request.headers.set('session-id', threadID)
-            }
-            if (request && owned && observation.attempt)
+              // Order the final primary request before diagnostic I/O can yield.
+              const order =
+                request.kind === 'primary'
+                  ? onPrimarySend?.(request.sessionID, 'http')
+                  : undefined
               await dumps.captureHttp(request.request, observation.attempt)
-            if (request && owned && observation.attempt)
-              await onOwnedRequest?.({
-                sessionID: request.sessionID,
-                kind: request.kind,
-                request: request.request,
-                attempt: observation.attempt,
-              })
+              await onOwnedRequest?.(
+                {
+                  sessionID: request.sessionID,
+                  kind: request.kind,
+                  request: request.request,
+                  attempt: observation.attempt,
+                },
+                order,
+              )
+            }
             if (handshake && owned && observation.attempt) {
               // A stable thread id lets WebSocket and HTTP fallback share the
               // same cache without changing the host's socket key between turns.
@@ -449,9 +458,9 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               const sent = draft as SessionHooks['experimental.ws.send']
               const socket = sockets.get(`${sent.sessionID}:${sent.kind}`)
               if (socket) socket.pending = true
-              if (socket) await dumps.frame(sent.frame, socket.attempt)
               if (socket && sent.kind === 'primary')
                 recordPrimaryWebSocketFrame(sent)
+              if (socket) await dumps.frame(sent.frame, socket.attempt)
             }
             if (request || handshake) {
               const scope = request ?? handshake
@@ -511,7 +520,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                       capture = head
                     },
                   )
-                  if (capture) {
+                  if (capture?.order !== undefined) {
                     try {
                       const request = codexReplayRequest(
                         capture,
@@ -520,12 +529,15 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                         codex,
                       )
                       if (request)
-                        await onOwnedRequest?.({
-                          sessionID: received.sessionID,
-                          kind: 'primary',
-                          request,
-                          attempt: socket.attempt,
-                        })
+                        await onOwnedRequest?.(
+                          {
+                            sessionID: received.sessionID,
+                            kind: 'primary',
+                            request,
+                            attempt: socket.attempt,
+                          },
+                          capture.order,
+                        )
                     } catch (error) {
                       log.warn('cachekeep WebSocket capture failed', {
                         error:
@@ -1108,9 +1120,9 @@ async function initializeOpenAIAuth(
     openai.adapter,
     log,
     codex,
-    (input: CacheKeepCaptureInput) => cacheKeep.capture(input),
+    cacheKeep.capture,
     mirror,
-    (sessionID) => cacheKeep.forget(sessionID),
+    cacheKeep.beginPrimary,
   )
   cleanup.defer('pool hooks', () => installation.dispose())
   setupTrace('after installPoolHooks', directory)

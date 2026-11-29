@@ -51,6 +51,19 @@ async function until(check: () => boolean) {
   expect(check()).toBe(true)
 }
 
+function rpcRegistry() {
+  const key = Symbol.for(RPC_SERVER_REGISTRY_KEY)
+  const globals = globalThis as unknown as Record<
+    symbol,
+    {
+      servers: Map<string, RpcServerHandle>
+      pending: Map<string, Promise<void>>
+    }
+  >
+  globals[key] ??= { servers: new Map(), pending: new Map() }
+  return globals[key]
+}
+
 async function blockedLocation(rejectRetries = false) {
   const root = mkdtempSync(join(tmpdir(), 'oc2-rpc-handover-'))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
@@ -66,16 +79,7 @@ async function blockedLocation(rejectRetries = false) {
   writeFileSync(files.configPath, JSON.stringify(config))
   const host = fakeOpenCode2Host({ directory: root })
   const { dir } = await resolveRpcDir(root)
-  const key = Symbol.for(RPC_SERVER_REGISTRY_KEY)
-  const globals = globalThis as unknown as Record<
-    symbol,
-    {
-      servers: Map<string, RpcServerHandle>
-      pending: Map<string, Promise<void>>
-    }
-  >
-  globals[key] ??= { servers: new Map(), pending: new Map() }
-  const registry = globals[key]
+  const registry = rpcRegistry()
   const stopped = deferred<void>()
   const entered = deferred<void>()
   let stopAttempts = 0
@@ -284,15 +288,10 @@ async function controlPlaneLocation() {
         locations: Map<string, unknown>
       }
     ).locations
-  const servers = () =>
-    (
-      globals[Symbol.for(RPC_SERVER_REGISTRY_KEY)] as {
-        servers: Map<string, RpcServerHandle>
-      }
-    ).servers
+  const { servers, pending } = rpcRegistry()
   cleanups.push(async () => {
-    await servers().get(dir)?.stop()
-    servers().delete(dir)
+    await servers.get(dir)?.stop()
+    servers.delete(dir)
     locations().delete(directory)
     rmSync(directory, { recursive: true, force: true })
   })
@@ -313,9 +312,56 @@ async function controlPlaneLocation() {
     },
     hasLocation: () => locations().has(directory),
     portFile: join(dir, `port-${process.pid}.json`),
-    rpcServer: () => servers().get(dir),
+    rpcServer: () => servers.get(dir),
+    setRpcServer: (server: RpcServerHandle) => servers.set(dir, server),
+    pendingRpc: () => pending.get(dir),
   }
 }
+
+// Enable when common-auth's adoptRpcServer can skip a retry if the server changed while queued.
+test.skip('OpenCode 2 keeps the successor RPC server after a queued retry', async () => {
+  const f = await controlPlaneLocation()
+  const first = f.host()
+  const second = f.host()
+  const stopping = deferred<void>()
+  const resume = deferred<void>()
+  let stops = 0
+  f.setRpcServer({
+    port: 1,
+    token: 'fixture',
+    stop: () => {
+      if (++stops === 1)
+        return Promise.reject(new Error('fixture hand-over fault'))
+      stopping.resolve()
+      return resume.promise
+    },
+  })
+  await f.install(first.ctx)
+  const installing = f.install(second.ctx)
+  try {
+    await stopping.promise
+    const successorAdoption = f.pendingRpc()
+    expect(successorAdoption).toBeDefined()
+    await until(() => {
+      const pending = f.pendingRpc()
+      return pending !== undefined && pending !== successorAdoption
+    })
+    const retry = f.pendingRpc()!
+    expect(first.commands).toHaveLength(1)
+
+    resume.resolve()
+    await successorAdoption
+    await installing
+    await retry.catch(() => {})
+    expect(first.commands).toHaveLength(0)
+    expect(second.commands).toHaveLength(1)
+    expect(existsSync(f.portFile)).toBe(true)
+  } finally {
+    resume.resolve()
+    await installing.catch(() => {})
+    await f.pendingRpc()?.catch(() => {})
+  }
+}, 10_000)
 
 test('OpenCode 2 removes the host command when RPC release rejects during disposal', async () => {
   const f = await controlPlaneLocation()

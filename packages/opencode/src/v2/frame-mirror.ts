@@ -18,6 +18,7 @@ export interface FrameMirrorCapture {
   sessionID: string
   responseID: string
   bodyText: string
+  order?: symbol
 }
 
 type Fields = Record<string, unknown>
@@ -34,6 +35,7 @@ type Head = {
   inputBytes: number
 }
 type Pending = {
+  order?: symbol
   input: unknown[]
   inputBytes: number
   output: DoneItem[]
@@ -190,13 +192,20 @@ export class FrameMirror {
   }
 
   /** Records the final response.create bytes, without changing the host frame. */
-  send(sessionID: string, frame: string): void {
+  send(
+    sessionID: string,
+    frame: string,
+    beginPrimary?: () => symbol | undefined,
+  ): void {
     if (!shouldCaptureSessionCache(sessionID, this.enabled)) {
+      // Drop the old warm even if this send cannot capture a replacement.
+      beginPrimary?.()
       this.dropSnapshot(sessionID)
       return
     }
     const body = object(frame)
     if (body?.type !== 'response.create') return
+    const order = beginPrimary?.()
     if (!Array.isArray(body.input)) {
       this.dropSnapshot(sessionID)
       return
@@ -229,6 +238,7 @@ export class FrameMirror {
       fieldsBytes: chained && prior ? prior.fieldsBytes : jsonBytes(fields),
       ...(chained && head ? { head } : {}),
       pending: {
+        ...(order === undefined ? {} : { order }),
         input: input as unknown[],
         inputBytes: inputBytes(input as unknown[]),
         output: [],
@@ -321,6 +331,7 @@ export class FrameMirror {
         sessionID,
         responseID: head.responseID,
         bodyText: this.body(entry.fields, head),
+        ...(pending.order === undefined ? {} : { order: pending.order }),
       })
     }
   }
@@ -408,7 +419,7 @@ export class FrameMirror {
 
 const registryKey = Symbol.for('@cortexkit/openai-auth/opencode2-frame-mirror')
 // Bump when the retained state or capture rules change across plugin copies.
-const registryShape = 1
+const registryShape = 2
 type RegisteredMirror = FrameMirror & { registryShape: number }
 const processState = globalThis as typeof globalThis & {
   [registryKey]?: Map<string, RegisteredMirror>

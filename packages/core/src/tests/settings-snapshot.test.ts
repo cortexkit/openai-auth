@@ -105,6 +105,32 @@ function invalidSettings(snapshot: SettingsSnapshot) {
 }
 
 describe('shared settings snapshot', () => {
+  // Enable when common-auth's SettingsHandle can distinguish an explicit [] from a fallback.
+  it.skip.each(['cache_keep_window', 'quota_minimum_remaining'] as const)(
+    'applies an empty OpenCode %s over a malformed default',
+    async (setting) => {
+      const previous =
+        setting === 'cache_keep_window'
+          ? [{ start_hour: 9, end_hour: 18 }]
+          : [{ window: 'primary' as const, floor: 30 }]
+      const { file, snapshot, handle } = await fixture({
+        [setting]: { default: previous },
+      })
+      expect(snapshot.get(setting)).toEqual(previous)
+
+      await writeFile(
+        file,
+        JSON.stringify({ [setting]: { default: 'malformed', opencode: [] } }),
+      )
+      await snapshot.refresh()
+      expect(await handle.get(setting, { host: 'opencode' })).toEqual([])
+      expect(snapshot.report()).toMatchObject([
+        { keyPath: [setting, 'default'], reason: 'invalid-value' },
+      ])
+      expect(snapshot.get(setting)).toEqual([])
+    },
+  )
+
   it('keeps the OpenCode cache, diagnostics and transport values out of Pi settings', async () => {
     const opencodeValues = {
       cache_keep_enabled: true,

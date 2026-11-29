@@ -225,7 +225,20 @@ function acquire(
       : {}),
   })
   leases.push(lease)
-  return { lease, timers, clock }
+  return {
+    lease: {
+      ...lease,
+      capture: (input: CacheKeepCaptureInput) =>
+        lease.capture(
+          input,
+          input.kind === 'primary'
+            ? lease.beginPrimary(input.sessionID, 'http')
+            : undefined,
+        ),
+    },
+    timers,
+    clock,
+  }
 }
 
 /** One owned agent-loop request as it leaves the installer. */
@@ -290,7 +303,7 @@ function served(ses = 'ses') {
 }
 
 async function advance(
-  lease: CacheKeepLease,
+  lease: Pick<CacheKeepLease, 'manager'>,
   clock: { now: number },
   ms: number,
 ) {
@@ -946,10 +959,89 @@ describe('OpenCode 2 keep-warm credentials', () => {
 })
 
 describe('OpenCode 2 keep-warm holders', () => {
+  test('a plugin upgrade uses the new manager for captures and session deletion', async () => {
+    const fake = served()
+    const paths = storePaths()
+    const key = JSON.stringify([paths.configPath, paths.statePath])
+    const timers = fakeTimers()
+    let now = START
+    let sends = 0
+    const manager = new CacheKeepManager<unknown>({
+      adapter: {
+        buildBody: () => '{}',
+        send: async () => {
+          sends++
+          return new Response()
+        },
+      },
+      now: () => now,
+      ttlMs: 5 * MINUTE,
+      setIntervalImpl: timers.setIntervalImpl,
+      clearIntervalImpl: timers.clearIntervalImpl,
+    })
+    manager.track({ sessionKey: 'ses', bodyText: '{}' })
+    expect(timers.armed).toHaveLength(1)
+    const track = spyOn(manager, 'track')
+    const remove = spyOn(manager, 'remove')
+    const legacy = {
+      manager,
+      settings: fake.state.settings,
+      holders: [{ location: fake.location }],
+      joinTimeoutMs: 100,
+      captures: new Map<string, { count: number }>(),
+    }
+    registry.set(key, legacy)
+    try {
+      const { lease } = acquire(fake.location, { paths })
+      track.mockClear()
+      remove.mockClear()
+      await lease.capture(captured('ses'))
+      expect(lease.manager.status().tracked).toBe(1)
+      lease.forget('ses')
+      expect(lease.manager.status().tracked).toBe(0)
+      expect({
+        captures: track.mock.calls.map(([target]) => target.sessionKey),
+        deletions: remove.mock.calls.map(([sessionID]) => sessionID),
+      }).toEqual({ captures: [], deletions: [] })
+      expect(timers.cleared).toBe(1)
+      // An old lease can finish a body read after the replacement. Calling
+      // track on that instance must not start its timer again.
+      expect(manager.track({ sessionKey: 'ses', bodyText: '{}' }).tracked).toBe(
+        false,
+      )
+      now += 4 * MINUTE
+      await manager.tick()
+      expect(timers.armed).toHaveLength(1)
+      expect(sends).toBe(0)
+    } finally {
+      if (registry.get(key) === legacy) registry.delete(key)
+      manager.stop()
+      track.mockRestore()
+      remove.mockRestore()
+    }
+  })
+
   test('different stores get different managers', () => {
     const a = acquire(fakeLocation().location)
     const b = acquire(fakeLocation().location)
     expect(a.lease.manager).not.toBe(b.lease.manager)
+  })
+
+  test('releasing an incompatible lease does not remove its replacement', async () => {
+    const fake = served()
+    const paths = storePaths()
+    const key = JSON.stringify([paths.configPath, paths.statePath])
+    const first = acquire(fake.location, { paths }).lease
+    const olderEntry = registry.get(key)!
+    Object.assign(olderEntry, { registryShape: -1 })
+    const successor = acquire(fake.location, { paths }).lease
+    expect(successor.manager).not.toBe(first.manager)
+    const replacement = registry.get(key)!
+    await successor.capture(captured('ses'))
+    first.forget('ses')
+    await first.release()
+    expect(registry.get(key)).toBe(replacement)
+    expect(successor.manager.status().tracked).toBe(1)
   })
 
   test('a forgotten session stops at once', async () => {
@@ -1205,6 +1297,38 @@ async function websocket(
 }
 
 describe('OpenCode 2 WebSocket keep-warm', () => {
+  test('keeps the newer HTTP request after a late WebSocket completion', async () => {
+    const files = keepWarmPool()
+    const shared = { clock: { now: START }, timers: fakeTimers() }
+    const location = await startLocation(files, shared)
+    const sessionID = 'ses_ws'
+    const ws = await websocket(location, sessionID)
+    const manager = managerOf(files)!
+    await ws.send({
+      type: 'response.create',
+      model: 'gpt-5.5',
+      input: [{ role: 'user', content: 'older turn' }],
+    })
+    expect(manager.status().tracked).toBe(0)
+    const newer = await location.request(sessionID)
+    await location.host.fire('http.response', {
+      ...scope(sessionID),
+      request: newer.request,
+      response: new Response(null),
+    })
+    expect(manager.status().targets).toMatchObject([
+      { sessionKey: sessionID, accountId: 'main' },
+    ])
+
+    await ws.complete('r1')
+    shared.clock.now += 4 * MINUTE
+    await manager.tick()
+    expect(location.warms).toHaveLength(1)
+    expect(location.warms[0]?.body.input).toEqual([
+      { role: 'user', content: 'hi' },
+    ])
+  })
+
   test('frame mirror skips policy reads for deltas before considering capture', () => {
     let reads = 0
     routing[routingKey] = () => ({
