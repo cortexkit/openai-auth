@@ -8,12 +8,7 @@ import {
   supportsResponsesLite,
 } from './codex-lite'
 import { DUMP_SESSION_HEADER } from './dump'
-import {
-  type CanonicalInput,
-  canonicalInput,
-  canonicalPrefixLength,
-  retainedInput,
-} from './util/canonical-input'
+import { matchesJsonInputPrefix } from './util/canonical-input'
 import { isRecord } from './util/record'
 import { uuidV7 } from './util/uuid-v7'
 
@@ -44,8 +39,7 @@ export interface CodexSessionMetadata extends CodexEffortState {
   turnID: string
   windowID: string
   turnStartedAt?: number
-  input?: unknown[]
-  canonicalInput?: CanonicalInput
+  input?: readonly unknown[]
 }
 
 export interface CodexRequestRuntime {
@@ -68,45 +62,35 @@ function parseJsonObject(input: unknown) {
 }
 
 function startsHttpUserTurn(
-  metadata: CodexSessionMetadata,
+  prior: readonly unknown[] | undefined,
   input: unknown[],
-  canonical: CanonicalInput,
 ) {
-  if (!metadata.input) return input.length > 0
-  const prior = metadata.canonicalInput ?? canonicalInput(metadata.input)
-  if (canonicalPrefixLength(prior, canonical) === undefined) return true
-  const suffix = input.slice(metadata.input.length)
-  return suffix.some(
-    (item) =>
-      isMessageWithRole(item, 'user') || isMessageWithRole(item, 'developer'),
-  )
+  if (!prior) return input.length > 0
+  if (!matchesJsonInputPrefix(prior, input)) return true
+  for (let index = prior.length; index < input.length; index++) {
+    const item = input[index]
+    if (isMessageWithRole(item, 'user') || isMessageWithRole(item, 'developer'))
+      return true
+  }
+  return false
 }
 
+/** Records an owned, decoded request. Copy an input item before you change it. */
 export function updateHttpTurnMetadata(
   metadata: CodexSessionMetadata,
   body: Record<string, unknown> | undefined,
   runtime?: CodexRequestRuntime,
 ) {
   const input = Array.isArray(body?.input) ? body.input : undefined
-  const canonical = input
-    ? canonicalInput(input, metadata.canonicalInput)
-    : undefined
-  if (
-    input &&
-    canonical &&
-    (startsHttpUserTurn(metadata, input, canonical) || !metadata.turnID)
-  ) {
+  if (input && (startsHttpUserTurn(metadata.input, input) || !metadata.turnID)) {
     metadata.turnID = (runtime?.uuid ?? uuidV7)()
     metadata.turnStartedAt = (runtime?.now ?? Date.now)()
   } else if (!metadata.turnStartedAt) {
     metadata.turnStartedAt = (runtime?.now ?? Date.now)()
   }
-  // Copy host history before rewriting input, so tool continuations do
-  // not mistake injected input items for the beginning of another user turn.
-  if (input && canonical) {
-    metadata.input = input.slice()
-    metadata.canonicalInput = retainedInput(canonical)
-  }
+  // Keep one host snapshot even above the canonical cache cap. The shaper
+  // can change the input array, but shares only unchanged item paths.
+  if (input) metadata.input = Object.freeze(input.slice())
 }
 
 export interface CodexShapeInput {
@@ -278,12 +262,13 @@ interface PrepareCodexRequestOptions {
   preserveInstructions?: boolean
   /** OpenCode 2 owns the history of frames it sends with previous_response_id. */
   skipCallStatusRestore?: boolean
-  /** Each host owns its effort policy; it runs once, after host-history capture. */
+  /** Runs once after history capture. Copy input items before you change them. */
   applyEffort?: (
     body: Record<string, unknown>,
     metadata: CodexSessionMetadata,
     agent: string | null,
   ) => void
+  /** Copy input items before you change them. */
   rewriteLite?: (body: Record<string, unknown>) => void
 }
 

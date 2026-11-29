@@ -1,9 +1,7 @@
 import { stableStringify } from './stable-json'
 
-// The canonical texts of a request's input are kept until the next request
-// (once per HTTP session or WebSocket pool entry) only below these sizes.
-// Larger inputs are still compared exactly; their texts are just rebuilt
-// instead of being held in memory between sends.
+// The WebSocket pool keeps canonical text between sends only below these
+// limits. Larger inputs still get an exact comparison without this cache.
 const MAX_CACHED_ITEMS = 512
 const MAX_CACHED_CHARS = 2 * 1024 * 1024
 
@@ -15,9 +13,7 @@ export interface CanonicalInput {
   retainable: boolean
 }
 
-// Request bodies came from JSON.parse. Comparing their values against a
-// detached snapshot avoids sorting/copying/stringifying unchanged items, but
-// still checks every value (identity, length and ids alone are not sufficient).
+// Compare all JSON values to avoid sorting and serialization for unchanged items.
 function sameJson(snapshot: unknown, value: unknown): boolean {
   if (typeof snapshot === 'function' || typeof value === 'function')
     return false
@@ -31,6 +27,13 @@ function sameJson(snapshot: unknown, value: unknown): boolean {
   )
     return false
   if (snapshot === value) return true
+  // JSON.parse can produce non-finite numbers. JSON.stringify treats them as null.
+  if (
+    (snapshot === null ||
+      (typeof snapshot === 'number' && !Number.isFinite(snapshot))) &&
+    (value === null || (typeof value === 'number' && !Number.isFinite(value)))
+  )
+    return true
   if (Array.isArray(snapshot)) {
     return (
       Array.isArray(value) &&
@@ -57,6 +60,17 @@ function sameJson(snapshot: unknown, value: unknown): boolean {
         sameJson(left[key], right[key]),
     )
   )
+}
+
+export function matchesJsonInputPrefix(
+  prefix: readonly unknown[],
+  input: readonly unknown[],
+): boolean {
+  if (prefix.length > input.length) return false
+  for (let index = 0; index < prefix.length; index++) {
+    if (!sameJson(prefix[index], input[index])) return false
+  }
+  return true
 }
 
 export function canonicalInput(
