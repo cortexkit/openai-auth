@@ -318,8 +318,7 @@ async function controlPlaneLocation() {
   }
 }
 
-// Enable when common-auth's adoptRpcServer can skip a retry if the server changed while queued.
-test.skip('OpenCode 2 keeps the successor RPC server after a queued retry', async () => {
+test('OpenCode 2 keeps the successor RPC server after a queued retry', async () => {
   const f = await controlPlaneLocation()
   const first = f.host()
   const second = f.host()

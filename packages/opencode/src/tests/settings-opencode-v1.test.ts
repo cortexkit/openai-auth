@@ -14,6 +14,10 @@ import { resolveDefaultSettingsStores } from '@cortexkit/openai-auth-core/settin
 import { SETTINGS_ADOPTING_VERSION } from '@cortexkit/openai-auth-core/settings-process-records'
 import * as snapshots from '@cortexkit/openai-auth-core/settings-snapshot'
 import type { PluginInput } from '@opencode-ai/plugin'
+import {
+  advanceFileReadClock,
+  resetFileReadClock,
+} from '../../../core/src/tests/common-auth-file-read-clock'
 import { SettingsFs } from '../../node_modules/@cortexkit/common-auth/dist/settings/fs.js'
 import type { OpenCodeMenuContext } from '../commands'
 import * as configReader from '../config'
@@ -139,6 +143,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await scope.teardown(async () => {
     for (const restore of restores.splice(0)) restore()
+    resetFileReadClock()
     await flushForTest()
     globalThis.fetch = originalFetch
     setLogLevel(undefined)
@@ -414,6 +419,7 @@ describe('OpenCode 1 preference readers', () => {
     })
     // A reload before the loader may change loader-time preferences, but it
     // must not change the already captured transport/endpoint for this entry.
+    advanceFileReadClock()
     await liveSnapshot.refresh()
     const capture = spyOn(cachekeep, 'buildKeepwarmCapture')
     restores.push(() => capture.mockRestore())
@@ -434,6 +440,7 @@ describe('OpenCode 1 preference readers', () => {
       refresh_before_expiry_minutes: 100000,
       quota_enabled: false,
     })
+    advanceFileReadClock()
     await liveSnapshot.refresh()
     await request(send)
     expect(capture.mock.calls.at(-1)?.[0].includeSubagents).toBe(true)

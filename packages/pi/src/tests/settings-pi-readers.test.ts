@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import {
   existsSync,
   mkdtempSync,
@@ -36,6 +36,10 @@ import {
   type Model,
 } from '@earendil-works/pi-ai'
 import { streamSimple } from '@earendil-works/pi-ai/compat'
+import {
+  advanceFileReadClock,
+  resetFileReadClock,
+} from '../../../core/src/tests/common-auth-file-read-clock.ts'
 import { chatgptAccessToken } from '../../../core/src/tests/fixtures/mock-claustrum.ts'
 import { createPiOpenAIRuntime } from '../index.ts'
 import {
@@ -90,6 +94,7 @@ beforeEach(() => {
   refreshes = 0
 })
 afterEach(async () => {
+  resetFileReadClock()
   for (const snapshot of snapshots) snapshot.dispose()
   for (const runtime of runtimes)
     await Promise.all([runtime.pool.dispose(), runtime.vault.dispose()])
@@ -108,16 +113,13 @@ async function snapshot(watch = false) {
     createMissing: true,
   })
   let reads = 0
+  const get = spyOn(real, 'get')
   let watched = () => {}
   const handle: OpenAiSettingsHandle = {
     ...real,
     read: (...args) => {
       reads++
       return real.read(...args)
-    },
-    get: (...args) => {
-      reads++
-      return real.get(...args)
     },
     watch: watch
       ? real.watch
@@ -128,7 +130,11 @@ async function snapshot(watch = false) {
   }
   const value = await createSettingsSnapshot({ handle, file, host: 'pi' })
   snapshots.push(value)
-  return { value, reads: () => reads, fire: () => watched() }
+  return {
+    value,
+    reads: () => reads + get.mock.calls.length,
+    fire: () => watched(),
+  }
 }
 
 const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -315,6 +321,7 @@ test('request captures fallback statuses until its next route, even when the sna
   status = (token) => (token === mainToken ? 500 : 200)
   onSend = async () => {
     write({ routing_mode: 'main-first', fallback_on: [403] })
+    advanceFileReadClock()
     await state.value.refresh()
   }
   await send(value)
@@ -499,6 +506,7 @@ for (const broken of ['schema', 'duplicate', 'unreadable'] as const) {
             ? [entry, { ...entry, primary: 10 }]
             : [{ account: 'main', host: 'pi', primary: 0 }],
       })
+    advanceFileReadClock()
     await state.value.refresh()
     await send(value)
     await state.value.refresh()
@@ -720,6 +728,7 @@ test('same-account wait is captured anew by the terminal-policy reader on each r
   await ready(value, false)
   for (const word of ['off', '15m', 'cache'] as const) {
     write({ max_same_account_wait: word })
+    advanceFileReadClock()
     await state.value.refresh()
     const settings = readers(value).settings(null)
     const result = await routePiRequest({

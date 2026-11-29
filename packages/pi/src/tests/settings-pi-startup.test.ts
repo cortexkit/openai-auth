@@ -36,6 +36,10 @@ import type {
   ExtensionAPI,
   ExtensionCommandContext,
 } from '@earendil-works/pi-coding-agent'
+import {
+  advanceFileReadClock,
+  resetFileReadClock,
+} from '../../../core/src/tests/common-auth-file-read-clock.ts'
 import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import * as commands from '../commands.ts'
 import extension from '../index.ts'
@@ -115,6 +119,7 @@ function isolatedTest(name: string, run: () => unknown | Promise<unknown>) {
 }
 afterEach(() => {
   for (const snapshot of snapshots.splice(0)) snapshot.dispose()
+  resetFileReadClock()
   envNames.forEach((key, index) => {
     const value = previous[index]
     if (value === undefined) delete process.env[key]
@@ -672,6 +677,7 @@ isolatedTest(
         { account: 'main', host: 'both', primary: 20, secondary: 30 },
       ],
     })
+    advanceFileReadClock()
     const section = await diagnostics(menu)
     expect(
       result.snapshot!.report().map((entry) => entry.keyPath[0]),

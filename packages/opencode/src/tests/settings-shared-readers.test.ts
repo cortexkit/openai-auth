@@ -12,6 +12,10 @@ import {
 import { recordSettingsDecision } from '@cortexkit/openai-auth-core/settings-decisions'
 import { openaiSettings } from '@cortexkit/openai-auth-core/settings-definition'
 import { createSettingsSnapshot } from '@cortexkit/openai-auth-core/settings-snapshot'
+import {
+  advanceFileReadClock,
+  resetFileReadClock,
+} from '../../../core/src/tests/common-auth-file-read-clock'
 import { SettingsFs } from '../../node_modules/@cortexkit/common-auth/dist/settings/fs.js'
 import {
   DEFAULT_CODEX_API_ENDPOINT,
@@ -66,6 +70,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
+  resetFileReadClock()
   for (const key of envKeys) {
     if (saved[key] === undefined) delete process.env[key]
     else process.env[key] = saved[key]
@@ -158,6 +163,7 @@ describe('shared OpenCode transport readers', () => {
       dump_max_bytes: 4321,
       codex_api_endpoint: 'https://after.example/responses',
     })
+    advanceFileReadClock()
     await snapshot.refresh()
     expect(getSettings()).toBe(first)
     expect(isRequestDumpEnabled()).toBe(false)
@@ -390,12 +396,14 @@ describe('shared OpenCode transport readers', () => {
         { account: 'main', host: 'opencode', primary: 0 },
       ],
     })
+    advanceFileReadClock()
     await snapshot.refresh()
     expect(() => isRequestDumpEnabled()).not.toThrow()
     expect(
       getKillswitchThresholdsForAccount(getResolvedSettingsView(null)),
     ).toEqual({ primary: 80, secondary: 80 })
     await writeFile(target, '{ not json')
+    advanceFileReadClock()
     await snapshot.refresh()
     expect(() => refreshSettings()).not.toThrow()
     expect(
@@ -504,6 +512,7 @@ describe('shared OpenCode pool readers', () => {
     ).toEqual(['main'])
     expect(routableRows([], null, Date.now())).toEqual([])
     await put(target, { quota_enabled: false })
+    advanceFileReadClock()
     await snapshot.refresh()
     expect(
       routableRows(source.peek().rows, null, Date.now()).map((row) => row.id),
@@ -539,6 +548,7 @@ describe('shared OpenCode pool readers', () => {
       )
       expect(read).not.toHaveBeenCalled()
       await put(target, { routing_mode: 'fallback-first', fallback_on: [500] })
+      advanceFileReadClock()
       await snapshot.refresh()
       sent.length = 0
       await servePoolRequest(
@@ -623,6 +633,7 @@ describe('shared OpenCode pool readers', () => {
     // prepareTokens refreshes rows concurrently, so their order isn't fixed.
     expect([...refreshes].sort()).toEqual(['B-refresh', 'main-refresh'])
     await put(target, { refresh_before_expiry_minutes: 1 })
+    advanceFileReadClock()
     await snapshot.refresh()
     refreshes.length = 0
     await source.prepareTokens(rows, null, { waitForAll: true })
@@ -661,6 +672,7 @@ describe('shared OpenCode pool readers', () => {
     expect((await resolvePoolMainAccess(deps))?.token).toBe('token')
     expect(refreshed).toEqual(['main'])
     await put(target, { refresh_before_expiry_minutes: 1 })
+    advanceFileReadClock()
     await snapshot.refresh()
     refreshed.length = 0
     expect((await resolvePoolMainAccess(deps))?.token).toBe('token')

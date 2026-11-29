@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, spyOn } from 'bun:test'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  rm,
+  writeFile as writeDiskFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { moveSettingsOnce, openSettings } from '@cortexkit/common-auth/settings'
@@ -26,15 +31,27 @@ import {
   type SnapshotSetting,
   type SnapshotValues,
 } from '../settings-snapshot.js'
+import {
+  advanceFileReadClock,
+  resetFileReadClock,
+} from './common-auth-file-read-clock.js'
 
 const log = { warn() {}, info() {} }
 const folders: string[] = []
 const snapshots: SettingsSnapshot[] = []
+const filesWithoutWatchers = new Set<string>()
 afterEach(async () => {
   for (const snapshot of snapshots.splice(0)) snapshot.dispose()
+  filesWithoutWatchers.clear()
+  resetFileReadClock()
   for (const folder of folders.splice(0))
     await rm(folder, { recursive: true, force: true })
 })
+
+async function writeFile(file: string, text: string) {
+  await writeDiskFile(file, text)
+  if (filesWithoutWatchers.has(file)) advanceFileReadClock()
+}
 
 async function folder() {
   const path = await mkdtemp(join(tmpdir(), 'settings-snapshot-'))
@@ -47,6 +64,7 @@ async function open(
   host: SnapshotHost = 'opencode',
   watch = false,
 ) {
+  if (!watch) filesWithoutWatchers.add(file)
   const real = openSettings(openaiSettings, {
     file,
     log,
@@ -105,8 +123,7 @@ function invalidSettings(snapshot: SettingsSnapshot) {
 }
 
 describe('shared settings snapshot', () => {
-  // Enable when common-auth's SettingsHandle can distinguish an explicit [] from a fallback.
-  it.skip.each(['cache_keep_window', 'quota_minimum_remaining'] as const)(
+  it.each(['cache_keep_window', 'quota_minimum_remaining'] as const)(
     'applies an empty OpenCode %s over a malformed default',
     async (setting) => {
       const previous =
@@ -680,6 +697,7 @@ describe('invalid protection edits', () => {
       else {
         await rm(file)
         await mkdir(file)
+        advanceFileReadClock()
       }
       await snapshot.refresh()
       expect(snapshot.get('quota_minimum_remaining')).toEqual(minima)
@@ -899,6 +917,7 @@ describe('unread lists and files', () => {
       else {
         await rm(file)
         await mkdir(file)
+        advanceFileReadClock()
       }
       await snapshot.refresh()
       expect(isKillswitchEnabled(snapshot.view())).toBe(false)
@@ -925,6 +944,7 @@ describe('unread lists and files', () => {
       else {
         await rm(file)
         await mkdir(file)
+        advanceFileReadClock()
       }
       await snapshot.refresh()
       expect(thresholds(snapshot)).toEqual({ primary: 80, secondary: 80 })

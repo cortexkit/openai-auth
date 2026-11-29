@@ -21,6 +21,10 @@ import {
   createSettingsSnapshot,
   type SettingsSnapshot,
 } from '@cortexkit/openai-auth-core/settings-snapshot'
+import {
+  advanceFileReadClock,
+  resetFileReadClock,
+} from '../../../core/src/tests/common-auth-file-read-clock'
 import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import { createOpenCodeMenu, type OpenCodeMenuContext } from '../commands'
 import * as configApi from '../config'
@@ -40,6 +44,7 @@ const cleanups: Array<() => void> = []
 const roots: string[] = []
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) cleanup()
+  resetFileReadClock()
   setLogLevel(undefined)
   resetSettingsForTest()
   await flushForTest()
@@ -367,6 +372,7 @@ for (const host of [1, 2] as const) {
             ? bad
             : JSON.stringify({ cache_keep_window: bad }),
         )
+      advanceFileReadClock()
       expect(f.snapshot!.get('cache_keep_window')).toEqual([
         { start_hour: 9, end_hour: 18 },
       ])
@@ -397,6 +403,7 @@ for (const host of [1, 2] as const) {
         f.target,
         JSON.stringify({ killswitch_account_floors: [floor] }),
       )
+      advanceFileReadClock()
       const key = 'host' in floor ? 'secondary' : 'host'
       expect((await diagnostics(menu)).lines).toContain(
         text.report['invalid-value'](`killswitch_account_floors.0.${key}`),
@@ -417,6 +424,7 @@ for (const host of [1, 2] as const) {
         cache_keep_window: [{ start_hour: 9, end_hour: 9 }],
       }),
     )
+    advanceFileReadClock()
     const lines = (await diagnostics(menu)).lines
     for (const line of [
       text.file(f.target),
@@ -431,11 +439,13 @@ for (const host of [1, 2] as const) {
       expect(lines).toContain(line)
     expect(lines.join('\n')).not.toContain('secret-value')
     writeFileSync(f.target, 'broken settings')
+    advanceFileReadClock()
     expect((await diagnostics(menu)).lines).toContain(
       text.report.unparseable(f.target),
     )
     rmSync(f.target)
     mkdirSync(f.target)
+    advanceFileReadClock()
     expect((await diagnostics(menu)).lines).toContain(
       text.report.unreadable(f.target),
     )

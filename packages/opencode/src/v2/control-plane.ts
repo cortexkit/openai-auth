@@ -102,8 +102,13 @@ export async function installControlPlane(
             },
           })
         },
+        retry
+          ? { shouldAdopt: (queued, current) => queued === current }
+          : undefined,
       )
       setupTrace('after adoptRpcServer', directory)
+      // A successor was published while the retry waited; stop retrying.
+      if (!adopted) return true
       // A timed-out setup can be disposed or replaced while adoption is still
       // waiting for the previous server. Never leave its late server behind.
       if (signal.aborted) await adopted.release()

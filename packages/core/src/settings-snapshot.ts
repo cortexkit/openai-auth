@@ -242,10 +242,22 @@ export async function createSettingsSnapshot(options: {
     if (disposed) return
     await handle.read()
     if (disposed) return
+    const unconfiguredLists = new Set<SnapshotSetting>()
     const next = Object.fromEntries(
       await Promise.all(
         (Object.keys(openaiSettings.settings) as SnapshotSetting[]).map(
-          async (name) => [name, await handle.get(name, { host })],
+          async (name) => {
+            if (
+              name === 'cache_keep_window' ||
+              name === 'quota_minimum_remaining'
+            ) {
+              const value = await handle.get(name, { host, fallback: false })
+              if (value !== undefined) return [name, value]
+              unconfiguredLists.add(name)
+              return [name, startupDefault(name, false)]
+            }
+            return [name, await handle.get(name, { host })]
+          },
         ),
       ),
     ) as SnapshotValues
@@ -276,10 +288,9 @@ export async function createSettingsSnapshot(options: {
             // Pi gets keep-warm hours only from its explicit override.
             return false
           }
-          // The handle has already dropped the malformed level. Apply a
-          // surviving list; an empty result may be the declared fallback.
+          // Keep the applied list only when no configured level survived.
           if (level === 'default' || level === host)
-            return next[setting].length === 0
+            return unconfiguredLists.has(setting)
         }
         return true
       })
