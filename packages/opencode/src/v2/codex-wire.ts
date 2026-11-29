@@ -1,5 +1,5 @@
 // HTTP requests and WebSocket `response.create` frames both go through
-// prepareCodexRequest, as on OpenCode 1. WebSocket handshakes keep the stable
+// the same request policy as OpenCode 1. WebSocket handshakes keep the stable
 // version, user-agent, originator and thread session-id headers: the host keys
 // socket reuse by handshake headers, so a frame's turn metadata travels in the
 // frame's `client_metadata`, never in a handshake header.
@@ -14,6 +14,7 @@ import {
   frameRequestMetadata,
   isVaultHosted,
   prepareCodexRequest,
+  prepareCodexRequestBody,
   restoreReplayedCallStatus,
   supportsMidConversationEffort,
   uuidV7,
@@ -272,6 +273,27 @@ function parseObject(text: string): Record<string, unknown> | undefined {
   }
 }
 
+// The string builder used to receive null for overflow and zero for negative zero.
+// Keep those values without serializing the parsed body.
+function normalizeParsedJson(value: unknown, copy = false): unknown {
+  if (typeof value === 'number') return wireJsonNumber(value)
+  if (Array.isArray(value)) {
+    const output = copy ? value.slice() : value
+    for (let index = 0; index < output.length; index++)
+      output[index] = normalizeParsedJson(output[index], copy)
+    return output
+  }
+  if (!isRecord(value)) return value
+  const output = copy ? { ...value } : value
+  for (const key of Object.keys(output))
+    output[key] = normalizeParsedJson(output[key], copy)
+  return output
+}
+
+function wireJsonNumber(value: number): number | null {
+  return Number.isFinite(value) ? value || 0 : null
+}
+
 export interface CodexRewriteScope {
   readonly sessionID: string
   readonly kind: string
@@ -298,17 +320,12 @@ export async function rewriteCodexHttpRequest(
   // Codex honours output caps, and Thalamus requires them to bound each step.
   // Elsewhere OpenCode's default cap would cut long replies short.
   if (body && !isVaultHosted()) delete body.max_output_tokens
+  normalizeParsedJson(body)
   const headers = new Headers(request.headers)
   const session = state.get(scope.sessionID)
   const primary = scope.kind === 'primary'
-  const prepared = prepareCodexRequest({
-    init: {
-      body: body
-        ? JSON.stringify(body)
-        : request.body === null
-          ? undefined
-          : text,
-    },
+  const prepared = prepareCodexRequestBody({
+    body,
     headers,
     metadata: primary
       ? session
@@ -323,8 +340,13 @@ export async function rewriteCodexHttpRequest(
       onRequest?.(parsed)
     },
   })
+  const outgoing = prepared
+    ? JSON.stringify(prepared)
+    : request.body === null
+      ? undefined
+      : text
   if (primary) state.primaryTurns.record(session)
-  return new Request(request, { headers, body: prepared.init?.body })
+  return new Request(request, { headers, body: outgoing })
 }
 
 /** Replay the conversation through the last completed WebSocket response over HTTP. */
@@ -411,8 +433,8 @@ function frameInputMatches(host: unknown, sent: unknown): boolean {
 function sameFrameJson(left: unknown, right: unknown): boolean {
   if (left === right) return true
   // JSON.parse can return infinity for a number that overflows. It goes out as null.
-  if (typeof left === 'number' && !Number.isFinite(left)) left = null
-  if (typeof right === 'number' && !Number.isFinite(right)) right = null
+  if (typeof left === 'number') left = wireJsonNumber(left)
+  if (typeof right === 'number') right = wireJsonNumber(right)
   if (left === right) return true
   if (Array.isArray(left)) {
     if (!Array.isArray(right) || left.length !== right.length) return false
@@ -436,11 +458,10 @@ function sameFrameJson(left: unknown, right: unknown): boolean {
 
 /**
  * Shapes one owned `response.create` frame with OpenCode 1's WebSocket request
- * builder (`prepareCodexRequest` with `websocket: true`): the thread cache
- * key, `parallel_tool_calls`, Codex tool shapes, the Codex `client_metadata`
- * (installation, window, turn metadata, send time) and Codex's body key
- * order. Primary frames use the frame turn. Auxiliary frames (such as for
- * titles) borrow the latest primary turn, even when it was sent over HTTP.
+ * policy: the thread cache key, `parallel_tool_calls`, Codex tool shapes,
+ * `client_metadata` (installation, window, turn metadata, send time) and
+ * Codex's body key order. Primary frames use the frame turn. Auxiliary frames
+ * (such as for titles) borrow the latest primary turn, even over HTTP.
  * Shaping never writes the session's HTTP turn state.
  *
  * `input` keeps the host's items except for the effort rule's
@@ -454,7 +475,7 @@ export function rewriteCodexFrame(
   frame: string,
   scope: CodexRewriteScope,
   effort: MidConversationEffort,
-  /** Report the final frame already parsed for input preservation. */
+  /** Report the shaped frame without parsing the outgoing text. */
   onRequest?: (body: Record<string, unknown>) => void,
 ): string | undefined {
   const body = parseObject(frame)
@@ -471,8 +492,14 @@ export function rewriteCodexFrame(
   // Codex honours output caps, and Thalamus requires them to bound each step.
   // Elsewhere OpenCode's default cap would cut long replies short.
   if (!isVaultHosted()) delete body.max_output_tokens
-  const prepared = prepareCodexRequest({
-    init: { body: JSON.stringify(body) },
+  const hadInput = 'input' in body
+  const hostInput = body.input
+  const fullFrameModel = chained ? undefined : body.model
+  // The fallback needs the host input even if shaping edits a nested item.
+  for (const key of Object.keys(body))
+    body[key] = normalizeParsedJson(body[key], key === 'input')
+  const sent = prepareCodexRequestBody({
+    body,
     // The socket's handshake headers were fixed when it opened, and the host
     // reuses a socket only while they stay the same. The builder's header
     // edits go to this unused set; the frame's turn metadata travels in its
@@ -495,16 +522,11 @@ export function rewriteCodexFrame(
       effort.apply(parsed, scope, 'ws')
     },
   })
-  const sent = parseObject(String(prepared.init?.body))
   if (!sent) return undefined
   onRequest?.(sent)
-  // `body` is still the host's frame: the builder parsed its own copy.
-  if (
-    !frameInputKept(body.input, sent.input, chained ? undefined : body.model)
-  ) {
-    if ('input' in body) sent.input = body.input
+  if (!frameInputKept(hostInput, sent.input, fullFrameModel)) {
+    if (hadInput) sent.input = hostInput
     else delete sent.input
-    return JSON.stringify(sent)
   }
-  return String(prepared.init?.body)
+  return JSON.stringify(sent)
 }

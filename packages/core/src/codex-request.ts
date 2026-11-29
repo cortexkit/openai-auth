@@ -265,9 +265,7 @@ function stampCodexBodyMetadata(
   input.body.client_metadata = clientMetadata
 }
 
-/** OpenCode's request policy, including the legacy unstamped pass-through. */
-export function prepareCodexRequest(input: {
-  init: RequestInit | undefined
+interface PrepareCodexRequestOptions {
   headers: Headers
   metadata: CodexSessionMetadata | undefined
   installationID: string
@@ -287,13 +285,32 @@ export function prepareCodexRequest(input: {
     agent: string | null,
   ) => void
   rewriteLite?: (body: Record<string, unknown>) => void
-}): { init: RequestInit | undefined } {
+}
+
+/** OpenCode's request policy, including the legacy unstamped pass-through. */
+export function prepareCodexRequest(
+  input: PrepareCodexRequestOptions & { init: RequestInit | undefined },
+): { init: RequestInit | undefined } {
+  const body = input.metadata ? parseJsonObject(input.init?.body) : undefined
+  const prepared = prepareCodexRequestBody({ ...input, body })
+  return {
+    init: prepared
+      ? { ...input.init, body: JSON.stringify(prepared) }
+      : input.init,
+  }
+}
+
+/** Shape an owned body in place and return it in wire key order. */
+export function prepareCodexRequestBody(
+  input: PrepareCodexRequestOptions & {
+    body: Record<string, unknown> | undefined
+  },
+): Record<string, unknown> | undefined {
   // Remove the private agent tag even when no session metadata is available.
   const agent = input.headers.get(OPENAI_AGENT_HEADER)
   input.headers.delete(OPENAI_AGENT_HEADER)
-  const metadata = input.metadata
-  if (!metadata) return { init: input.init }
-  const body = parseJsonObject(input.init?.body)
+  const { metadata, body } = input
+  if (!metadata) return undefined
   const now = input.runtime?.now ?? Date.now
   if (!input.skipTurnUpdate) {
     if (!input.websocket) updateHttpTurnMetadata(metadata, body, input.runtime)
@@ -301,12 +318,12 @@ export function prepareCodexRequest(input: {
     if (!metadata.turnStartedAt) metadata.turnStartedAt = now()
   }
   applyCodexClientHeaders(input)
-  const stamp = { ...input, metadata, body, now }
+  const stamp = { ...input, metadata, now }
   const turnMetadata = stampCodexSessionIdentity(stamp)
   if (input.dumpSessionID)
     input.headers.set(DUMP_SESSION_HEADER, input.dumpSessionID)
 
-  if (!body) return { init: input.init }
+  if (!body) return undefined
   const useResponsesLite =
     input.responsesLite && supportsResponsesLite(body.model)
   shapeCodexBody(body, input.headers, {
@@ -319,9 +336,7 @@ export function prepareCodexRequest(input: {
     rewriteLite: input.rewriteLite,
   })
   stampCodexBodyMetadata(stamp, turnMetadata, useResponsesLite)
-  return {
-    init: { ...input.init, body: JSON.stringify(orderCodexBody(body)) },
-  }
+  return orderCodexBody(body)
 }
 
 // Match Codex's function-tool shape, preserving third-party extensions.
