@@ -35,6 +35,7 @@ test('HTTP turn tracking does not round-trip unchanged large history on the seco
   expect(session.turnID).not.toBe(firstTurn)
   expect({
     parses: calls.filter(({ operation }) => operation === 'parse').length,
-    stringifies: calls.filter(({ operation }) => operation === 'stringify').length,
+    stringifies: calls.filter(({ operation }) => operation === 'stringify')
+      .length,
   }).toEqual({ parses: 0, stringifies: 0 })
 })

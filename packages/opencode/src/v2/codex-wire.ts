@@ -439,7 +439,11 @@ function frameInputMatches(host: unknown, sent: unknown): boolean {
   )
     return false
   const at = sent.findIndex((item, index) => !sameFrameJson(item, host[index]))
-  if (at < 0 || !isConfigurationUpdate(sent[at]) || !isUserMessage(sent[at + 1]))
+  if (
+    at < 0 ||
+    !isConfigurationUpdate(sent[at]) ||
+    !isUserMessage(sent[at + 1])
+  )
     return false
   for (let index = at; index < host.length; index++) {
     if (!sameFrameJson(host[index], sent[index + 1])) return false

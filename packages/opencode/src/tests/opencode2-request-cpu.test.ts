@@ -102,7 +102,8 @@ function wholeRequestCounts(calls: readonly JsonCall[]) {
   const whole = calls.filter(({ request, length }) => request && length > MIB)
   return {
     parses: whole.filter(({ operation }) => operation === 'parse').length,
-    stringifies: whole.filter(({ operation }) => operation === 'stringify').length,
+    stringifies: whole.filter(({ operation }) => operation === 'stringify')
+      .length,
   }
 }
 
@@ -117,7 +118,9 @@ test('HTTP and full WebSocket sends each parse and stringify the whole request a
 
   probe = installJsonProbe()
   const httpSend = await probe.measure(() => host.fire('http.request', http))
-  const wsSend = await probe.measure(() => host.fire('experimental.ws.send', ws))
+  const wsSend = await probe.measure(() =>
+    host.fire('experimental.ws.send', ws),
+  )
 
   expect(httpSend.value.request.headers.get('thread-id')).toBeTruthy()
   const sent = JSON.parse(wsSend.value.frame)

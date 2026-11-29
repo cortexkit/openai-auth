@@ -35,14 +35,20 @@ export function largeRequest(form: 'http' | 'ws', finalText = 'next A') {
     ...(form === 'ws' ? { type: 'response.create' } : {}),
     model: MODEL,
     input: [
-      ...history.flatMap(({ message, call, output }) => [message, call, output]),
+      ...history.flatMap(({ message, call, output }) => [
+        message,
+        call,
+        output,
+      ]),
       user(finalText),
     ],
     reasoning: { effort: EFFORT },
     max_output_tokens: 32_000,
     stream: true,
   }
-  history[0]!.output.output += 'x'.repeat(4 * MIB - JSON.stringify(body).length)
+  const first = history[0]
+  if (!first) throw new Error('Empty request history')
+  first.output.output += 'x'.repeat(4 * MIB - JSON.stringify(body).length)
   return JSON.stringify(body)
 }
 
