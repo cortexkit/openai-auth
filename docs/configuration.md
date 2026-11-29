@@ -2,13 +2,13 @@
 
 ## What the OpenCode plugin does
 
-The OpenCode plugin, `@cortexkit/opencode-openai-auth`, sends OpenCode's OpenAI requests to the Codex backend (`https://chatgpt.com/backend-api/codex/responses`) with a ChatGPT Plus or Pro login. It rewrites OpenCode's outbound OpenAI requests into Codex's request shape, filters the model list to the models a ChatGPT login can use, and zeroes provider costs for those models.
+The OpenCode plugin, `@cortexkit/opencode-openai-auth`, sends OpenCode's OpenAI requests to the Codex backend (`https://chatgpt.com/backend-api/codex/responses`) with a ChatGPT Plus or Pro login. It rewrites requests into Codex's shape, filters the model list to the models a ChatGPT login can use, and applies Codex context limits. Only OpenCode 1 zeroes displayed model costs, by default. OpenCode 2 keeps the host's prices.
 
 The plugin intentionally registers the built-in `openai` provider id. OpenCode loads external server plugins after its internal ones, so this package supersedes OpenCode's internal OpenAI auth hook without any change to your model configuration.
 
 | Package | Host | Purpose |
 | --- | --- | --- |
-| `@cortexkit/opencode-openai-auth` | OpenCode 1 and 2 | ChatGPT Plus/Pro OAuth, Codex request rewriting, model filtering, multiple accounts, quota tracking, cache keep-warm, and an optional OpenAI Responses WebSocket transport. |
+| `@cortexkit/opencode-openai-auth` | OpenCode 1 and 2 | ChatGPT Plus/Pro OAuth, Codex request rewriting, model filtering, multiple accounts, quota tracking and cache keep-warm. OpenCode 1 can opt into the plugin's WebSocket transport; OpenCode 2 uses the host's transports. |
 | `@cortexkit/pi-openai-auth` | Pi | Overrides Pi's built-in `openai-codex` provider with a CortexKit provider backed by Pi's OpenAI Codex Responses transport and OAuth primitives, adding multiple accounts, routing, quota limits and the vault. |
 
 ## Settings
@@ -32,7 +32,9 @@ Only an absolute path counts for either variable; an empty or relative value is 
 
 ### Separate installs
 
-Without an explicit settings-file opt-in, an install is **separate** when its resolved config file is a different file from that host's default `openai-auth.json`. OpenCode's default is `<XDG_CONFIG_HOME>/opencode/openai-auth.json` when `XDG_CONFIG_HOME` is absolute, otherwise `~/.config/opencode/openai-auth.json`, on every OS. Pi's default is `~/.pi/agent/openai-auth.json`; its resolved file is checked after Pi's agent-folder fallback described [below](#pi). Identity follows real paths, including links; a file not yet created is compared through its nearest existing parent.
+Without an explicit settings-file opt-in, an install is **separate** when its resolved config file is a different file from that host's default `openai-auth.json`. For this comparison on Linux, macOS and Windows, OpenCode's default is `<XDG_CONFIG_HOME>/opencode/openai-auth.json` when `XDG_CONFIG_HOME` is absolute, otherwise `~/.config/opencode/openai-auth.json`. Pi's default is `~/.pi/agent/openai-auth.json`; its resolved file is checked after Pi's agent-folder fallback described [below](#pi). Identity follows real paths, including links; a file not yet created is compared through its nearest existing parent.
+
+Use an absolute `XDG_CONFIG_HOME` if you set it. Without a higher-priority account path override, a relative value can select an OpenCode account file relative to the working directory, even though the comparison still uses `~/.config/opencode/openai-auth.json`. If those paths resolve to different files and there is no explicit settings-file opt-in, OpenCode treats the install as separate.
 
 A state-file override alone does not make an install separate, and neither does an override naming the default config file. A genuinely different config file selected by `OPENCODE_CONFIG_DIR`, `OPENCODE_OPENAI_AUTH_FILE`, `PI_CODING_AGENT_DIR` or `PI_OPENAI_AUTH_FILE` does. A separate install never reads the shared settings file: it keeps reading and writing preferences in its old account store, and its menus keep saving there.
 
@@ -60,7 +62,7 @@ Other limits to keep in mind:
 
 A host with no config file of its own, such as a vault-only Pi, reads the shared values after the move too, including the old store's `routing.mode` and `killswitch.enabled` preferences (now `routing_mode` and `killswitch_enabled`). For example, an OpenCode store using `sticky-balanced` with the killswitch on makes that Pi use both values instead of its previous defaults. It does not gain the other host's local per-account floors or single-store vault floor entries.
 
-If the settings file cannot be read or parsed **at start**, **the killswitch is on with the default floors (5% primary, 10% secondary) until the file is fixed**. Diagnostics names the file and its problems. An unreadable or unparseable file during a running process keeps its last-good snapshot. After a successful move, an omitted setting uses its declared default, never the old store's saved value.
+If the settings file cannot be read or parsed **at start**, **the killswitch is on with the default floors (5% primary, 10% secondary) until the file is fixed**. Diagnostics names the file and its problems. If the file becomes unreadable or unparseable while the process is running, it keeps the last accepted killswitch on/off setting, default and per-account killswitch floors, quota minimums and cache keep-warm hours. Other settings, such as routing mode and log level, are resolved again and can revert to their defaults. After a successful move, an omitted setting uses its declared default, never the old store's saved value.
 
 ### Per-host cache, diagnostics and Codex settings
 
@@ -127,6 +129,20 @@ Set `wait_for_reset` to `true` in the shared settings file to wait automatically
 
 On OpenCode, `log_level` accepts `"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"` or `"default"` (the default). `"default"`, or removing the setting, uses `OPENCODE_OPENAI_AUTH_LOG_LEVEL`, else `info`. A saved level other than `"default"` overrides that environment variable. The log level follows the shared file while the process runs: an external edit is applied when the settings watch sees it, normally within its one-second poll period plus reload time. A menu edit takes effect immediately in the editing process. A process still using its old store keeps its previous log-level timing.
 
+### Quota minimums and killswitch floors
+
+In shared settings, `killswitch_enabled` turns on the killswitch. `killswitch_default_primary` and `killswitch_default_secondary` set the default percentages to keep in the 5-hour and weekly windows. `killswitch_account_floors` overrides those defaults for individual accounts. Each entry has an account key, a host and both percentages, for example:
+
+```jsonc
+"killswitch_account_floors": [
+  { "account": "main", "host": "opencode", "primary": 5, "secondary": 10 }
+]
+```
+
+Use `opencode` for either OpenCode version or `pi` for Pi. Only vault account keys (starting with `vault:`) may use `both`. An entry for a specific host wins over a `both` entry for the same account, regardless of list order. If you are unsure of the account key, set its floor in `/openai` first and use the entry the menu saves.
+
+The separate `quota_minimum_remaining` setting takes one `{ "window": "primary", "floor": 5 }` entry per configured window (`primary` for 5 hours, `secondary` for a week). Its floors are also percentages remaining. When the plugin chooses an account, this policy can block it even when the killswitch is off. Thalamus can [choose an OpenCode 2 vault account](accounts-and-routing.md#routing) instead of using the plugin's quota plan. `quota_fail_closed_on_unknown` (off by default) also rejects a missing quota reading or a reported window whose reset has passed. Setting `quota_enabled` to `false` bypasses these quota minimum and unknown-quota checks, not the killswitch or other routing checks.
+
 ### Other environment variables
 
 | Environment variable | Purpose |
@@ -140,7 +156,7 @@ On OpenCode, `log_level` accepts `"error"`, `"warn"`, `"info"`, `"debug"`, `"tra
 
 ### Examples
 
-Opt into the WebSocket transport with the shared settings file (use the legacy fields in the table for a separate install):
+On OpenCode 1, opt into the WebSocket transport with the shared settings file (use the legacy fields in the table for a separate install):
 
 ```json
 {
@@ -185,7 +201,7 @@ Each runtime folder holds `config-dir.json`, which names the config folder it be
 
 ### The move from OpenCode's config folder
 
-Versions before this one kept these files in OpenCode's config folder. At its first start, the plugin copies them into the runtime folder, checks every copy byte for byte, records the move in `layout.json` in the runtime folder, and then removes the old files, comparing each one with its copy again just before removing it. Vault enrollment comes along unchanged.
+Earlier versions kept these files in OpenCode's config folder. At the first eligible startup or [setup run](commands.md#setup), the plugin copies them into the runtime folder, checks every copy byte for byte, records the move in `layout.json` in the runtime folder, and then removes the old files, comparing each one with its copy again just before removing it. Vault enrollment comes along unchanged.
 
 Only an OpenCode started without `OPENCODE_OPENAI_AUTH_STATE_FILE` and without a custom `OPENCODE_OPENAI_AUTH_FILE` moves the files. With either set, the plugin uses the moved sessions files once another start has moved them, and keeps every file in OpenCode's config folder until then. It also keeps them there, and touches nothing, when one of those paths points inside the runtime folder, when the runtime folder holds a runtime file the plugin did not put there, or when the runtime folder and OpenCode's config folder are the same folder (through a link or a mount).
 
@@ -193,20 +209,24 @@ The move waits while any other OpenCode process could still write the old files,
 
 If the move fails before writing `layout.json`, for example because the disk is full, the plugin keeps using the old files, logs the error once, and tries again at the next start. If it cannot record that it uses the old files, or cannot use or read its state folder at all, it refuses to start and names the folder and the error, rather than run where other OpenCode processes cannot see it. A damaged or unrecognised `layout.json` also refuses the start. If the runtime folder holds runtime files, keep them in place and restore a backup of `layout.json` for that OpenCode config folder before restarting. Do not delete the marker: the next start could use the old folder instead. The plugin tells you to delete the marker and restart only if it finds no runtime files in the runtime folder.
 
-After the marker is written, an old state file or any vault file whose bytes differ from its new copy is a credential conflict, both during the move's cleanup and when a later start retries cleanup. An old credential file that matches its copy but cannot be removed yet (on Windows, another program may still have it open) is logged once, and the next start tries the removal again. An old state or vault file that reappears after a finished move is also a conflict, even if its bytes match. The one exception is the vault enrollment state file of an approved enrollment: the move removes the old token but leaves that file in the old vault folder, byte for byte as it moved. Later starts accept that file there as long as it still says this OpenCode's enrollment is approved, or blocked only because its token is missing, and no token file is in the old vault folder. An older version that runs after the move rewrites the file that way, and the file holds no secret. Anything else there, such as an enrollment request in progress, a file that cannot be read as an enrollment state, another enrollment's name, or a token file next to it, is a conflict. Disconnect removes the file. The plugin refuses to start and names both paths: keep the newer one, delete the other, and restart OpenCode. It never merges the copies or chooses by timestamp: the old copy may hold the only live successor to a single-use OAuth refresh token. A file named by this process's override remains its own and is not a conflict. Differing or reappeared session files are left alone with a warning; reappeared sessions are also shown once in the Diagnostics section of `/openai`.
+After the marker is written, old account state or vault files that differ from their runtime copies cause a credential conflict, both during cleanup and when a later start retries it. An old credential file that matches its copy but cannot be removed yet (on Windows, another program may still have it open) is logged once, and the next start tries the removal again. An old state or vault file that reappears after a finished move is also a conflict, even if its bytes match. A file named by this process's override is not a conflict. Differing or reappeared session files are left alone with a warning; reappeared sessions are also shown once in Diagnostics in `/openai`.
 
-Here, newer means the copy written by the most recent successful sign-in or token refresh, not simply the file with the later modification time. If you cannot establish which copy holds the live credential, do not guess or resume both copies.
+The move deliberately leaves the old enrollment state for an approved vault enrollment but removes its old token. Later starts accept that state file if it still says this enrollment is approved, or blocked only because its token is missing, and no token file is next to it. An older version that runs after the move can rewrite the file that way. The file holds no secret. Other vault leftovers, such as a pending enrollment, an unreadable state, another enrollment's name or a token file, cause a conflict. Disconnect removes the retained state file.
+
+**If startup reports a credential conflict**, stop every OpenCode process and make private backups of both copies before moving anything. Do not delete either copy on the strength of the error message. Verify which copy has the live credential for each affected account or vault enrollment. Do not use file timestamps to choose: one account's recent refresh can make a file look newer even though another account's current token is only in the other copy.
+
+Keep the verified state at the **runtime path** named in the error, next to `layout.json` (vault files stay in its `openai-auth-vault/` folder). If the verified copy is in the old config folder, restore it to the runtime path. Move the conflicting old file out of the active config folder before restarting; even an identical old state file can block startup after a completed move. If neither copy has all the live credentials, or you cannot tell which credentials are current, preserve both backups and resolve or reauthenticate the affected accounts rather than guessing. Do not delete `layout.json` to resolve a conflict.
 
 What the move cannot see: it finds other OpenCode processes through the heartbeat and port files they leave in the state folder. Each port file must carry its own current-or-newer plugin version; a live process with an unversioned or older port file blocks the move even if a heartbeat with the same process id names a newer version. A short-lived tool from an older version that runs during the move and leaves neither, such as an older `opencode auth login`, can still write to the old folder without being seen by the fence. A differing or reappeared old credential file then refuses the next start as described above. A process is recognized by its process id alone, so an id reused by an unrelated process can delay the move.
 
 ### Downgrading
 
-A version from before the move looks only in OpenCode's config folder, so after the move it finds no accounts and no vault token. Nothing is lost. If OpenCode was connected to the vault, an older version finds the enrollment state the move left without its token, so it stays in vault mode and refuses requests until the folder is moved back. To go back to an older version, do one of these:
+A version from before the move looks for its runtime files in OpenCode's config folder by default. If OpenCode was connected to the vault, the older version finds the enrollment state the move left without its token, so it stays in vault mode but cannot send requests. Close every OpenCode process before switching versions, then use one of these options:
 
-- move `openai-auth-state.json`, `openai-auth-vault/` and the sessions files from the runtime folder back into OpenCode's config folder, and delete `layout.json` from the runtime folder so a later upgrade moves them again;
-- or set `OPENCODE_OPENAI_AUTH_STATE_FILE` to the state file in the runtime folder, for example `~/.local/state/cortexkit/openai-auth/opencode/openai-auth-state.json`. The older version then reads the state file and the vault folder from there.
+- **Restore the old layout.** Make private backups of the runtime files and any old copies first. Resolve any credential conflict as described above. Move any leftover `openai-auth-vault/` directory in OpenCode's config folder aside before moving back the complete runtime vault directory, if present. Move `openai-auth-state.json` and the sessions files that exist back into the config folder as well. Check that the state and sessions files are directly in the config folder and that the vault token, enrollment state and roster, when present, are directly in its `openai-auth-vault/` directory, not nested in another `openai-auth-vault/`. Only after verifying that the restore is complete, remove `layout.json` from the runtime folder so a later upgrade can move the files again.
+- **Keep the runtime layout.** Set `OPENCODE_OPENAI_AUTH_STATE_FILE` to the state file in the runtime folder, for example `~/.local/state/cortexkit/openai-auth/opencode/openai-auth-state.json`. The older version then reads the state file and the vault folder from there. Leave `layout.json` in place.
 
-Close every OpenCode process before switching versions or moving credentials. Do not run an older version against the old copies while a newer version uses the runtime folder: refreshing either copy can spend the token held by the other. If the old version recreates the state file or vault files in the config folder, a later upgrade refuses to start until you resolve the two-path conflict above. Delete `layout.json` only for the explicit move-back procedure or when the damaged-marker message says there are no runtime files in the runtime folder, not to bypass a credential conflict.
+Do not run an older version against the old copies while a newer version uses the runtime folder: refreshing either copy can spend the token held by the other. If the old version recreates the state file or vault files in the config folder while the runtime layout is still active, a later upgrade refuses to start until you resolve the two-path conflict above.
 
 ## Pi
 

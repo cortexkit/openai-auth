@@ -16,14 +16,16 @@ Paths below are relative to the repository root.
 
 On OpenCode (both versions share the files):
 
-- **Settings and the account roster:** `openai-auth.json` in OpenCode's config folder (`OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`), or the file `OPENCODE_OPENAI_AUTH_FILE` names. It holds no credential.
+- **Account roster:** `openai-auth.json` in OpenCode's config folder (`OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`), or the file `OPENCODE_OPENAI_AUTH_FILE` names. It holds no credential. Separate installs and processes that haven't moved their preferences still use the roster's legacy settings.
 - **The runtime folder:** the state file `openai-auth-state.json` (tokens), the vault folder `openai-auth-vault/` (enrollment, roster) and the Codex sessions files (`openai-auth-sessions.json` for OpenCode 1, `openai-auth-sessions-opencode2.json` for OpenCode 2). They live in `$XDG_STATE_HOME/cortexkit/openai-auth/opencode/` (default `~/.local/state`) for the config folder `~/.config/opencode`, and in `.../opencode-<16 hex>/` for any other config folder. Older installs kept them in the config folder; a one-time move takes them out (see Runtime folder move). `OPENCODE_OPENAI_AUTH_STATE_FILE` overrides the state file.
 - **Machine-wide, beside the runtime folders** in `$XDG_STATE_HOME/cortexkit/openai-auth/`: `sidebar-state.json` (the sidebar snapshot and seven-day session pins; `OPENCODE_OPENAI_AUTH_SIDEBAR_STATE_FILE` overrides it), `processes/<pid>.json` (process heartbeats) and `rpc/` (loopback RPC port files).
 - **OpenCode's own login slot:** OpenCode 1's `auth.json`, key `openai`. Before the pool migration it holds the main account's login; after it, a placeholder that is never sent. OpenCode 2's credential table only ever receives a placeholder.
 
 On Pi, `openai-auth.json` lives in Pi's agent folder (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`; `PI_OPENAI_AUTH_FILE` overrides it). The state file and vault folder sit beside it (`PI_OPENAI_AUTH_STATE_FILE` overrides the state file). Pi's own login stays in Pi's `auth.json`. None of Pi's files move.
 
-`packages/opencode/src/core/account-paths.ts` and `packages/pi/src/store-paths.ts` are the only places these rules are written. The store code takes both paths as arguments and resolves nothing, so a lock and the write it guards can never disagree about which file they mean.
+OpenCode 1, OpenCode 2 and Pi use the separate [shared settings file](docs/configuration.md#settings), `openai-auth.jsonc`, once their preferences have moved there. `packages/core/src/settings-definition.ts` declares those preferences, and `settings-port.ts` handles writes. The shared file never holds account records.
+
+`packages/opencode/src/core/account-paths.ts` and `packages/pi/src/store-paths.ts` resolve account-store paths; `packages/core/src/settings-install.ts` decides which installs use shared settings and where. Store code takes paths as arguments and resolves nothing, so a lock and the write it guards can never disagree about which file they mean.
 
 ## Terms
 
@@ -35,7 +37,7 @@ On Pi, `openai-auth.json` lives in Pi's agent folder (`PI_CODING_AGENT_DIR`, els
 - **Route:** a vault account as a routing row. It holds no token.
 - **Receipt:** what the vault returns for one send: a token and the record version it came from.
 - **Roster:** the vault accounts this host saw on its last list, with their quota, order and declined state (`<host>-roster.json` in the vault folder). It holds no token.
-- **Routing mode:** `main-first`, `fallback-first` or `sticky-balanced`, set in `/openai` → Routing.
+- **Routing mode:** `ordered`, `main-first`, `fallback-first` or `sticky-balanced`, set in `/openai` → Routing. The shared key is `routing_mode`; the legacy field is `routing.mode`.
 - **Pin:** in sticky-balanced, the account a session was placed on.
 - **Admission:** whether an account may serve a request now, judged from its quota, killswitch floors, limit marks and credential.
 - **Killswitch floor:** a minimum percentage of a quota window an account must keep; below it, the account is not admitted.
@@ -48,13 +50,13 @@ On Pi, `openai-auth.json` lives in Pi's agent folder (`PI_CODING_AGENT_DIR`, els
 
 | Layer | Where | Role |
 |---|---|---|
-| OpenCode 1 plugin | `packages/opencode/src/index.ts` | Auth loader and fetch override, legacy path, model rules, quota recording, sidebar writes, the `/openai` command hook. |
+| OpenCode 1 plugin | `packages/opencode/src/index.ts` | Auth loader and fetch override, legacy path, applies shared model rules, quota recording, sidebar writes, the `/openai` command hook. |
 | OpenCode 1 request path | `packages/opencode/src/core/pool-request.ts` | Routes one request over pool rows or vault routes. |
 | Codex wire | `packages/opencode/src/codex-request.ts`, `codex-sessions.ts` | Rewrites requests into Codex's shape; keeps each session's thread id across restarts. |
 | OpenCode 1 transports | `packages/opencode/src/ws.ts`, `ws-pool.ts`, `raw-ws*.ts` | Optional WebSocket transport with continuation, prewarm and HTTP fallback. |
 | OpenCode 2 plugin | `packages/opencode/src/v2/` | `setup.ts` wires the pool, vault and hooks; `adapter.ts` answers common-auth's OpenCode 2 installer; `codex-wire.ts` rewrites HTTP bodies and WebSocket frames. |
 | Pi extension | `packages/pi/src/` | `index.ts` registers the provider; `runtime.ts` and `pool-request.ts` route each request; `pool-source.ts` reads Pi's pool. |
-| Shared core | `packages/core/src/` | Account store wrappers, OAuth, routing rules, limits, quota, the vault, reset credits, the `/openai` menu, redaction. |
+| Shared core | `packages/core/src/` | Account store wrappers, settings, OAuth, routing rules, limits, quota, the vault, reset credits, the `/openai` menu, redaction. Codex model rules, body shaping, HTTP helpers and dump-size scanning also live here. |
 | Pool and migration | `packages/opencode/src/core/pool-*.ts`, `host-slot.ts`, `version-fence.ts`, `process-heartbeat.ts` | Reading the pool for requests, migrating into it, adopting later logins. |
 | Runtime layout | `packages/opencode/src/core/runtime-layout.ts`, `account-paths.ts` | The one-time move of runtime files out of OpenCode's config folder. |
 | Keep-warm | `packages/core/src/cachekeep.ts`, `packages/opencode/src/v2/cache-keep.ts`, `packages/pi/src/cache-keep.ts` | Replays a session's last request to keep its prompt cache alive. |
@@ -65,7 +67,7 @@ On Pi, `openai-auth.json` lives in Pi's agent folder (`PI_CODING_AGENT_DIR`, els
 
 ## A request, per host
 
-**OpenCode 1.** The auth loader returns a `fetch` that receives every OpenAI request. It reads the vault's authority first. In vault or hosted mode the request goes to `servePooled`, which routes over vault routes alone. Otherwise, if OpenCode's slot holds the pool placeholder and the install is migrated, `servePooled` routes over pool rows. Otherwise the legacy path serves the slot's own login and the old fallback roster. Each path rewrites the request into Codex's shape, sends it (HTTP, or WebSocket when `webSockets` is on), records quota from the response, and writes the sidebar.
+**OpenCode 1.** The auth loader returns a `fetch` that receives every OpenAI request. It reads the vault's authority first. In vault or hosted mode the request goes to `servePooled`, which routes over vault routes alone. Otherwise, if OpenCode's slot holds the pool placeholder and the install is migrated, `servePooled` routes over pool rows. Otherwise the legacy path serves the slot's own login and the old fallback roster. Each path rewrites the request into Codex's shape, sends it over HTTP or the optional WebSocket transport, records quota from the response, and writes the sidebar.
 
 **OpenCode 2.** `v2/setup.ts` runs once per location (project). It builds the pool source over the same files OpenCode 1 uses, starts the migration lifecycle, connects the vault, and installs common-auth's OpenCode 2 hooks with openai-auth's adapter. The host sends the request; the hooks choose the account (`chooseAccount`), set its bearer and `chatgpt-account-id`, rewrite the body or WebSocket frame, read quota from headers and `codex.rate_limits` frames, and decide retries. Title, compaction and generate requests follow the session's current account (`v2/session-accounts.ts`). An install that hasn't migrated yet migrates on the first OpenCode 2 start, behind the same version fence as on OpenCode 1. Until then the pool serves nothing, pool requests are refused locally, and a credential that isn't the plugin's placeholder passes through untouched.
 
@@ -80,12 +82,12 @@ On Pi, `openai-auth.json` lives in Pi's agent folder (`PI_CODING_AGENT_DIR`, els
 `prepareCodexRequest` (`packages/opencode/src/codex-request.ts`) makes a request look like it came from the official Codex CLI: Codex headers and client version (`CODEX_VERSION`), a UUIDv7 thread id per host session and turn id per user turn, turn metadata, and Codex's body key order. The thread id doubles as the prompt-cache key, so `codex-sessions.ts` stores it per session (thread ids only, never a token) and a restart keeps the cache.
 
 - **Reasoning effort:** on OpenCode 1, OpenCode 2 and Pi, GPT-6 and later requests keep the effort the session opened with, and a later change travels as a `configuration_update` input item before the new user turn. A changed request-level effort would invalidate the cached prefix. Title, compaction and summary requests do not participate.
-- **Responses Lite:** a compact request shape for the models the backend marks Lite (`RESPONSES_LITE_MODELS`). It's off unless the `responsesLite` setting is on.
-- **Models:** `codexOAuthModelListed` and `codexOAuthModelLimit` in `packages/opencode/src/codex-models.ts` decide which models a ChatGPT login is offered and their context windows. OpenCode 2 applies the same rules through `v2/models.ts`. Pi registers its own fixed model list.
+- **Responses Lite:** a compact request shape for the models the backend marks Lite (`RESPONSES_LITE_MODELS`). It is off by default; set `responses_lite` in shared settings (`responsesLite` in OpenCode's legacy store). OpenCode 2 uses the Lite shape only over HTTP.
+- **Models:** `codexOAuthModelListed` and `codexOAuthModelLimit` in `packages/core/src/codex-models.ts` decide which models a ChatGPT login is offered and their context windows. OpenCode 2 applies the same rules through `v2/models.ts`. Pi registers its own fixed model list.
 
 ## Transports and no replay
 
-OpenCode 1 sends over HTTP by default. With `webSockets` on, a session reuses a socket (`ws-pool.ts`), prewarms a new user turn, and chains turns with `previous_response_id`; `rawWebSocket` switches to the hand-rolled client in `raw-ws-bun.ts` or `raw-ws-node.ts`. A socket that can't serve falls back to HTTP for the session, and a request too big for a WebSocket frame (close 1009) is sent again over HTTP if nothing has streamed yet. OpenCode 2 uses the host's own HTTP and WebSocket transports. Pi uses pi-ai's Codex stream with a WebSocket shim (`packages/pi/src/raw-ws-node.ts`).
+OpenCode 1 sends over HTTP by default. With `web_sockets` on, a session reuses a socket (`ws-pool.ts`), prewarms a new user turn, and chains turns with `previous_response_id`; `raw_web_socket` switches to the hand-rolled client in `raw-ws-bun.ts` or `raw-ws-node.ts`. The legacy store uses `webSockets` and `rawWebSocket`. A socket that can't serve falls back to HTTP for the session, and a request too big for a WebSocket frame (close 1009) is sent again over HTTP if nothing has streamed yet. OpenCode 2 uses the host's own HTTP and WebSocket transports. Pi uses pi-ai's Codex stream with a WebSocket shim (`packages/pi/src/raw-ws-node.ts`).
 
 **No replay after output.** The host keeps what it has shown and runs tool calls as they arrive, so sending a request again after output started would duplicate text and re-run tools. So:
 
@@ -95,7 +97,7 @@ OpenCode 1 sends over HTTP by default. With `webSockets` on, a session reuses a 
 
 ## Accounts and the pool migration
 
-The pool is one store for both OpenCode hosts and Pi's own copy for Pi. `PoolAccountSource` (`packages/opencode/src/core/pool-account-source.ts`) is what a request reads, under one rule: a request waits on a store lock only to get a usable token. Rows are read lock-free into memory and re-read only when the files changed. A token inside its refresh window is refreshed in the background; a request waits only for an expired one. Quota from responses is merged in memory at once and written to the store in the background.
+The pool is one store for both OpenCode hosts and a separate store for Pi. OpenCode requests read through `PoolAccountSource` (`packages/opencode/src/core/pool-account-source.ts`). Rows are read without a lock and re-read only when the files change. When a token is due for refresh, the normal request path starts the refresh in the background unless the access token or expiry is missing, or at most one minute of validity remains. In those cases the request waits for a due refresh, unless refresh backoff prevents it. Quota from responses is merged in memory at once and written to the store in the background.
 
 The migration (`packages/opencode/src/core/pool-migration.ts`) moves the slot's login and the old roster into the pool and writes the placeholder into the slot. It never runs on the request path; `pool-lifecycle.ts` runs it in the background and retries on a backoff, then keeps adopting logins that later land in the slot.
 
@@ -109,7 +111,7 @@ The migration (`packages/opencode/src/core/pool-migration.ts`) moves the slot's 
 
 - **Exclusive:** while enrolled, the vault's routes are the only accounts routed. No pool row, slot login or Pi login is used, refreshed, polled or warmed. A request no vault account can serve is refused locally with a fixed vault-mode message; there is no fallback to local accounts.
 - **One token per send:** a route holds no token. Each send asks the vault (`send`), so a revoked enrollment or a changed record takes effect on the next request. A 401 on a served credential is reported to the vault with the record version that send used, and nothing else is reported.
-- **Last good token:** when the vault can't be reached, common-auth's consumer reuses the token it last served each account, in memory only, until that token expires. An explicit vault refusal drops it at once.
+- **Last good token:** when the vault can't be reached, common-auth's consumer can reuse the token last served for an account from memory, but only while more than one minute remains before expiry. An explicit vault refusal drops it at once.
 - **First roster:** a request in vault mode waits at most 2 seconds (`VAULT_FIRST_ROSTER_WAIT_MS`) for the vault's first account list.
 - **Quota:** read from insula when insula has a reading for the account, else polled from the provider. Quota from responses is recorded into the roster, and the `x-codex-*` headers of each vault-served reply are also reported to the vault, so insula sees them without polling.
 
@@ -123,7 +125,7 @@ Hosted mode follows `vaultAuthority` from common-auth. When the environment has 
 - **No-replay gate:** a request that can't be sent twice goes to one account and is never retried on another.
 - **Prepaid credits:** an account whose free quota is used up but whose workspace credits are usable serves only when no account has free quota left.
 
-The ordered modes try the next admitted account on a configured fallback status (default 401, 403 and 429). Sticky-balanced keeps a session on its pin until the account is confirmed unable to serve. It places a new session on the account with the least quota pressure, counting the pending bytes of other sessions just placed (`packages/core/src/pool-session-pins.ts`). Pins live in `sidebar-state.json` for seven days on OpenCode 1. OpenCode 2 keeps them in memory (`v2/pins.ts`) and only projects them to the sidebar file. Pi keeps them in memory for the process.
+The ordered modes try the next admitted account on a configured fallback status (default 401, 403 and 429). Sticky-balanced keeps a session on its pin until the account is confirmed unable to serve. It places a new session on the account with the least quota pressure, including pending placements (`packages/core/src/pool-session-pins.ts`). OpenCode 2 selects before it sees the request body, so it counts placements in equal units rather than measuring input bytes. Pins live in `sidebar-state.json` for seven days on OpenCode 1. OpenCode 2 keeps them in memory (`v2/pins.ts`) and only projects them to the sidebar file. Pi keeps them in memory for the process.
 
 On OpenCode 2 in vault mode, when Thalamus's routing accessor (`globalThis[Symbol.for('cortexkit.routing')]`) is present, routing decides which vault account serves (`packages/core/src/vault-routing.ts`, `v2/adapter.ts`). OpenCode 1 doesn't ask, because Thalamus never starts an OpenCode 1 host. Pi doesn't ask, because its requests carry no marker of what they are for.
 
@@ -139,7 +141,7 @@ On OpenCode 2 in vault mode, when Thalamus's routing accessor (`globalThis[Symbo
 The shared limit policy (`@cortexkit/common-auth/limits`, adopted in `packages/core/src/limit-*.ts` and `packages/opencode/src/core/limit-source.ts`) records limit marks per account and per login, and decides after a limit whether to wait on the same account or switch.
 
 - **Proof of exhaustion:** only a named failed frame or a `usage_limit_reached` error proves an account is exhausted. A bare 429 is a short cooldown, not exhaustion.
-- **Wait or switch:** a session waits on its account only when the provider confirmed the reset and the reset comes before the session's prompt cache would expire. Switching accounts loses the cache. The cap is the routing setting **Longest wait on the same account** (`routing.maxSameAccountWait`: don't wait, 15 minutes by default, or until the cache expires). The cache lifetime is 30 minutes for GPT-5.6 and later and 5 minutes for older models (`ttlForModel` in `packages/core/src/session-cache-activity.ts`). A session waits at most once per user turn.
+- **Wait or switch:** an ordinary same-account hold needs a confirmed reset before the session's prompt cache would expire. Switching accounts loses the cache. **Longest wait on the same account** caps the hold: `max_same_account_wait` in shared settings takes `"off"`, `"15m"` (default), or `"cache"`. The legacy field `routing.maxSameAccountWait` takes `0`, `15`, or `"max"`. The cache lifetime is 30 minutes for GPT-5.6 and later and 5 minutes for older models (`ttlForModel` in `packages/core/src/session-cache-activity.ts`). A session waits at most once per user turn. The separate [`wait_for_reset` setting](docs/configuration.md#routing-wait-and-log-level) can allow a wait when all accounts are blocked even if ordinary same-account waits are off.
 - **Per host:**
   - OpenCode 1 doesn't wait inside the plugin; it returns a 429 with `Retry-After`, and OpenCode's retry goes to the same account.
   - OpenCode 2 holds the retry through the host's retry hook.
@@ -171,7 +173,7 @@ On OpenCode 1, the server process writes `sidebar-state.json` and the TUI (`pack
 
 ## Runtime folder move
 
-OpenCode 2 watches its config folder, so files the plugin rewrites every few seconds must not live there. `packages/opencode/src/core/runtime-layout.ts` moves the state file, the vault folder and the sessions files to the runtime folder once, at plugin start:
+OpenCode 2 watches its config folder, so files the plugin rewrites every few seconds must not live there. `packages/opencode/src/core/runtime-layout.ts` moves the state file, the vault folder and the sessions files to the runtime folder once, at plugin startup or during the setup command's initial layout check:
 
 - **One layout per process:** a process fixes its layout for a config folder before it builds the vault, the store or a sessions store, and never switches while it runs, because a live switch would race writes already in flight.
 - **When it may move:** only while no live process could still write the old files (an older version, or one on the legacy layout, read from the heartbeats). A process that can't record its choice in its heartbeat refuses to start.
@@ -190,14 +192,14 @@ The logger (`packages/core/src/logger.ts`, file set by `packages/opencode/src/lo
 4. **Unknown quota blocks.** Admission never treats a missing reading as headroom.
 5. **One refresh per token family.** OpenAI refresh tokens are single-use, so two refreshes of one token log the account out. Token refreshes take the store's locks, and the pool migration waits behind the version fence so an older version never refreshes a token the pool also refreshes.
 6. **Fixed refusal texts.** Refusals carry no account label, id, number or provider text, because OpenCode 1 retries errors whose text matches its patterns.
-7. **Path rules live in one place.** Only `account-paths.ts` and `store-paths.ts` resolve file locations; store code takes paths as arguments.
+7. **Store code takes paths as arguments.** Account-store path selection lives in `account-paths.ts` and `store-paths.ts`; shared settings resolve separately in `settings-install.ts`.
 8. **Credentials never cross into logs, dumps, the sidebar, RPC payloads or menus.** Menu payloads project account fields explicitly, and every output path is redacted.
 
 ## Failure handling
 
-- **Vault unreachable:** the last good token serves each account until it expires; then the request is refused with a fixed message.
+- **Vault unreachable:** an account can serve with a retained token only while more than one minute remains before expiry. Without a usable token, the request is refused with a fixed message.
 - **No account can serve:** the last path tries an exhausted account. With none, the request is refused locally; on OpenCode 1 the refusal is a 429 whose `Retry-After` comes from the blocking reset.
-- **Store lock contention:** request-path reads stay lock-free and fall back to the last snapshot; background writes log at warn. A request waits on a lock only to refresh an expired token.
+- **Store lock contention:** request-path reads stay lock-free and fall back to the last snapshot; background writes log at warn. When a due refresh needs a lock, an OpenCode request waits if the access token or expiry is missing, or at most one minute of validity remains. Refresh backoff still applies.
 - **Limits state unreadable:** requests are served with tracking off and a warning logged once.
 - **WebSocket failure:** before output, retried or moved to HTTP; after output, ended with the fixed message (OpenCode 1).
 - **Sidebar, RPC or dump failure:** logged at warn and ignored; a turn never fails for them.

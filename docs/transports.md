@@ -4,13 +4,13 @@ These settings apply to OpenCode 1. On [OpenCode 2](opencode-2.md), OpenCode 2's
 
 The plugin reaches the Codex backend over plain HTTP or over the OpenAI Responses WebSocket. The transport choice does not affect prompt-cache behavior or quota tracking (both transports report quota per turn); it only affects connection style and streaming.
 
-| Transport | Enable with | Streaming | Notes |
+| Transport | Enable in shared settings | Streaming | Notes |
 | --- | --- | --- | --- |
 | HTTP (default) | — | Server-sent events | Simplest and the default. One request and response per turn step. |
-| Native WebSocket | `webSockets: true` | Coarse | Uses the runtime's native WebSocket with a session-keyed connection pool and `previous_response_id` continuation chaining. Native clients can batch frames, so streaming is coarser than Codex's raw client. |
-| Hand-rolled WebSocket | `webSockets: true` + `rawWebSocket: true` | Codex-style incremental | A hand-rolled RFC 6455 client. Bun uses `Bun.connect`; Node and OpenCode Desktop use `node:net`/`node:tls`. It exists only to surface Codex-style incremental streaming (token by token rather than batched). |
+| Native WebSocket | `web_sockets: true` | Coarse | Uses the runtime's native WebSocket with a session-keyed connection pool and `previous_response_id` continuation chaining. Native clients can batch frames, so streaming is coarser than Codex's raw client. |
+| Hand-rolled WebSocket | `web_sockets: true` and `raw_web_socket: true` | Codex-style incremental | A hand-rolled RFC 6455 client. Bun uses `Bun.connect`; Node and OpenCode Desktop use `node:net`/`node:tls`. It exists only to surface Codex-style incremental streaming (token by token rather than batched). |
 
-The settings and their environment variables are listed in [Configuration](configuration.md#settings).
+Legacy stores use `webSockets` and `rawWebSocket`. For environment overrides, see [Configuration](configuration.md#opencode-transport-and-diagnostics-settings).
 
 WebSocket continuation chaining relies on `previous_response_id`, which only resolves on the connection that produced it. A dropped or reconnected socket discards its continuation and starts a fresh chain.
 

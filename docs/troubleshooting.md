@@ -13,17 +13,19 @@ Token values and authorization and cookie headers are redacted from the log. Con
 
 ## Request dumps
 
-Request dumps write the final Codex request bodies and redacted request metadata, for debugging prompt-cache behavior. Turn them on from the Diagnostics section of `/openai`, with `"dump": true` in the config file, or for one run:
+Request dumps write the final Codex request bodies and redacted request metadata, for debugging prompt-cache behavior. Turn them on in Diagnostics in `/openai`, or set `"request_dumps": true` in shared settings (`"dump": true` in a legacy store). To turn them on for one run on Linux or macOS:
 
 ```sh
 CORTEXKIT_OPENAI_AUTH_DUMP=1 opencode
 ```
 
-Each request produces `.body.json`, `.meta.json` and `.request.json` files in the dump directory (OS temp dir: `opencode-openai-auth-dumps`, or `dumpDir` / `OPENCODE_OPENAI_AUTH_DUMP_DIR`; see [Configuration](configuration.md#settings)).
+On Windows, the one-run command is `cmd /c "set CORTEXKIT_OPENAI_AUTH_DUMP=1&& opencode"`.
 
-OpenCode 1 and 2 share a default **512 MiB** dump retention cap. Set `OPENCODE_OPENAI_AUTH_DUMP_MAX_BYTES` (or `dumpMaxBytes` in the config) to a nonnegative integer byte count to change it; `0` disables cleanup. Invalid values use the default with one warning. The background sweep evicts the oldest whole dumps, at most once every five minutes after successful writes. Recent dumps are protected for one minute, and the newest write is kept, so usage can exceed the cap. Another eligible successful write must trigger a sweep to reclaim excess bytes; while idle, the excess can persist. Unrelated files are not removed. The Diagnostics dump line shows the directory's current size and cap when you open `/openai`; it does not scan the directory during requests. See [Configuration](configuration.md#settings) for default paths on Linux, macOS and Windows.
+Dumps produce `.body.json`, `.meta.json` and, when request metadata is available, `.request.json` files. By default they go into `opencode-openai-auth-dumps` in the OS temporary directory. To choose a directory, set `dump_dir` in shared settings (`dumpDir` in a legacy store) or use `OPENCODE_OPENAI_AUTH_DUMP_DIR`.
 
-Turn dumps off after debugging: `.body.json` files contain the full rewritten prompt and request body. Turning them off through `/openai` updates the shared config file; all OpenCode 1 and 2 processes using that file pick up the change at their next dump decision, without restarting. The check is stat-gated: unchanged config is not reread, and an explicit `CORTEXKIT_OPENAI_AUTH_DUMP` override still wins (restart a process launched with `CORTEXKIT_OPENAI_AUTH_DUMP=1` without that override to turn it off). Turning dumps off does not delete existing files. To analyze a **cache cliff**, a sudden drop in prompt-cache hits between turns, see [Development](development.md#analyzing-cache-cliffs).
+OpenCode 1 and 2 share a default **512 MiB** dump retention cap. To change it, set `dump_max_bytes` in shared settings (`dumpMaxBytes` in a legacy store) or use `OPENCODE_OPENAI_AUTH_DUMP_MAX_BYTES`. Use a nonnegative integer byte count; `0` disables cleanup. Invalid values use the default with one warning. The background sweep evicts the oldest whole dumps, at most once every five minutes after successful writes. Recent dumps are protected for one minute, and the newest write is kept, so usage can exceed the cap. Another eligible successful write must trigger a sweep to reclaim excess bytes; while idle, the excess can persist. Unrelated files are not removed. The Diagnostics dump line shows the directory's current size and cap when you open `/openai`; it does not scan the directory during requests. See [Configuration](configuration.md#opencode-transport-and-diagnostics-settings) for default paths on Linux, macOS and Windows.
+
+Turn dumps off after debugging: `.body.json` files contain the full rewritten prompt and request body. A menu change takes effect immediately in the editing process. Other OpenCode 1 and 2 processes using the shared file see it after their settings watcher reloads the file. A process still using a legacy store checks at its next dump decision and rereads that file only if it changed. A valid `CORTEXKIT_OPENAI_AUTH_DUMP` override wins in either case: restart a process launched with `CORTEXKIT_OPENAI_AUTH_DUMP=1` without that override to turn dumps off. Turning them off does not delete existing files. To analyze a **cache cliff**, a sudden drop in prompt-cache hits between turns, see [Development](development.md#analyzing-cache-cliffs).
 
 ## OpenCode keeps using an old build
 

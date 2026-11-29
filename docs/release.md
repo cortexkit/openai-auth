@@ -30,7 +30,9 @@ Create and push the release tag:
 ./scripts/release.sh 0.2.0
 ```
 
-The script refuses an existing tag or a dirty working tree, and asks before releasing from a branch other than `main` or `master`. It syncs the version into both `package.json` files, `packages/opencode/src/version.ts` and the pinned install lines in the documentation (`scripts/version-sync.mjs`), runs the format check, lint, typecheck, tests and build, then commits, tags and pushes.
+The script refuses an existing tag or a dirty working tree, and asks before releasing from a branch other than `main` or `master`. It syncs the version into both `package.json` files, `packages/opencode/src/version.ts` and the pinned install lines in the documentation (`scripts/version-sync.mjs`).
+
+It always runs `scripts/gate.sh --fast`, including packaging tests. It skips the full local suite (`bun run test`) only if the exact source commit, before the version edits, has a completed, successful CI run triggered by a push to `main`. All four required jobs must have succeeded: Linux `check`, macOS `check-macos`, and `runtime-layout-windows` on both `windows-latest` and `windows-2022`. After the checks, it commits the version changes if needed, tags the release, and pushes the branch and tag together in one atomic push.
 
 Wait for GitHub Actions:
 

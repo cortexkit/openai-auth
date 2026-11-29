@@ -20,6 +20,9 @@ Each package keeps its tests in `src/tests/`. `@cortexkit/common-auth` (the libr
 
 - `index.ts`: the command seam (`buildDialogPayload`, `applyCommand`), kept small because it runs credential scrubbing; `internal.ts`: everything else the hosts import. `src/tests/export-surface.test.ts` fails when the seam exposes a command body or a store, OAuth or reset entry point.
 - `accounts.ts`: the account store types and the legacy fallback manager. `oauth.ts`: PKCE, browser and device logins, JWT claims. `provider.ts`: token refresh and the `wham/usage` quota fetch.
+- `settings-definition.ts`, `settings-install.ts`, `settings-snapshot.ts`, `settings-port.ts`: shared settings, install selection, live reads and writes.
+- `codex-models.ts`: shared ChatGPT model allow/deny rules, context windows and reasoning-variant sources. `codex-effort.ts` and `codex-lite.ts`: reasoning effort and Responses Lite shaping.
+- `codex-body.ts`, `codex-http.ts`: shared Codex request body and HTTP helpers. `dump-size.ts`: shared dump-size scan.
 - `pool-routing.ts`: the routing every host uses (OpenCode on a migrated install, Pi always). `pool-session-pins.ts`, `pool-source-state.ts`, `pool-quota.ts`: sticky placement and pool state shared by OpenCode 2 and Pi.
 - `limit-*.ts`, `routing-wait.ts`, `session-cache-activity.ts`, `quota-refusal.ts`: the shared limit policy as openai-auth adopts it.
 - `quota-manager.ts`, `quota-normalize.ts`, `refresh-all-quota.ts`, `insula-quota.ts`: quota cache, intake and polling.
@@ -30,17 +33,15 @@ Each package keeps its tests in `src/tests/`. `@cortexkit/common-auth` (the libr
 ## `packages/opencode/src`
 
 - `index.ts`: the OpenCode 1 plugin: auth loader, fetch override, legacy path, `/openai` hook. `bin.ts` and `setup.ts`: the `opencode-openai-auth setup` command.
-- `codex-models.ts`: the shared ChatGPT model allow/deny rules, context windows and reasoning-variant sources.
 - `reset-target.ts`: reset-credit account and bearer resolution, and auth-persistence errors.
 - `sidebar-snapshot.ts`: sidebar snapshot builders, pushed quota metadata and session-id resolution.
-- `codex-effort.ts`: mid-conversation reasoning effort and Responses Lite request shaping.
-- `codex-request.ts`, `codex-body.ts`, `codex-sessions.ts`: the Codex request shape and the per-session thread ids.
-- `ws.ts`, `ws-pool.ts`, `raw-ws*.ts`, `codex-http.ts`: OpenCode 1's WebSocket transport and its HTTP fallback.
+- `codex-request.ts`, `codex-sessions.ts`: the OpenCode 1 Codex request builder and per-session thread ids.
+- `ws.ts`, `ws-pool.ts`, `raw-ws*.ts`: OpenCode 1's WebSocket transport.
 - `core/`: host-owned machinery: `pool-request.ts` (one request over the pool or vault), `pool-account-source.ts`, `pool-migration.ts`, `pool-lifecycle.ts`, `host-slot.ts`, `version-fence.ts`, `process-heartbeat.ts`, `runtime-layout.ts`, `account-paths.ts`, `limit-source.ts`, `shared-vault.ts`, `cachekeep.ts`, `background-quota-refresh.ts`.
 - `v2/`: the OpenCode 2 plugin: `server.ts` (entry), `setup.ts` (wiring), `adapter.ts` (answers common-auth's installer), `codex-wire.ts` and `frame-*.ts` (request and frame rewrites), `login.ts`, `models.ts`, `pins.ts`, `session-accounts.ts`, `cache-keep.ts`, `control-plane.ts`, `menu.ts`, `sidebar-publisher.ts`.
 - `auth/`: the `/login openai` methods and the `opencode auth login` account menu (`methods.ts`), and the doctor checks (`doctor.ts`).
 - `sidebar-state.ts`: the sidebar snapshot file and the OpenCode 1 session pins. `tui.tsx`, `tui/`: the sidebar and dialogs (OpenCode 1 in `tui.tsx`, OpenCode 2 in `tui/v2.tsx`). `rpc/`: the loopback RPC between server and TUI.
-- `config.ts`: settings from environment and `openai-auth.json`. `logger.ts`, `dump.ts`, `dump-size.ts`: the log file and request dumps.
+- `config.ts`: environment overrides, shared settings reads and legacy settings from `openai-auth.json`. `logger.ts`, `dump.ts`: the log file and request dumps.
 - `scripts/build-tui.ts`: precompiles the TUI into `src/tui-compiled/` at build time.
 
 ## `packages/pi/src`
@@ -52,9 +53,9 @@ Each package keeps its tests in `src/tests/`. `@cortexkit/common-auth` (the libr
 ## Where to add new code
 
 - **Routing or admission behaviour:** `packages/core/src/pool-routing.ts`, so OpenCode 1, OpenCode 2 and Pi all get it. The legacy OpenCode 1 path in `packages/opencode/src/index.ts` changes only for fixes.
-- **A Codex request rewrite:** `packages/opencode/src/codex-request.ts`. OpenCode 2 reaches it through `v2/codex-wire.ts`; check both the HTTP body and the WebSocket frame.
+- **A Codex request rewrite:** shared shape rules live in `packages/core/src/codex-body.ts`. OpenCode 1's entry is `packages/opencode/src/codex-request.ts`; OpenCode 2's is `packages/opencode/src/v2/codex-wire.ts`. Check both the HTTP body and the WebSocket frame.
 - **A `/openai` menu item:** `packages/core/src/commands.ts` for something every host has. A host-only item goes in the host's menu options: `packages/opencode/src/commands.ts` for OpenCode, `packages/pi/src/commands.ts` for Pi.
-- **A setting:** stored in `openai-auth.json` and written only through the pool store's `updateSettings`. Environment overrides go in `packages/opencode/src/config.ts`.
+- **A setting:** declare it in `packages/core/src/settings-definition.ts` and write it through `settings-port.ts` to the shared `openai-auth.jsonc`. Separate installs and processes that haven't moved their preferences still use legacy fields in their account store. OpenCode environment overrides go in `packages/opencode/src/config.ts`.
 - **A new runtime file:** name it in `packages/opencode/src/core/account-paths.ts` and add it to the move in `runtime-layout.ts`, or OpenCode 2 will watch it in the config folder.
 - **A quota source:** a normalizer in `packages/core/src/quota-normalize.ts` returning the shared snapshot shape.
 - **Vault behaviour:** the consumer itself is `@cortexkit/common-auth/claustrum`; this plugin's side is `packages/core/src/vault.ts`.

@@ -13,7 +13,7 @@ OpenCode and Pi can already sign in to ChatGPT. This plugin adds:
 - Cache-aware rate-limit handling: wait briefly for the same account when its confirmed reset fits the session's remaining cache lifetime, or route to another eligible account.
 - The plugin's `/openai` slash-command menu and a sidebar showing the usage left on each account.
 - Rate-limit reset credits, previewed and spent from the menu.
-- A WebSocket transport, with plain HTTP as the default and fallback.
+- On OpenCode 1, optional WebSockets, with plain HTTP as the default and fallback. On OpenCode 2, the plugin works with the host's own HTTP and WebSocket transports.
 
 ## Disclaimer
 
@@ -29,7 +29,7 @@ The setup command detects OpenCode and Pi, registers the plugin, and offers a co
 
 Then start OpenCode and run `/openai`.
 
-On OpenCode 2, sign in once more: run `opencode auth login openai` and choose **ChatGPT (openai-auth pool, browser)** or **(headless)**, or use **Vault → Connect** in `/openai` on a host that uses only the vault. Do this after an upgrade from OpenCode 1 too, because OpenCode 2.3 and later import OpenCode 1's sign-in, which the plugin can't use. See [Signing in](docs/opencode-2.md#signing-in).
+On OpenCode 2, run `opencode auth login openai` and choose **ChatGPT (openai-auth pool, browser)** or **(headless)**. If you only use the vault, follow the [vault login steps](docs/opencode-2.md#vault-only-hosts) instead. Sign in again after upgrading from OpenCode 1: OpenCode 2.3 and later import OpenCode 1's sign-in, which the plugin can't use. See [Signing in](docs/opencode-2.md#signing-in).
 
 ## Shared limit policy
 

@@ -52,7 +52,9 @@ bun run dev:clean
 
 ## Analyzing cache cliffs
 
-To inspect a **cache cliff**, a sudden drop in prompt-cache reuse between turns, enable [request dumps](troubleshooting.md#request-dumps). Pass the SQLite database for the OpenCode instance that made the dumps:
+To inspect a **cache cliff**, a sudden drop in prompt-cache reuse between turns, enable [request dumps](troubleshooting.md#request-dumps). The analyzer matches usage records only to `main` dumps: OpenCode 1 WebSocket requests, not WebSocket prewarm or HTTP requests. OpenCode 2 marks HTTP dumps `http` and WebSocket dumps `observed`, so the analyzer does not detect cliffs from either, even when those dumps are present.
+
+Pass the SQLite database for the OpenCode instance that made the dumps. The analyzer looks in `opencode-openai-auth-dumps` in the [OS temporary directory](configuration.md#opencode-transport-and-diagnostics-settings) on Linux, macOS and Windows. If the instance uses a different directory, pass `--dump-dir <path>`.
 
 ```sh
 bun run analyze:cache -- --session ses_... --db /path/to/opencode.db --no-timeline

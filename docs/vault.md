@@ -4,6 +4,8 @@
 
 ## Connecting a host
 
+If Thalamus supplies OpenCode 2's vault connection, manage that connection in Thalamus. The Vault section of `/openai` shows its status but offers neither **Connect** nor **Disconnect**. Use the [OpenCode 2 vault login method](opencode-2.md#vault-only-hosts) without enrolling through the plugin. The steps below are for plugin-managed connections.
+
 Each application enrolls under its own name, `openai-auth-opencode` for OpenCode and `openai-auth-pi` for Pi, so either can be revoked alone. OpenCode versions 1 and 2 share the `openai-auth-opencode` enrollment and its files.
 
 Approve a second host of the same kind with its own `--name` (for example, `openai-auth-opencode-thalamus1`). If a manual grant is needed, it must name that same name in `--principal enrolled:<name>`.
@@ -43,14 +45,14 @@ For OpenCode 2's vault activation command and login method, see [Vault-only host
 
 ## Vault mode
 
-While OpenCode or Pi holds a vault token (**vault mode**), its requests use only vault accounts:
+With a plugin-managed enrollment or a vault connection supplied by Thalamus (**vault mode**), requests use only vault accounts. A Thalamus connection does not require the plugin to hold a local vault token.
 
-- They route through the same [routing modes and limits](accounts-and-routing.md) as local accounts.
+- When the plugin chooses the account, it uses the same [routing modes and limits](accounts-and-routing.md) as for local accounts. On OpenCode 2, [Thalamus can choose the vault account](accounts-and-routing.md#routing) instead.
 - Each request asks the vault for a token. If the vault is unreachable, the plugin can reuse the last token it served for that account from memory, but only while more than one minute remains before it expires.
 - When the plugin reports a provider HTTP 401, the report names the exact version of the vault credential used for that send. OpenCode 2 never reports a refused WebSocket handshake. Before any output, it can retry an HTTP 401 once if the vault supplies a newer version of the same login. If a token kept for an outage gets a 401, the plugin neither reports it nor retries with it. That account stops serving until the vault is reachable again.
 - No local account (a pool row, OpenCode's slot login, Pi's own login) is sent with, refreshed, polled or warmed, and the local pool files are left exactly as they are.
 - The OpenCode sidebar lists vault accounts only, including accounts that need sign-in or are unavailable. It keeps their last quota reading and shows your `/openai` on/off choice separately from the vault's state. A **blocked** account is below its configured quota floor and will not route. On OpenCode 1 and 2, `/openai` lists vault accounts only. On OpenCode 1, the `opencode auth login` menu does too.
-- A request no vault account can serve is refused locally. The request error explains the cause and remedy: make accounts available in the vault, or disconnect the affected OpenCode or Pi installation.
+- A request no vault account can serve is refused locally. Make accounts available in the vault, or disconnect the affected OpenCode or Pi installation. If Thalamus supplies the connection, manage it there instead of in `/openai`.
 
 ### When the vault serves no account
 
