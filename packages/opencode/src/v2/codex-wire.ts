@@ -275,18 +275,35 @@ function parseObject(text: string): Record<string, unknown> | undefined {
 
 // The string builder used to receive null for overflow and zero for negative zero.
 // Keep those values without serializing the parsed body.
+// Only use this walk on values from `JSON.parse`.
 function normalizeParsedJson(value: unknown, copy = false): unknown {
   if (typeof value === 'number') return wireJsonNumber(value)
-  if (Array.isArray(value)) {
-    const output = copy ? value.slice() : value
-    for (let index = 0; index < output.length; index++)
-      output[index] = normalizeParsedJson(output[index], copy)
-    return output
+  if (!Array.isArray(value) && !isRecord(value)) return value
+  const pending: Array<unknown[] | Record<string, unknown>> = []
+  function visit(item: unknown) {
+    if (typeof item === 'number') return wireJsonNumber(item)
+    if (Array.isArray(item)) {
+      const output = copy ? item.slice() : item
+      pending.push(output)
+      return output
+    }
+    if (isRecord(item)) {
+      const output = copy ? { ...item } : item
+      pending.push(output)
+      return output
+    }
+    return item
   }
-  if (!isRecord(value)) return value
-  const output = copy ? { ...value } : value
-  for (const key of Object.keys(output))
-    output[key] = normalizeParsedJson(output[key], copy)
+
+  const output = visit(value)
+  for (let item = pending.pop(); item; item = pending.pop()) {
+    if (Array.isArray(item)) {
+      for (let index = 0; index < item.length; index++)
+        item[index] = visit(item[index])
+    } else {
+      for (const key of Object.keys(item)) item[key] = visit(item[key])
+    }
+  }
   return output
 }
 
@@ -430,30 +447,64 @@ function frameInputMatches(host: unknown, sent: unknown): boolean {
   return true
 }
 
-function sameFrameJson(left: unknown, right: unknown): boolean {
-  if (left === right) return true
-  // JSON.parse can return infinity for a number that overflows. It goes out as null.
-  if (typeof left === 'number') left = wireJsonNumber(left)
-  if (typeof right === 'number') right = wireJsonNumber(right)
-  if (left === right) return true
-  if (Array.isArray(left)) {
-    if (!Array.isArray(right) || left.length !== right.length) return false
-    for (let index = 0; index < left.length; index++) {
-      if (!sameFrameJson(left[index], right[index])) return false
+type FrameJsonCursor =
+  | { left: unknown[]; right: unknown[]; index: number }
+  | {
+      left: Record<string, unknown>
+      right: Record<string, unknown>
+      index: number
+      leftKeys: string[]
+      rightKeys: string[]
     }
-    return true
+
+function sameFrameJson(host: unknown, sent: unknown): boolean {
+  const cursors: FrameJsonCursor[] = []
+  let left = host
+  let right = sent
+  for (;;) {
+    if (left !== right) {
+      // `JSON.stringify` writes `null` for numbers that overflow `JSON.parse`.
+      if (typeof left === 'number') left = wireJsonNumber(left)
+      if (typeof right === 'number') right = wireJsonNumber(right)
+    }
+    if (left !== right) {
+      if (Array.isArray(left)) {
+        if (!Array.isArray(right) || left.length !== right.length) return false
+        cursors.push({ left, right, index: 0 })
+      } else {
+        if (!isRecord(left) || !isRecord(right)) return false
+        const leftKeys = Object.keys(left)
+        const rightKeys = Object.keys(right)
+        if (leftKeys.length !== rightKeys.length) return false
+        cursors.push({ left, right, index: 0, leftKeys, rightKeys })
+      }
+    }
+
+    for (;;) {
+      const cursor = cursors[cursors.length - 1]
+      if (!cursor) return true
+      const index = cursor.index++
+      if ('leftKeys' in cursor) {
+        const key = cursor.leftKeys[index]
+        if (key === undefined) {
+          cursors.pop()
+          continue
+        }
+        // Key order is part of the prompt cache key.
+        if (key !== cursor.rightKeys[index]) return false
+        left = cursor.left[key]
+        right = cursor.right[key]
+      } else {
+        if (index >= cursor.left.length) {
+          cursors.pop()
+          continue
+        }
+        left = cursor.left[index]
+        right = cursor.right[index]
+      }
+      break
+    }
   }
-  if (!isRecord(left) || !isRecord(right)) return false
-  // The prompt cache depends on the order of keys as well as their values.
-  const leftKeys = Object.keys(left)
-  const rightKeys = Object.keys(right)
-  return (
-    leftKeys.length === rightKeys.length &&
-    leftKeys.every(
-      (key, index) =>
-        key === rightKeys[index] && sameFrameJson(left[key], right[key]),
-    )
-  )
 }
 
 /**

@@ -13,53 +13,91 @@ export interface CanonicalInput {
   retainable: boolean
 }
 
+type JsonCursor =
+  | { left: unknown[]; right: unknown[]; index: number; length: number }
+  | {
+      left: Record<string, unknown>
+      right: Record<string, unknown>
+      index: number
+      keys: string[]
+    }
+
 // Compare all JSON values to avoid sorting and serialization for unchanged items.
 function sameJson(snapshot: unknown, value: unknown): boolean {
-  if (typeof snapshot === 'function' || typeof value === 'function')
-    return false
-  // A serialization hook can hide function-valued keys from its detached
-  // snapshot. Keep objects and arrays with their own hook off the fast path.
-  if (
-    value !== null &&
-    typeof value === 'object' &&
-    Object.hasOwn(value, 'toJSON') &&
-    typeof (value as { toJSON?: unknown }).toJSON === 'function'
-  )
-    return false
-  if (snapshot === value) return true
-  // JSON.parse can produce non-finite numbers. JSON.stringify treats them as null.
-  if (
-    (snapshot === null ||
-      (typeof snapshot === 'number' && !Number.isFinite(snapshot))) &&
-    (value === null || (typeof value === 'number' && !Number.isFinite(value)))
-  )
-    return true
-  if (Array.isArray(snapshot)) {
-    return (
-      Array.isArray(value) &&
-      snapshot.length === value.length &&
-      snapshot.every((item, index) => sameJson(item, value[index]))
+  const cursors: JsonCursor[] = []
+  let left = snapshot
+  let right = value
+  for (;;) {
+    if (typeof left === 'function' || typeof right === 'function') return false
+    // A serialization hook can hide function-valued keys from its detached
+    // snapshot. Keep objects and arrays with their own hook off the fast path.
+    if (
+      right !== null &&
+      typeof right === 'object' &&
+      Object.hasOwn(right, 'toJSON') &&
+      typeof (right as { toJSON?: unknown }).toJSON === 'function'
     )
+      return false
+    // JSON.parse can produce non-finite numbers. JSON.stringify treats them as null.
+    if (
+      left !== right &&
+      !(
+        (left === null ||
+          (typeof left === 'number' && !Number.isFinite(left))) &&
+        (right === null ||
+          (typeof right === 'number' && !Number.isFinite(right)))
+      )
+    ) {
+      if (Array.isArray(left)) {
+        if (!Array.isArray(right) || left.length !== right.length) return false
+        cursors.push({ left, right, index: 0, length: left.length })
+      } else {
+        if (
+          left === null ||
+          right === null ||
+          typeof left !== 'object' ||
+          typeof right !== 'object' ||
+          Array.isArray(right)
+        )
+          return false
+        const keys = Object.keys(left)
+        if (keys.length !== Object.keys(right).length) return false
+        cursors.push({
+          left: left as Record<string, unknown>,
+          right: right as Record<string, unknown>,
+          index: 0,
+          keys,
+        })
+      }
+    }
+
+    // A getter can have side effects. Compare each child before the next read.
+    for (;;) {
+      const cursor = cursors[cursors.length - 1]
+      if (!cursor) return true
+      const index = cursor.index++
+      if ('keys' in cursor) {
+        const key = cursor.keys[index]
+        if (key === undefined) {
+          cursors.pop()
+          continue
+        }
+        if (!Object.prototype.propertyIsEnumerable.call(cursor.right, key))
+          return false
+        left = cursor.left[key]
+        right = cursor.right[key]
+      } else {
+        if (index >= cursor.length) {
+          cursors.pop()
+          continue
+        }
+        if (!(index in cursor.left)) continue
+        left = cursor.left[index]
+        right = cursor.right[index]
+      }
+      break
+    }
   }
-  if (
-    snapshot === null ||
-    value === null ||
-    typeof snapshot !== 'object' ||
-    typeof value !== 'object' ||
-    Array.isArray(value)
-  )
-    return false
-  const left = snapshot as Record<string, unknown>
-  const right = value as Record<string, unknown>
-  const keys = Object.keys(left)
-  return (
-    keys.length === Object.keys(right).length &&
-    keys.every(
-      (key) =>
-        Object.prototype.propertyIsEnumerable.call(right, key) &&
-        sameJson(left[key], right[key]),
-    )
-  )
 }
 
 export function matchesJsonInputPrefix(
