@@ -107,7 +107,9 @@ function wholeRequestCounts(calls: readonly JsonCall[]) {
   }
 }
 
-test('HTTP and full WebSocket sends each parse and stringify the whole request at most once', async () => {
+// Count whole-request JSON calls for this shaping fixture with keep-warm and
+// dumps off, not every JSON call an enabled transport hook might make.
+test('HTTP and full WebSocket shaping each parse and stringify the whole request exactly once', async () => {
   const { host } = await start()
   const body = largeRequest('http')
   const frame = largeRequest('ws')
@@ -125,15 +127,13 @@ test('HTTP and full WebSocket sends each parse and stringify the whole request a
   expect(httpSend.value.request.headers.get('thread-id')).toBeTruthy()
   const sent = JSON.parse(wsSend.value.frame)
   expect(sent.client_metadata['x-codex-installation-id']).toBe(INSTALLATION)
-  const counts = {
+  expect({
     http: wholeRequestCounts(httpSend.calls),
     websocket: wholeRequestCounts(wsSend.calls),
-  }
-  expect(
-    Object.entries(counts).filter(
-      ([, { parses, stringifies }]) => parses > 1 || stringifies > 1,
-    ),
-  ).toEqual([])
+  }).toEqual({
+    http: { parses: 1, stringifies: 1 },
+    websocket: { parses: 1, stringifies: 1 },
+  })
 })
 
 test('full GPT-6.2 WebSocket replay restores call status without stringifying its whole input array', async () => {
@@ -166,6 +166,7 @@ test('full GPT-6.2 WebSocket replay restores call status without stringifying it
     call_id: 'call_0',
     status: 'completed',
   })
+  expect(wholeRequestCounts(calls)).toEqual({ parses: 1, stringifies: 1 })
   expect(
     calls.filter(
       ({ operation, arrayItems }) =>

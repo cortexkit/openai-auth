@@ -41,10 +41,10 @@ export interface CodexSessionMetadata extends CodexEffortState {
   turnStartedAt?: number
   input?: readonly unknown[]
   /**
-   * Written by plugin generations up to 1.23.5, which share this record in
-   * one process and prefer it to `input`. This generation never reads it and
-   * removes it whenever it records `input`, so an older generation falls back
-   * to the current `input`.
+   * Older plugin generations can share this record in one process and prefer
+   * their canonical cache to `input`. This generation never reads the cache
+   * and removes it when recording `input`, so older generations fall back to
+   * the current history.
    */
   canonicalInput?: unknown
 }
@@ -100,6 +100,8 @@ export function updateHttpTurnMetadata(
   }
   // Keep one host snapshot even above the canonical cache cap. The shaper
   // can change the input array, but shares only unchanged item paths.
+  // Without recursive canonicalization, very deeply nested HTTP history that
+  // used to throw RangeError can now be sent if it fits the JSON codec's limits.
   if (input) {
     metadata.input = Object.freeze(input.slice())
     delete metadata.canonicalInput

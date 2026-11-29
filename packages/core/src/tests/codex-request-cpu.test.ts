@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import {
   type CodexSessionMetadata,
-  updateHttpTurnMetadata,
+  prepareCodexRequest,
 } from '../codex-request'
 import { installJsonProbe, largeRequest, MIB } from './fixtures/request-cpu'
 
@@ -11,12 +11,10 @@ afterEach(() => {
   probe = undefined
 })
 
-test('HTTP turn tracking does not round-trip unchanged large history on the second request', async () => {
+test('HTTP shaping parses and stringifies once without round-tripping unchanged large history', async () => {
   const first = largeRequest('http', 'next A')
   const second = largeRequest('http', 'next B')
   expect([first.length, second.length]).toEqual([4 * MIB, 4 * MIB])
-  const firstBody = JSON.parse(first)
-  const secondBody = JSON.parse(second)
   const session: CodexSessionMetadata = {
     threadID: 'thread',
     windowID: 'thread:0',
@@ -24,18 +22,39 @@ test('HTTP turn tracking does not round-trip unchanged large history on the seco
   }
   let turns = 0
   const runtime = { now: () => 1_000, uuid: () => `turn-${++turns}` }
-  updateHttpTurnMetadata(session, firstBody, runtime)
+  const shape = (body: string) =>
+    prepareCodexRequest({
+      init: { body },
+      headers: new Headers(),
+      metadata: session,
+      runtime,
+      installationID: 'request-cpu-fixture',
+      websocket: false,
+      responsesLite: false,
+    })
+  shape(first)
   const firstTurn = session.turnID
 
   probe = installJsonProbe()
-  const { calls } = await probe.measure(() =>
-    updateHttpTurnMetadata(session, secondBody, runtime),
-  )
+  const { calls, value } = await probe.measure(() => shape(second))
 
   expect(session.turnID).not.toBe(firstTurn)
-  expect({
-    parses: calls.filter(({ operation }) => operation === 'parse').length,
-    stringifies: calls.filter(({ operation }) => operation === 'stringify')
-      .length,
-  }).toEqual({ parses: 0, stringifies: 0 })
+  const sent = value.init?.body
+  if (typeof sent !== 'string') throw new Error('Expected a shaped HTTP body')
+  // No other large calls: per-item canonicalization used to parse and
+  // stringify each large history item in both the old and the new input.
+  expect(calls).toEqual([
+    {
+      operation: 'parse',
+      length: second.length,
+      request: true,
+      arrayItems: undefined,
+    },
+    {
+      operation: 'stringify',
+      length: sent.length,
+      request: true,
+      arrayItems: undefined,
+    },
+  ])
 })

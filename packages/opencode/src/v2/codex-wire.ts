@@ -416,6 +416,10 @@ export function codexReplayRequest(
  * On a full frame for GPT-6.2 or later, replayed function calls may also regain
  * their missing `status: 'completed'`.
  *
+ * The comparison requires decoded JSON values, not arbitrary JS objects.
+ * It compares corresponding properties together, unlike the old serializer
+ * which read one entire input before the other.
+ *
  * The host computes its next continuation from its own history. The status
  * restoration preserves item count and order, and a continuation sends only
  * new items, so it won't resend the calls whose status was restored.

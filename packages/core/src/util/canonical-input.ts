@@ -71,7 +71,8 @@ function sameJson(snapshot: unknown, value: unknown): boolean {
       }
     }
 
-    // A getter can have side effects. Compare each child before the next read.
+    // Preserve the old canonical cache fast path's property read order and
+    // short-circuiting, not the reads of a full serialization.
     for (;;) {
       const cursor = cursors[cursors.length - 1]
       if (!cursor) return true
@@ -100,6 +101,7 @@ function sameJson(snapshot: unknown, value: unknown): boolean {
   }
 }
 
+/** Compare decoded JSON history, not arbitrary JavaScript objects. */
 export function matchesJsonInputPrefix(
   prefix: readonly unknown[],
   input: readonly unknown[],
