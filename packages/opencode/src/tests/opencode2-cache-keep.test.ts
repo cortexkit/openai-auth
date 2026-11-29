@@ -595,6 +595,30 @@ describe('OpenCode 2 keep-warm capture and replay', () => {
     ).toEqual([{ role: 'user', content: 'newer turn' }])
   })
 
+  test('ordinary generate does not supersede a pending primary capture', async () => {
+    const sessionId = randomUUID()
+    const fake = served(sessionId)
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<undefined>()
+    fake.location.parentOf = async () => {
+      entered.resolve()
+      return resume.promise
+    }
+    const { lease } = acquire(fake.location)
+    const primary = lease.capture(captured(sessionId))
+    try {
+      await entered.promise
+      await lease.capture(captured(sessionId, { kind: 'generate' }))
+      expect(lease.manager.status().tracked).toBe(0)
+    } finally {
+      resume.resolve(undefined)
+      await primary
+    }
+    expect(lease.manager.status().targets).toMatchObject([
+      { sessionKey: sessionId, accountId: 'A' },
+    ])
+  })
+
   test('a transient warm failure retries before cache expiry and then retires', async () => {
     const fake = served()
     fake.state.status = 500

@@ -276,7 +276,11 @@ export function stateHomeAccountStatePath(
 export function hasStateHomeAccountStateOverride(
   location: RuntimeLayoutLocation,
 ): boolean {
-  return explicitAccountStatePath() === stateHomeAccountStatePath(location)
+  const explicit = explicitAccountStatePath()
+  return (
+    explicit !== undefined &&
+    accountPathsCollide(explicit, stateHomeAccountStatePath(location))
+  )
 }
 
 /**

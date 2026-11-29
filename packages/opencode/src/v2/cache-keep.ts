@@ -478,14 +478,9 @@ export function acquireCacheKeep(
       )
         return
       if (input.kind !== 'primary' && input.kind !== 'generate') return
-      // Give each capture a new identity, shared across locations, so an
-      // older capture cannot publish after a newer one starts. Keep the count
-      // field for any older plugin copy that still uses the same registry.
-      pending = { count: 1 }
-      captures.set(sessionID, pending)
       if (input.kind !== 'primary') {
         if (isHostWarm(await input.request.clone().text())) {
-          if (released || captures.get(sessionID) !== pending) return
+          if (released) return
           // The shared manager cannot defer an existing target without resetting
           // its idle and retry counters. Let the host own warming until the next
           // real request instead of replaying the same cache twice.
@@ -501,6 +496,12 @@ export function acquireCacheKeep(
             ? 'vault'
             : undefined
       if (!credentialMode) return
+      // Only a primary can publish a target. Give each one a new identity,
+      // shared across locations, so an older primary cannot publish after a
+      // newer one starts. Keep the count field for any older plugin copy that
+      // still uses the same registry.
+      pending = { count: 1 }
+      captures.set(sessionID, pending)
       const headers = input.request.headers
       const isSubagent =
         PARENT_HEADERS.some((name) => headers.has(name)) ||

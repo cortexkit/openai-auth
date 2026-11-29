@@ -1748,6 +1748,27 @@ describe('an approved vault enrollment and older versions', () => {
     )
   })
 
+  it('treats a ./ spelling of the default moved state override as the same file', async () => {
+    seed(configDir(), oldLayout())
+    expect(await prepare()).toBe('state-home')
+    expect(marker()?.oldFilesRemoved).toBe(true)
+    const sessionsPath = join(
+      runtimeDir(),
+      'openai-auth-sessions-opencode2.json',
+    )
+    const newStatePath = join(runtimeDir(), 'openai-auth-state.json')
+
+    process.env.OPENCODE_OPENAI_AUTH_STATE_FILE = newStatePath
+    resetProcess()
+    await prepare()
+    expect(getCodexSessionsPath('opencode2')).toBe(sessionsPath)
+
+    process.env.OPENCODE_OPENAI_AUTH_STATE_FILE = `${runtimeDir()}${sep}.${sep}openai-auth-state.json`
+    resetProcess()
+    await prepare()
+    expect(getCodexSessionsPath('opencode2')).toBe(sessionsPath)
+  })
+
   it('honours the old state path override if the state-home enrollment has no token either', async () => {
     seed(configDir(), oldLayout())
     expect(await prepare()).toBe('state-home')
