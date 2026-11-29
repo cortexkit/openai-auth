@@ -91,6 +91,7 @@ export interface StreamResponsesWebSocketOptions {
   idleTimeout?: number
   signal?: AbortSignal
   onFirstEvent?: (error?: WrappedError) => void
+  onDispatch?: () => void
   /**
    * Fires on response.completed/response.done. `finalizedFunctionCallIds` is the
    * set of function/custom tool call ids the response actually finalized (emitted
@@ -921,6 +922,7 @@ export function streamResponsesWebSocket(
     try {
       const frame = JSON.stringify({ type: 'response.create', ...payload })
       sentBytes = frame.length
+      options.onDispatch?.()
       socket.send(frame)
       resetIdleTimeout('idle timeout waiting for websocket')
     } catch (error) {

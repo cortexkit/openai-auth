@@ -10,6 +10,7 @@ import {
   loadAccounts,
   OpenAiVault,
 } from '@cortexkit/openai-auth-core/internal'
+import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import {
   startMockDaemon,
   vaultLogin,
@@ -343,6 +344,16 @@ const rows = [
   },
 ] as const
 
+const guardedLabels: Record<string, string> = {
+  disable: 'Disable',
+  enable: 'Enable',
+  remove: 'Remove',
+  move: 'Move',
+  order: 'Set order',
+  'quota item': 'Check this account',
+  floors: 'Set floors',
+}
+
 for (const enrolled of [false, true]) {
   for (const row of rows) {
     test(`OpenCode 2 controls matrix ${enrolled ? 'vault' : 'local'} ${row.name}`, async () => {
@@ -367,17 +378,22 @@ for (const enrolled of [false, true]) {
           ? { values: { order: 'vault:beta, vault:alpha' } }
           : {}),
       }
-      const expected = await createOpenCodeMenu(oracle.context).apply(
-        request,
+      const legacy = createOpenCodeMenu(oracle.context)
+      const menu = actual.menu()
+      const label = guardedLabels[row.name]
+      const resolve = (model: Awaited<ReturnType<typeof menu.open>>['menu']) =>
+        label && !(enrolled && row.sectionId === 'accounts')
+          ? menuAction(model, request.sectionId, label, request.itemId).id
+          : request.actionId
+      const expected = await legacy.apply(
+        { ...request, actionId: resolve((await legacy.open(invocation)).menu) },
         invocation,
       )
-      const menu = actual.menu()
+      const opened = (await menu.open('S')).menu
       const actionId =
         row.name === 'clear-pin'
-          ? (await menu.open('S')).menu.sections.find(
-              (s) => s.id === 'session',
-            )!.actions[0]!.id
-          : request.actionId
+          ? opened.sections.find((s) => s.id === 'session')!.actions[0]!.id
+          : resolve(opened)
       const got = await menu.apply({ ...request, actionId, sessionId: 'S' })
       expect({ ok: got.ok, code: got.code, text: got.text }).toEqual({
         ok: expected.ok,
@@ -410,6 +426,13 @@ for (const enrolled of [false, true]) {
 for (const id of ['main', 'pending', 'missing', '../invalid']) {
   test(`OpenCode 2 removal refuses ${id}`, async () => {
     const f = fixture()
+    const menu = f.menu()
+    const actionId = menuAction(
+      (await menu.open('S')).menu,
+      'accounts',
+      'Remove',
+      id === 'main' ? 'main' : 'alpha',
+    ).id
     let itemId = id
     if (id === 'pending') {
       itemId = 'alpha'
@@ -426,10 +449,10 @@ for (const id of ['main', 'pending', 'missing', '../invalid']) {
       writeFileSync(f.files.configPath, JSON.stringify(config))
     }
     const before = f.bytes()
-    const result = await f.menu().apply({
+    const result = await menu.apply({
       command: 'openai',
       sectionId: 'accounts',
-      actionId: 'remove',
+      actionId,
       itemId,
       confirmed: true,
     })
@@ -441,12 +464,12 @@ for (const id of ['main', 'pending', 'missing', '../invalid']) {
 test('OpenCode 2 removal requires confirmation and stale ids refuse', async () => {
   const f = fixture()
   const menu = f.menu()
-  await menu.open('S')
+  const opened = (await menu.open('S')).menu
   const before = f.bytes()
   const request = {
     command: 'openai',
     sectionId: 'accounts',
-    actionId: 'remove',
+    actionId: menuAction(opened, 'accounts', 'Remove', 'alpha').id,
     itemId: 'alpha',
   }
   expect(await menu.apply(request)).toMatchObject({
@@ -458,7 +481,10 @@ test('OpenCode 2 removal requires confirmation and stale ids refuse', async () =
   expect((await menu.apply({ ...request, confirmed: true })).ok).toBe(true)
   const removed = f.bytes()
   f.writes.length = 0
-  expect((await menu.apply({ ...request, confirmed: true })).ok).toBe(false)
+  expect(await menu.apply({ ...request, confirmed: true })).toMatchObject({
+    ok: false,
+    code: 'changed',
+  })
   expect(f.writes).toEqual([])
   expect(f.bytes()).toEqual(removed)
 })
@@ -466,13 +492,13 @@ test('OpenCode 2 removal requires confirmation and stale ids refuse', async () =
 test('OpenCode 2 stale authority refuses captured local action and resumes after unenroll', async () => {
   const f = fixture()
   const menu = f.menu()
-  await menu.open('S')
+  const opened = (await menu.open('S')).menu
   const before = f.bytes()
   const request = {
     command: 'openai',
     sectionId: 'accounts',
     itemId: 'alpha',
-    actionId: 'disable',
+    actionId: menuAction(opened, 'accounts', 'Disable', 'alpha').id,
   }
   f.enroll(true)
   expect(await menu.apply(request)).toMatchObject({
@@ -483,6 +509,30 @@ test('OpenCode 2 stale authority refuses captured local action and resumes after
   expect(f.bytes()).toEqual(before)
   f.enroll(false)
   expect((await menu.apply(request)).ok).toBe(true)
+  expect(f.bytes()).not.toEqual(before)
+})
+
+test('OpenCode 2 fences bare, malformed and wrong-section guarded ids', async () => {
+  const f = fixture()
+  const menu = f.menu()
+  const opened = (await menu.open('S')).menu
+  const actionId = menuAction(opened, 'accounts', 'Disable', 'alpha').id
+  const before = f.bytes()
+  const request = { command: 'openai', sectionId: 'accounts', itemId: 'alpha' }
+  for (const input of [
+    { ...request, actionId: 'disable' },
+    { ...request, actionId: 'row:disable:x' },
+    { ...request, actionId: `${actionId}:extra` },
+    { ...request, sectionId: 'limits', actionId },
+  ]) {
+    expect(await menu.apply(input)).toMatchObject({
+      ok: false,
+      code: 'unavailable',
+    })
+  }
+  expect(f.writes).toEqual([])
+  expect(f.bytes()).toEqual(before)
+  expect((await menu.apply({ ...request, actionId })).ok).toBe(true)
   expect(f.bytes()).not.toEqual(before)
 })
 
@@ -671,6 +721,16 @@ for (const enrolled of [false, true]) {
           `${row.sectionId}:${row.actionId}:${'itemId' in row ? 'item' : 'section'}`,
       ),
     )
+    const permittedLabels = new Set(
+      rows.flatMap((row) => {
+        const label = guardedLabels[row.name]
+        return label
+          ? [
+              `${row.sectionId}:${label}:${'itemId' in row ? 'item' : 'section'}`,
+            ]
+          : []
+      }),
+    )
     const requests: Array<
       Pick<CommandApplyRequest, 'sectionId' | 'actionId' | 'itemId'>
     > = capable.menu.sections
@@ -678,12 +738,14 @@ for (const enrolled of [false, true]) {
         ...section.actions.map((action) => ({
           sectionId: section.id,
           actionId: action.id,
+          label: action.label,
         })),
         ...section.items.flatMap((item) =>
           item.actions.map((action) => ({
             sectionId: section.id,
             itemId: item.id,
             actionId: action.id,
+            label: action.label,
           })),
         ),
       ])
@@ -691,8 +753,12 @@ for (const enrolled of [false, true]) {
         (request) =>
           !permitted.has(
             `${request.sectionId}:${request.actionId}:${'itemId' in request ? 'item' : 'section'}`,
+          ) &&
+          !permittedLabels.has(
+            `${request.sectionId}:${request.label}:${'itemId' in request ? 'item' : 'section'}`,
           ),
       )
+      .map(({ label: _label, ...request }) => request)
     requests.push(
       { sectionId: 'vault', itemId: 'vault:alpha', actionId: 'connect' },
       { sectionId: 'vault', itemId: 'vault:alpha', actionId: 'disconnect' },
@@ -942,12 +1008,13 @@ test('OpenCode 2 two locations share menu pins and live routing settings', async
   const messages = await b.client.pending(0, 'T')
   expect(JSON.stringify(messages)).toContain('Fallback first')
   expect(await headers(b.host, 'new-session')).toBe('Bearer alpha-token')
+  const opened = await openMenuForSession(a, 'T')
   expect(
     (
       await apply(a.client, {
         sectionId: 'limits',
         itemId: 'alpha',
-        actionId: 'floors',
+        actionId: menuAction(opened, 'limits', 'Set floors', 'alpha').id,
         values: { primary: 95 },
       })
     ).ok,

@@ -28,6 +28,7 @@ import {
   type SnapshotHost,
 } from '../settings-snapshot'
 import type { MenuVault } from '../vault-account-menu'
+import { menuAction } from './fixtures/menu-action'
 
 const log = { warn() {}, info() {} }
 const invocation = { notify() {} }
@@ -161,12 +162,26 @@ const apply = (
     },
     invocation,
   )
-const floors = (
+const floorActionId = async (
+  menu: ReturnType<typeof createOpenAiMenu>,
+  id: string,
+) =>
+  menuAction((await menu.open(invocation)).menu, 'limits', 'Set floors', id).id
+
+const floors = async (
   menu: ReturnType<typeof createOpenAiMenu>,
   id: string,
   primary: number | null,
   secondary: number | null,
-) => apply(menu, 'limits', 'floors', { primary, secondary }, id)
+  issuedId?: string,
+) =>
+  apply(
+    menu,
+    'limits',
+    issuedId ?? (await floorActionId(menu, id)),
+    { primary, secondary },
+    id,
+  )
 
 async function overlappingFloorEdits(
   initial: ReturnType<typeof floor>[],
@@ -353,32 +368,14 @@ describe('shared builtin settings port', () => {
       killswitch_default_secondary: 23,
       killswitch_account_floors: [floor('beta', 'opencode', 41, 52)],
     })
-    const requests: Omit<CommandApplyRequest, 'command'>[] = [
-      {
-        sectionId: 'limits',
-        actionId: 'killswitch',
-        values: { enabled: true },
-      },
-      {
-        sectionId: 'limits',
-        actionId: 'floors',
-        itemId: 'alpha',
-        values: { primary: 70, secondary: 80 },
-      },
-      {
-        sectionId: 'limits',
-        actionId: 'floors',
-        itemId: 'alpha',
-        values: { primary: null, secondary: null },
-      },
+    const edits: Array<(menu: typeof legacy) => ReturnType<typeof apply>> = [
+      (menu) => apply(menu, 'limits', 'killswitch', { enabled: true }),
+      (menu) => floors(menu, 'alpha', 70, 80),
+      (menu) => floors(menu, 'alpha', null, null),
     ]
-    for (const request of requests) {
-      expect(
-        (await legacy.apply({ command: 'openai', ...request }, invocation)).ok,
-      ).toBe(true)
-      expect(
-        (await f.menu.apply({ command: 'openai', ...request }, invocation)).ok,
-      ).toBe(true)
+    for (const edit of edits) {
+      expect((await edit(legacy)).ok).toBe(true)
+      expect((await edit(f.menu)).ok).toBe(true)
       const read = await legacyStore.readSettings()
       if (read.status === 'error') throw new Error('settings unavailable')
       for (const id of [undefined, 'alpha', 'beta', 'later'])
@@ -535,12 +532,13 @@ describe('fresh list edits and refusals', () => {
       const f = await fixture({
         killswitch_account_floors: [floor('alpha', 'opencode')],
       })
+      const actionId = await floorActionId(f.menu, 'alpha')
       if (kind === 'unparseable') await writeFile(f.file, '{broken')
       else {
         await rm(f.file)
         await mkdir(f.file)
       }
-      const result = await floors(f.menu, 'alpha', 70, 80)
+      const result = await floors(f.menu, 'alpha', 70, 80, actionId)
       expect({ ok: result.ok, code: result.code, text: result.text }).toEqual({
         ok: false,
         code: 'settings-invalid-value',
@@ -565,6 +563,7 @@ describe('fresh list edits and refusals', () => {
       const f = await fixture({
         killswitch_account_floors: [floor('alpha', 'opencode')],
       })
+      const actionId = await floorActionId(f.menu, 'alpha')
       const text = JSON.stringify({ killswitch_account_floors: entries })
       await writeFile(f.file, text)
       await f.snapshot.refresh()
@@ -576,7 +575,13 @@ describe('fresh list edits and refusals', () => {
         [null, null],
         [30, 40],
       ] as const) {
-        const result = await floors(f.menu, 'alpha', values[0], values[1])
+        const result = await floors(
+          f.menu,
+          'alpha',
+          values[0],
+          values[1],
+          actionId,
+        )
         const { ok, code, text: message } = result
         expect({ ok, code, text: message }).toMatchObject({
           ok: false,

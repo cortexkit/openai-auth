@@ -30,6 +30,7 @@ import {
 } from '@cortexkit/openai-auth-core/internal'
 import type { Plugin } from '@opencode/plugin/tui'
 import type { Config, PluginInput } from '@opencode-ai/plugin'
+import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import {
   applyOpenAiMenu,
   createOpenCodeMenu,
@@ -109,6 +110,20 @@ const notices: string[] = []
 const invocation: CommandInvocation = {
   sessionId: 'session-a',
   notify: (message) => notices.push(message),
+}
+
+async function issued(
+  ctx: OpenCodeMenuContext,
+  section: string,
+  label: string,
+  itemId?: string,
+) {
+  return menuAction(
+    (await openOpenAiMenu(ctx, 'session-a')).menu,
+    section,
+    label,
+    itemId,
+  ).id
 }
 
 function apply(
@@ -303,10 +318,11 @@ describe('/openai on a migrated install', () => {
 
   test('a floor set from the menu lands under killswitch.accounts', async () => {
     seed()
-    const result = await apply(context(), {
+    const ctx = context()
+    const result = await apply(ctx, {
       sectionId: 'limits',
       itemId: 'alpha',
-      actionId: 'floors',
+      actionId: await issued(ctx, 'limits', 'Set floors', 'alpha'),
       values: { primary: 25, secondary: null },
     })
 
@@ -401,6 +417,11 @@ describe('/openai on a migrated install', () => {
         { id: 'main', quota: quotaMap(10) },
         { id: 'alpha', quota: quotaMap(10), enabled: actionId !== 'enable' },
       ])
+      const ctx = context()
+      const label = { disable: 'Disable', enable: 'Enable', remove: 'Remove' }[
+        actionId
+      ]
+      const issuedId = await issued(ctx, 'accounts', label, 'alpha')
       const before = readFileSync(files.configFile, 'utf8')
       const lock = await acquireRefreshFileLock({
         name: lockName,
@@ -409,10 +430,10 @@ describe('/openai on a migrated install', () => {
       })
       if (!lock) throw new Error('legacy lock not taken')
       let settled = false
-      const pending = apply(context(), {
+      const pending = apply(ctx, {
         sectionId: 'accounts',
         itemId: 'alpha',
-        actionId,
+        actionId: issuedId,
         ...(actionId === 'remove' ? { confirmed: true } : {}),
       }).finally(() => {
         settled = true
@@ -442,9 +463,10 @@ describe('/openai on a migrated install', () => {
       path: files.configFile,
     })
     try {
-      const result = await apply(context(), {
+      const ctx = context()
+      const result = await apply(ctx, {
         sectionId: 'routing',
-        actionId: 'order',
+        actionId: await issued(ctx, 'routing', 'Set order'),
         values: { order: 'alpha, main' },
       })
       expect(result.ok).toBe(true)
@@ -463,7 +485,7 @@ describe('/openai on a migrated install', () => {
     const removal = await apply(ctx, {
       sectionId: 'accounts',
       itemId: 'main',
-      actionId: 'remove',
+      actionId: await issued(ctx, 'accounts', 'Remove', 'main'),
       confirmed: true,
     })
     expect(removal.ok).toBe(false)
@@ -474,7 +496,7 @@ describe('/openai on a migrated install', () => {
     const disabled = await apply(ctx, {
       sectionId: 'accounts',
       itemId: 'alpha',
-      actionId: 'disable',
+      actionId: await issued(ctx, 'accounts', 'Disable', 'alpha'),
     })
     expect(disabled.ok).toBe(true)
     expect(
@@ -486,10 +508,11 @@ describe('/openai on a migrated install', () => {
 
   test('removing an account needs the confirmation', async () => {
     seed()
-    const result = await apply(context(), {
+    const ctx = context()
+    const result = await apply(ctx, {
       sectionId: 'accounts',
       itemId: 'alpha',
-      actionId: 'remove',
+      actionId: await issued(ctx, 'accounts', 'Remove', 'alpha'),
     })
 
     expect(result.needsConfirmation).toBe(true)

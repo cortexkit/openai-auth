@@ -646,13 +646,15 @@ describe('OpenCode 2 keep-warm capture and replay', () => {
     await advance(lease, clock, 1)
     expect(fake.sent).toHaveLength(2)
     // The next retry is clipped to expiry minus the 30-second send timeout
-    // and five-second safety margin, rather than rebuilding a cold cache.
+    // and five-second safety margin, with one second of timer slack.
     expect(lease.manager.status().targets[0]!.backoffUntil).toBe(
-      START + 30 * MINUTE - 35_000,
+      START + 30 * MINUTE - 36_000,
     )
-    await advance(lease, clock, 5_000)
+    await advance(lease, clock, 3_999)
+    expect(fake.sent).toHaveLength(2)
+    await advance(lease, clock, 1)
     expect(fake.sent).toHaveLength(3)
-    await advance(lease, clock, 35_000)
+    await advance(lease, clock, 36_000)
     expect(fake.sent).toHaveLength(3)
     expect(lease.manager.status().tracked).toBe(0)
   })
@@ -682,18 +684,19 @@ describe('OpenCode 2 keep-warm capture and replay', () => {
     })
   }
 
-  test('the clock window gates capture and warming', async () => {
+  test('the clock window gates warming but not capture', async () => {
     const fake = served()
     const { lease, clock } = acquire(fake.location)
     fake.state.settings.window = { startHour: 1, endHour: 2 }
     await lease.capture(captured('ses'))
-    expect(lease.manager.status().tracked).toBe(0)
-    fake.state.settings.window = { startHour: 9, endHour: 18 }
-    await lease.capture(captured('ses'))
-    expect(lease.manager.status().tracked).toBe(1)
-    fake.state.settings.window = { startHour: 1, endHour: 2 }
+    expect(
+      lease.manager.status().targets.map((target) => target.sessionKey),
+    ).toEqual(['ses'])
     await advance(lease, clock, 4 * MINUTE)
     expect(fake.sent).toHaveLength(0)
+    fake.state.settings.window = { startHour: 9, endHour: 18 }
+    await lease.manager.tick()
+    expect(fake.sent).toHaveLength(1)
   })
 
   for (const sustain of [false, true]) {
@@ -1867,11 +1870,20 @@ describe('OpenCode 2 keep-warm in setup', () => {
     await a.request('ses_outside')
     shared.clock.now += 4 * MINUTE
     await manager.tick()
+    expect(a.warms).toHaveLength(0)
     expect(b.warms).toHaveLength(0)
-    expect(manager.status().tracked).toBe(1)
+    expect(
+      manager
+        .status()
+        .targets.map((target) => target.sessionKey)
+        .sort(),
+    ).toEqual(['ses_on', 'ses_outside'])
     expect((await apply('window', { window: '' })).ok).toBe(true)
     await manager.tick()
-    expect(b.warms).toHaveLength(1)
+    expect(b.warms).toHaveLength(2)
+    expect(manager.status().targets.map((target) => target.warmCount)).toEqual([
+      1, 1,
+    ])
     expect(
       JSON.parse(readFileSync(files.configPath, 'utf8')).cacheKeep,
     ).toMatchObject({ enabled: true, subagents: false, sustain: true })

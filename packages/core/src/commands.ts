@@ -1185,28 +1185,36 @@ export function createOpenAiMenu(options: OpenAiMenuOptions): CommandMenu {
     ...(options.logger ? { logger: options.logger } : {}),
     ...(options.now ? { now: options.now } : {}),
   }
-  const menu = options.vault
-    ? createVaultCommandMenu(menuOptions, options.vault, {
-        refresh: !options.readOnly,
-        ...(options.readOnly
-          ? {
-              refuseApply: {
-                code: 'unavailable',
-                text: 'Not available on OpenCode 2 yet.',
-              },
-            }
-          : {}),
-      })
-    : createCommandMenu(menuOptions)
-  const refusedMenu = options.vault
-    ? createVaultCommandMenu(menuOptions, options.vault, {
-        refresh: false,
-        refuseApply: {
-          code: 'unavailable',
-          text: 'Not available on OpenCode 2 yet.',
-        },
-      })
-    : undefined
+  const projectedStore =
+    options.vault &&
+    withSettingsMigration(
+      menuStore(options.store, options.vault),
+      options.configPath,
+    )
+  const menu =
+    options.vault && projectedStore
+      ? createVaultCommandMenu(menuOptions, options.vault, projectedStore, {
+          refresh: !options.readOnly,
+          ...(options.readOnly
+            ? {
+                refuseApply: {
+                  code: 'unavailable',
+                  text: 'Not available on OpenCode 2 yet.',
+                },
+              }
+            : {}),
+        })
+      : createCommandMenu(menuOptions)
+  const refusedMenu =
+    options.vault && projectedStore
+      ? createVaultCommandMenu(menuOptions, options.vault, projectedStore, {
+          refresh: false,
+          refuseApply: {
+            code: 'unavailable',
+            text: 'Not available on OpenCode 2 yet.',
+          },
+        })
+      : undefined
   // A copy of the caller's context taken before the first await, as the
   // shared menu does: work left running reports through this copy even if
   // the host rebinds its context object for another session meanwhile.

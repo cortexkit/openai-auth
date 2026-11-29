@@ -27,6 +27,7 @@ import {
   OpenAiVault,
   QuotaManager,
 } from '@cortexkit/openai-auth-core/internal'
+import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import {
   startMockDaemon,
   vaultLogin,
@@ -308,7 +309,7 @@ describe('vault command menu', () => {
         const input = {
           command: 'openai',
           sectionId: 'routing',
-          actionId: 'order',
+          actionId: menuAction(opened.menu, 'routing', 'Set order').id,
           values: { order: 'bob@example.com, alice@example.com' },
         }
         const applied = readOnly
@@ -355,7 +356,11 @@ describe('vault command menu', () => {
         [files.configFile, files.stateFile].map((file) => readFileSync(file)),
       ).toEqual(localBefore)
       const menu = createOpenCodeMenu(ctx)
-      await menu.open(invocation)
+      const vaultOrder = menuAction(
+        (await menu.open(invocation)).menu,
+        'routing',
+        'Set order',
+      ).id
       await drainVaultQuota(remote.paths.rosterPath)
       const vaultBefore = readFileSync(remote.paths.rosterPath)
       await remote.disconnect()
@@ -363,7 +368,7 @@ describe('vault command menu', () => {
         {
           command: 'openai',
           sectionId: 'routing',
-          actionId: 'order',
+          actionId: vaultOrder,
           values: { order: 'bob@example.com, alice@example.com' },
         },
         invocation,
@@ -373,6 +378,11 @@ describe('vault command menu', () => {
       expect(
         [files.configFile, files.stateFile].map((file) => readFileSync(file)),
       ).toEqual(localBefore)
+      const localOrder = menuAction(
+        (await menu.open(invocation)).menu,
+        'routing',
+        'Set order',
+      ).id
       writeFileSync(
         remote.paths.tokenPath,
         JSON.stringify({ token: 'ab'.repeat(32), token_generation: 1 }),
@@ -382,7 +392,7 @@ describe('vault command menu', () => {
         {
           command: 'openai',
           sectionId: 'routing',
-          actionId: 'order',
+          actionId: localOrder,
           values: { order: 'ufuk, main' },
         },
         invocation,
@@ -646,12 +656,15 @@ describe('vault command menu', () => {
 
   test('vault floors use the request route key and leave credentials untouched', async () => {
     const before = readFileSync(files.stateFile, 'utf8')
-    const result = await createOpenCodeMenu(context()).apply(
+    const command = createOpenCodeMenu(context())
+    const { menu } = await command.open(invocation)
+    const itemId = roster[0]!.routeId
+    const result = await command.apply(
       {
         command: 'openai',
         sectionId: 'limits',
-        itemId: roster[0]!.routeId,
-        actionId: 'floors',
+        itemId,
+        actionId: menuAction(menu, 'limits', 'Set floors', itemId).id,
         values: { primary: 25, secondary: 10 },
       },
       invocation,
@@ -679,6 +692,34 @@ describe('vault command menu', () => {
       'Accounts are managed in the vault with ck. Disconnect to use local accounts.',
     ])
   })
+  test('a vault floor edit refuses when the same route now represents another account', async () => {
+    const command = createOpenCodeMenu(context())
+    const { menu } = await command.open(invocation)
+    const itemId = roster[0]!.routeId
+    const actionId = menuAction(menu, 'limits', 'Set floors', itemId).id
+    const before = [files.configFile, files.stateFile].map((file) =>
+      readFileSync(file),
+    )
+    roster[0] = { ...roster[0]!, accountIdentity: 'replacement-account' }
+    const result = await command.apply(
+      {
+        command: 'openai',
+        sectionId: 'limits',
+        itemId,
+        actionId,
+        values: { primary: 25, secondary: 10 },
+      },
+      invocation,
+    )
+    expect(result).toMatchObject({
+      ok: false,
+      code: 'changed',
+      text: 'That selection changed. Choose again from the refreshed menu.',
+    })
+    expect(
+      [files.configFile, files.stateFile].map((file) => readFileSync(file)),
+    ).toEqual(before)
+  })
   test('vault mode hides local-writing dialog actions and disconnect restores them unchanged', async () => {
     const ctx = context()
     const command = createOpenCodeMenu(ctx)
@@ -692,12 +733,16 @@ describe('vault command menu', () => {
       connected.sections
         .find((section) => section.id === 'routing')!
         .actions.map((action) => action.id),
-    ).toEqual(['mode', 'order', 'maxSameAccountWait'])
+    ).toEqual([
+      'mode',
+      expect.stringMatching(/^order:[\w-]{43}$/),
+      'maxSameAccountWait',
+    ])
     expect(
       connected.sections
         .find((section) => section.id === 'limits')!
         .items[0]!.actions.map((action) => action.id),
-    ).toContain('floors')
+    ).toContainEqual(expect.stringMatching(/^row:floors:[\w-]+$/))
     expect(
       connected.sections
         .find((section) => section.id === 'vault')!
@@ -721,7 +766,7 @@ describe('vault command menu', () => {
     )!
     expect(localRouting.actions.map((action) => action.id)).toEqual([
       'mode',
-      'order',
+      expect.stringMatching(/^order:[\w-]{43}$/),
       'maxSameAccountWait',
     ])
     const wait = localRouting.actions.find(
@@ -759,26 +804,33 @@ describe('vault command menu', () => {
       throw new Error('OAuth must not start in vault mode')
     }
     const command = createOpenCodeMenu(ctx)
-    expect(
-      (await command.open(invocation)).menu.sections[0]!.actions[0]!.id,
-    ).toBe('add')
+    const localMenu = (await command.open(invocation)).menu
+    expect(localMenu.sections[0]!.actions[0]!.id).toBe('add')
+    const accountActions = localMenu.sections[0]!.items.find(
+      (item) => item.id === 'ufuk',
+    )!.actions
     connected = true
     const before = [files.configFile, files.stateFile].map((file) =>
       readFileSync(file),
     )
     for (const request of [
       { sectionId: 'accounts', actionId: 'add' },
-      ...['disable', 'enable', 'move', 'remove'].map((actionId) => ({
+      ...accountActions.map(({ id: actionId }) => ({
         sectionId: 'accounts',
         itemId: 'ufuk',
         actionId,
       })),
+      { sectionId: 'accounts', itemId: 'ufuk', actionId: 'enable' },
       ...['preview', 'spend', 'retry'].map((actionId) => ({
         sectionId: 'reset',
         itemId: 'ufuk',
         actionId,
       })),
-      { sectionId: 'limits', itemId: 'ufuk', actionId: 'floors' },
+      {
+        sectionId: 'limits',
+        itemId: 'ufuk',
+        actionId: menuAction(localMenu, 'limits', 'Set floors', 'ufuk').id,
+      },
     ]) {
       const result = await command.apply(
         { command: 'openai', confirmed: true, ...request },

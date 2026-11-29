@@ -2046,6 +2046,7 @@ export async function CodexAuthPlugin(
             owner?: OpenAiLimitsOwner
             probe?: LimitsProbe
             limited: boolean
+            sentAt?: number
             complete: () => void
             observeHttp: (response: Response) => Response
           }
@@ -2126,9 +2127,13 @@ export async function CodexAuthPlugin(
                 const accountKey = served?.id ?? accountId ?? 'main'
                 if (served) served.limited = true
                 if (served?.migrated) {
-                  const { owner, probe } = served
+                  const { owner, probe, sentAt } = served
                   if (!owner) return
-                  if (!probe || owner.registry !== probe.registry) {
+                  if (
+                    !probe ||
+                    owner.registry !== probe.registry ||
+                    sentAt === undefined
+                  ) {
                     owner.dropSignal()
                     return
                   }
@@ -2145,7 +2150,7 @@ export async function CodexAuthPlugin(
                     reading: rateLimitQuota(accountKey, true),
                     now,
                     observedAt: now,
-                    evidenceAt: now,
+                    evidenceAt: sentAt,
                   })
                   owner.enqueue(command, provenance)
                   return
@@ -2182,6 +2187,10 @@ export async function CodexAuthPlugin(
               onHttpResponse: (response, accountId) => {
                 const stream = accountId ? streams.get(accountId) : undefined
                 return stream?.observeHttp(response) ?? response
+              },
+              onDispatch: (accountId) => {
+                const stream = accountId ? streams.get(accountId) : undefined
+                if (stream) stream.sentAt = Date.now()
               },
             })
           : undefined
@@ -2831,7 +2840,12 @@ export async function CodexAuthPlugin(
             onLimit:
               owner &&
               ((limit, now) => {
-                if (!probe || owner.registry !== probe.registry) {
+                const sentAt = stream.sentAt
+                if (
+                  !probe ||
+                  owner.registry !== probe.registry ||
+                  sentAt === undefined
+                ) {
                   owner.dropSignal()
                   return
                 }
@@ -2849,7 +2863,7 @@ export async function CodexAuthPlugin(
                       : undefined,
                   now,
                   observedAt: now,
-                  evidenceAt: now,
+                  evidenceAt: sentAt,
                   resetSource: limit.resetSource,
                 })
                 owner.enqueue(command, provenance)
@@ -2870,6 +2884,7 @@ export async function CodexAuthPlugin(
             owner,
             probe,
             limited: false,
+            sentAt: undefined as number | undefined,
             observeHttp: http.observe,
             complete: () => {
               if (init?.signal?.aborted || stream.limited) return
@@ -3003,6 +3018,7 @@ export async function CodexAuthPlugin(
             OpenAIWebSocketPool.withoutInternalHeaders(requestInit)
           if (typeof finalInit?.body !== 'string') {
             try {
+              stream.sentAt = Date.now()
               return await finishResponse(
                 http.observe(await fetch(url, finalInit)),
               )
@@ -3020,6 +3036,7 @@ export async function CodexAuthPlugin(
             accountId: keepwarmAccountKey,
           })
           try {
+            stream.sentAt = Date.now()
             const response = await fetch(url, finalInit)
             await dumpCodexRequest({
               sessionID,

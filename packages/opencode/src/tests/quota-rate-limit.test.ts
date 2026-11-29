@@ -978,10 +978,13 @@ describe('OC1 shared limit transport lifecycle', () => {
     let failWs = true
     let httpStatus = 200
     let httpBody: BodyInit = 'data: {"type":"response.completed"}\n\n'
+    let holdMain: (() => Promise<Response>) | undefined
     globalThis.fetch = Object.assign(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         if (String(input).includes('/responses')) {
-          wire.push(new Headers(init?.headers).get('authorization') ?? '')
+          const token = new Headers(init?.headers).get('authorization') ?? ''
+          wire.push(token)
+          if (token === 'Bearer main-token' && holdMain) return holdMain()
           return new Response(httpBody, {
             status: httpStatus,
             headers: { 'content-type': 'text/event-stream' },
@@ -1137,6 +1140,9 @@ describe('OC1 shared limit transport lifecycle', () => {
         now += ms
       },
       now: () => now,
+      holdMain: (respond: () => Promise<Response>) => {
+        holdMain = respond
+      },
       succeedWs: () => {
         failWs = false
       },
@@ -1320,6 +1326,47 @@ describe('OC1 shared limit transport lifecycle', () => {
     await owner.flush()
     expect(owner.snapshot()?.marks).toHaveLength(1)
     expect(owner.snapshot()?.operationIds).toHaveLength(1)
+  })
+
+  it('a 429 reply from an HTTP attempt sent before a recovery clear does not restore the hold', async () => {
+    const f = await fixture({ ws: false })
+    const sent = Promise.withResolvers<void>()
+    const reply = Promise.withResolvers<Response>()
+    f.holdMain(() => {
+      sent.resolve()
+      return reply.promise
+    })
+    const pending = f.request()
+    await sent.promise
+    expect(f.wire).toEqual(['Bearer main-token'])
+    const owner = f.limits().owner()
+    const binding = f
+      .limits()
+      .bindings()
+      .find((b) => b.account.accountId === 'main')
+    const observed = owner?.observe(binding)
+    if (!owner || !observed) throw new Error('missing dispatch binding')
+    f.advance(1_000)
+    owner.enqueue({
+      type: 'clear',
+      binding: observed.binding,
+      baseRevision: observed.baseRevision,
+      producerId: 'recovery-probe',
+      operationId: 'recovery-clear',
+      cause: 'rate-limit',
+      evidenceAt: f.now(),
+      keys: [{ scope: { kind: 'pool' }, window: 'account' }],
+    })
+    await owner.flush()
+    expect(owner.snapshot()?.operationIds).toHaveLength(1)
+    f.advance(1_000)
+    reply.resolve(
+      new Response('{"error":{"type":"usage_limit_reached"}}', { status: 429 }),
+    )
+    expect((await pending).status).toBe(200)
+    expect(f.wire).toEqual(['Bearer main-token', 'Bearer b-token'])
+    await owner.flush()
+    expect(owner.snapshot()?.marks).toEqual([])
   })
 
   it('WS completion earns one expired-probe clear and ordinary healthy turns add no writes', async () => {

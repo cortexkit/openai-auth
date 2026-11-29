@@ -38,6 +38,7 @@ import type {
   ExtensionAPI,
   ExtensionCommandContext,
 } from '@earendil-works/pi-coding-agent'
+import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import { exerciseCoalescedQuota } from '../../../opencode/src/tests/fixtures/coalesced-quota'
 import { createPiMenu, registerCommands } from '../commands.ts'
 import cortexKitPiOpenAIAuth from '../index.ts'
@@ -1729,13 +1730,15 @@ describe('Pi /openai on the account pool', () => {
   test('a per-account quota check polls only the chosen pool row', async () => {
     const runtime = makeRuntime()
     await ready(runtime)
+    const command = createPiMenu(runtime.commandSupport())
+    const { menu } = await command.open({ notify() {} })
     calls.length = 0
-    const result = await createPiMenu(runtime.commandSupport()).apply(
+    const result = await command.apply(
       {
         command: 'openai',
         sectionId: 'quota',
         itemId: 'alpha',
-        actionId: 'check',
+        actionId: menuAction(menu, 'quota', 'Check this account', 'alpha').id,
         values: {},
       },
       { notify() {} },

@@ -29,22 +29,30 @@ function allowed(request: {
   itemId?: string
 }) {
   const item = request.itemId !== undefined
+  // Check the capability here, but leave validation of the original pin
+  // against the current menu to common-auth.
+  const row = item && /^row:([a-z]+):([\w-]+)$/.exec(request.actionId)
+  const pin = row ? row[2] : undefined
+  const rowVerb =
+    row && pin && Buffer.from(pin, 'base64url').toString('base64url') === pin
+      ? row[1]
+      : undefined
   switch (request.sectionId) {
     case 'accounts':
       return item
-        ? ['enable', 'disable', 'remove', 'move'].includes(request.actionId)
+        ? ['enable', 'disable', 'remove', 'move'].includes(rowVerb ?? '')
         : request.actionId === 'add'
     case 'routing':
       return (
         !item &&
-        ['order', 'mode', 'maxSameAccountWait'].includes(request.actionId)
+        (['mode', 'maxSameAccountWait'].includes(request.actionId) ||
+          /^order:[\w-]{42}[AEIMQUYcgkosw048]$/.test(request.actionId))
       )
     case 'quota':
-      return request.actionId === 'check'
+      // The vault menu issues its own unpinned Check action.
+      return request.actionId === 'check' || (item && rowVerb === 'check')
     case 'limits':
-      return item
-        ? request.actionId === 'floors'
-        : request.actionId === 'killswitch'
+      return item ? rowVerb === 'floors' : request.actionId === 'killswitch'
     case 'session':
       return !item && isPinAction(request.actionId)
     case 'vault':

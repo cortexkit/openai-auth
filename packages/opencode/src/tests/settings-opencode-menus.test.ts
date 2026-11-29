@@ -21,6 +21,7 @@ import {
   createSettingsSnapshot,
   type SettingsSnapshot,
 } from '@cortexkit/openai-auth-core/settings-snapshot'
+import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import { createOpenCodeMenu, type OpenCodeMenuContext } from '../commands'
 import * as configApi from '../config'
 import {
@@ -299,7 +300,12 @@ for (const host of [1, 2] as const) {
       command: 'openai',
       sectionId: 'limits',
       itemId: 'main',
-      actionId: 'floors',
+      actionId: menuAction(
+        (await automatic.open()).menu,
+        'limits',
+        'Set floors',
+        'main',
+      ).id,
       values: { primary: 20, secondary: 30 },
     })
     expect(floors.ok).toBe(true)

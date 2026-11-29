@@ -757,6 +757,53 @@ describe('OC2 policy facts and numeric-only Retry-After', () => {
 })
 
 describe('OC2 registry-owned dispatch and recovery', () => {
+  it('a frame sent after a clear on an older socket can hold the account', async () => {
+    const time = freezeClock()
+    const f = await registryLocation('pool')
+    const turn = scope('socket-across-clear')
+    const handshake = {
+      ...turn,
+      url: 'ws://codex.test/v1/responses',
+      headers: { authorization: `Bearer ${PLACEHOLDER}` },
+    }
+    await f.host.fire('experimental.ws.handshake', handshake)
+    expect(handshake.headers.authorization).toBe('Bearer a-token')
+    const sendFrame = () =>
+      f.host.fire('experimental.ws.send', {
+        ...turn,
+        frame: '{"type":"response.create","model":"gpt-5.5","input":[]}',
+      })
+    await sendFrame()
+    const owner = f.limits.owner()!
+    const binding = f.limits
+      .bindings()
+      .find((value) => value.account.accountId === 'a')!
+    time(T0 + 1_000)
+    owner.enqueue({
+      type: 'clear',
+      binding,
+      baseRevision: owner.snapshot()!.revision,
+      producerId: 'recovery-probe',
+      operationId: 'recovery-clear',
+      keys: [{ scope: { kind: 'pool' }, window: 'account' }],
+      cause: 'rate-limit',
+      evidenceAt: T0 + 1_000,
+    })
+    await owner.flush()
+    expect(owner.snapshot()!.operationIds).toHaveLength(1)
+    time(T0 + 2_000)
+    await sendFrame()
+    time(T0 + 3_000)
+    await f.host.fire('experimental.ws.receive', {
+      ...turn,
+      frame: JSON.stringify({ type: 'error', status: 429, ...usageLimit }),
+    })
+    await owner.flush()
+    const [mark] = owner.snapshot()!.marks
+    expect(mark?.key.account.accountId).toBe('a')
+    expect(mark?.entries).toMatchObject([{ evidenceAt: T0 + 2_000 }])
+  })
+
   for (const kind of ['pool', 'vault'] as const)
     for (const transport of ['http', 'ws'] as const) {
       it(`${kind} ${transport}: first owned sentinel, 20 completions, zero speculative commits`, async () => {

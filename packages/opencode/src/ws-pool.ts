@@ -68,6 +68,8 @@ export interface CreateWebSocketFetchOptions {
     event: Record<string, unknown>,
     accountId: string | undefined,
   ) => void
+  /** Runs immediately before a frame or fallback HTTP request is sent. */
+  onDispatch?: (accountId?: string) => void
   /** Observe the actual HTTP path, including native-WebSocket fallbacks. */
   onHttpResponse?: (
     response: Response,
@@ -224,6 +226,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
       typeof internalHeaders[QUOTA_ACCOUNT_HEADER] === 'string'
         ? internalHeaders[QUOTA_ACCOUNT_HEADER]
         : undefined
+    const onDispatch = () => options?.onDispatch?.(requestAccountId)
     const auxiliary = turn?.kind === 'auxiliary'
     const recordPrimary = (
       sentTurn?: Pick<PoolEntry, 'turnID' | 'turnStartedAt'>,
@@ -242,6 +245,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
       entry?: PoolEntry,
     ) => {
       recordPrimary(entry)
+      onDispatch()
       const response = await httpFetch(input, init)
       return options?.onHttpResponse?.(response, requestAccountId) ?? response
     }
@@ -369,6 +373,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
           url: options?.url ?? url,
           headers: wsInit?.headers,
           onRateLimitReached: requestOnRateLimitReached,
+          onDispatch,
         })
       }
       let resolveFirstEvent: (
@@ -411,6 +416,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
         signal: init?.signal ?? undefined,
         onQuota: requestOnQuota,
         onRateLimitReached: requestOnRateLimitReached,
+        onDispatch,
         onFirstEvent: (error) => resolveFirstEvent(error ?? true),
         onComplete: (event, finalizedCallIds) => {
           options?.onComplete?.(event, requestAccountId)
@@ -727,6 +733,7 @@ async function prewarm(
     url?: string
     headers?: HeadersInit
     onRateLimitReached?: (window: string, resetAt?: number) => void
+    onDispatch?: () => void
   },
 ) {
   if (!entry.socket || !Array.isArray(body.input) || body.input.length === 0)
@@ -751,6 +758,7 @@ async function prewarm(
     // mark the account here so the retry (the prewarm failure surfaces as a
     // retryable stream error) reroutes off it instead of hitting it again.
     onRateLimitReached: options.onRateLimitReached,
+    onDispatch: options.onDispatch,
     onComplete: (event, finalizedCallIds) => {
       void dumpDiagnostic({
         component: 'ws-pool',

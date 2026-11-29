@@ -9,6 +9,7 @@ import {
 import { join, resolve } from 'node:path'
 import type { CommandApplyRequest } from '@cortexkit/common-auth/commands'
 import { placeholderSecret } from '@cortexkit/common-auth/opencode2'
+import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import {
   startMockDaemon,
   vaultLogin,
@@ -357,6 +358,7 @@ test('OpenCode 2 publisher: routing floor killswitch and successful apply publis
   )
   const refresh = spyOn(PoolAccountSource.prototype, 'prepareTokens')
   cleanups.push(() => refresh.mockRestore())
+  const menu = await openMenuForSession(f.a, 'v2-a')
   const operations: Omit<CommandApplyRequest, 'command'>[] = [
     {
       sectionId: 'routing',
@@ -365,12 +367,16 @@ test('OpenCode 2 publisher: routing floor killswitch and successful apply publis
     },
     {
       sectionId: 'limits',
-      actionId: 'floors',
+      actionId: menuAction(menu, 'limits', 'Set floors', 'alpha').id,
       itemId: 'alpha',
       values: { primary: 95 },
     },
     { sectionId: 'limits', actionId: 'killswitch', values: { enabled: true } },
-    { sectionId: 'accounts', actionId: 'disable', itemId: 'beta' },
+    {
+      sectionId: 'accounts',
+      actionId: menuAction(menu, 'accounts', 'Disable', 'beta').id,
+      itemId: 'beta',
+    },
   ]
   for (const operation of operations) {
     const before = (await getSidebarState(f.file)).lastUpdated
@@ -641,6 +647,7 @@ test('OpenCode 2 publisher: OpenCode 1 and two locations retain independent quot
   await request(f.a.host, 'v2-a')
   await request(f.b.host, 'v2-b')
   const before = await getSidebarState(f.file)
+  const menu = await openMenuForSession(f.b, 'v2-b')
   // Use the production OpenCode 1 writers as the competing producer, not a raw file overwrite.
   await Promise.all([
     setSidebarMachineState(
@@ -684,7 +691,7 @@ test('OpenCode 2 publisher: OpenCode 1 and two locations retain independent quot
     f.b.client.apply({
       command: 'openai',
       sectionId: 'limits',
-      actionId: 'floors',
+      actionId: menuAction(menu, 'limits', 'Set floors', 'alpha').id,
       itemId: 'alpha',
       values: { primary: 25 },
     }),

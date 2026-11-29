@@ -659,13 +659,17 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       )
     }
   }
-  const observeRequest = (attempt: Attempt<OpenAIAttemptData> | undefined) => {
+  const observeRequest = (
+    attempt: Attempt<OpenAIAttemptData> | undefined,
+    websocket = false,
+  ) => {
     if (!attempt) return undefined
     const bill = observeBillingModel(attempt)
     return (body: Record<string, unknown>) => {
       chainedRequests.set(attempt, 'previous_response_id' in body)
       transformationLogs?.delete(attempt)
       if (typeof body.model === 'string') bill?.(body.model)
+      if (websocket) recordAttemptSend(attempt)
     }
   }
   const { source, pins } = deps
@@ -680,10 +684,15 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       owner: OpenAiLimitsOwner | undefined
       probe: LimitsProbe | undefined
       dispatch: SessionDispatch | undefined
+      sentAt: number | undefined
       failed: boolean
       completed: boolean
     }
   >()
+  const recordAttemptSend = (attempt: Attempt<OpenAIAttemptData>) => {
+    const state = attempt.data && feedback.get(attempt.data)
+    if (state) state.sentAt = now()
+  }
   const currentDispatch = new Map<string, SessionDispatch>()
   const quotaFor = (accountId: string, fromVault: boolean) =>
     windowsFromQuotaMap(
@@ -2239,6 +2248,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           owner,
           probe: owner?.observe(binding),
           dispatch: sample,
+          sentAt: undefined,
           failed: false,
           completed: false,
         })
@@ -2500,18 +2510,21 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           undefined,
           observeRequest(attempt),
         )) ?? routed
+      recordAttemptSend(attempt)
       return rewritten
     },
-    rewriteHandshakeURL: ({ url }) =>
-      deps.codexEndpoint
+    rewriteHandshakeURL: ({ url, attempt }) => {
+      recordAttemptSend(attempt)
+      return deps.codexEndpoint
         ? codexRequestURL(url, deps.codexEndpoint())
-        : undefined,
+        : undefined
+    },
     rewriteWebSocketFrame: ({ frame, sessionID, kind, attempt }) =>
       rewriteCodexFrame(
         frame,
         { sessionID, kind },
         effort,
-        observeRequest(attempt),
+        observeRequest(attempt, true),
       ),
     quotaFromHeaders: (headers, status, attempt) => {
       if (attempt.data?.kind === 'vault')
@@ -2991,7 +3004,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       const state = handle.data && feedback.get(handle.data)
       const owner = state?.owner ?? limits.owner()
       if (!owner) return
-      if (!state?.probe || owner.registry !== state.probe.registry) {
+      if (
+        !state?.probe ||
+        owner.registry !== state.probe.registry ||
+        state.sentAt === undefined
+      ) {
         owner.dropSignal()
         return
       }
@@ -3012,7 +3029,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         reading: quotaFor(accountId, fromVault),
         now: at,
         observedAt: signal.observedAt ?? at,
-        evidenceAt: at,
+        evidenceAt: state.sentAt,
         resetSource: signal.resetSource,
       })
       owner.enqueue(command, provenance)

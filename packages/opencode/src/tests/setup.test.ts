@@ -93,6 +93,7 @@ beforeEach(() => {
   Object.assign(process.env, {
     OPENCODE_CONFIG_DIR: config,
     XDG_DATA_HOME: join(root, 'data'),
+    XDG_STATE_HOME: join(root, 'state'),
     OPENCODE_OPENAI_AUTH_FILE: join(root, 'oc-store', 'accounts.json'),
     OPENCODE_OPENAI_AUTH_STATE_FILE: join(root, 'oc-state', 'state.json'),
     PI_OPENAI_AUTH_FILE: join(root, 'pi-store', 'accounts.json'),
@@ -116,6 +117,7 @@ beforeEach(() => {
     platform: 'linux',
     env: {
       HOME: root,
+      XDG_STATE_HOME: join(root, 'state'),
       PATH: join(root, 'bin'),
       OPENCODE_CONFIG_DIR: config,
       PI_CODING_AGENT_DIR: join(root, 'pi'),

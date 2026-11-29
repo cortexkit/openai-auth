@@ -1,3 +1,8 @@
+import { createHmac, randomBytes } from 'node:crypto'
+import {
+  DEFAULT_ROUTE_PREFIX,
+  type VaultRosterRow,
+} from '@cortexkit/common-auth/claustrum'
 import {
   type ActionDefinition,
   CommandError,
@@ -36,6 +41,30 @@ import {
 
 function record(value: unknown): Record<string, unknown> {
   return isRecord(value) ? { ...value } : {}
+}
+
+const vaultEpochKey = randomBytes(32)
+const selectionChanged = {
+  ok: false as const,
+  code: 'changed',
+  text: 'That selection changed. Choose again from the refreshed menu.',
+}
+
+function vaultRowEpoch(row: VaultRosterRow, authority: string): number {
+  // Use a keyed number because common-auth's row generation is numeric, and
+  // its action id must not reveal the vault credential name or account identity.
+  return createHmac('sha256', vaultEpochKey)
+    .update(
+      JSON.stringify([
+        authority,
+        row.routeId,
+        row.credentialId,
+        row.accountIdentity,
+        row.addedAt,
+      ]),
+    )
+    .digest()
+    .readUIntBE(0, 6)
 }
 
 /**
@@ -134,37 +163,59 @@ export function menuStore(store: PoolStore, vault?: MenuVault): PoolStore {
     get(target, key) {
       if (key === 'read')
         return async () => {
+          if (vault) {
+            const view = await readVaultMenu(vault)
+            const rows: PoolRow[] = isVaultMenuConnected(view)
+              ? view.status.accounts.map((row) => ({
+                  id: row.routeId,
+                  label: vaultAccountName(row),
+                  type: 'oauth',
+                  enabled: row.enabled,
+                  identity: row.accountIdentity,
+                  quota: row.quota,
+                  credentialEpoch: vaultRowEpoch(row, view.authority),
+                  hasEntry: false,
+                  needsFirstReading: false,
+                  candidate: false,
+                }))
+              : []
+            return { status: 'ready', schemaVersion: 1, rows } as const
+          }
           const load = await target.read()
           if (load.status !== 'ready') return load
-          const named = {
+          return {
             ...load,
             rows: load.rows.map((row) => ({
               ...row,
               label: row.label ?? row.id,
             })),
           }
-          if (!vault) return named
-          const view = await readVaultMenu(vault)
-          if (!isVaultMenuConnected(view)) return named
-          // Connected (vault mode): the vault's accounts replace the local
-          // rows; only they serve this host.
-          const rows: PoolRow[] = [
-            ...view.status.accounts.map(
-              (row): PoolRow => ({
-                id: row.routeId,
-                label: vaultAccountName(row),
-                type: 'oauth',
-                enabled: row.enabled,
-                identity: row.accountIdentity,
-                quota: row.quota,
-                hasEntry: false,
-                needsFirstReading: false,
-                candidate: false,
-              }),
-            ),
-          ]
-          return { ...load, rows }
         }
+      if (key === 'updateSettings' && vault) {
+        const update: PoolStore['updateSettings'] = (mutator, options) => {
+          const { expectedRow, ...locks } = options ?? {}
+          if (!expectedRow) return target.updateSettings(mutator, options)
+          // This is a settings-only write. Check the shown generation in the
+          // vault, not against a credential row in the dormant local store.
+          return target.updateSettings(async (settings) => {
+            const view = await readVaultMenu(vault)
+            const row = view.status.accounts.find(
+              (row) => row.routeId === expectedRow.id,
+            )
+            if (
+              !isVaultMenuConnected(view) ||
+              !row ||
+              vaultRowEpoch(row, view.authority) !== expectedRow.credentialEpoch
+            )
+              throw new CommandError(
+                selectionChanged.code,
+                selectionChanged.text,
+              )
+            return mutator(settings)
+          }, locks)
+        }
+        return update
+      }
       if (key === 'readSettings')
         return async () => {
           const read = await target.readSettings()
@@ -197,6 +248,7 @@ export function menuStore(store: PoolStore, vault?: MenuVault): PoolStore {
 export function createVaultCommandMenu(
   options: CommandMenuOptions & { store: PoolStore },
   vault: MenuVault,
+  projectedStore: PoolStore,
   reads: {
     refresh?: boolean
     refuseApply?: { code: string; text: string }
@@ -207,7 +259,7 @@ export function createVaultCommandMenu(
     createCommandMenu({
       command: options.command,
       title: options.title,
-      store: menuStore(options.store, vault),
+      store: projectedStore,
       accounts: options.accounts,
       quota: options.quota,
       limits: options.limits,
@@ -365,7 +417,7 @@ export function createVaultCommandMenu(
           (slot === 'limits' ||
             (slot === 'routing' &&
               (action.id === 'mode' ||
-                action.id === 'order' ||
+                /^order:[\w-]{43}$/.test(action.id) ||
                 action.id === 'maxSameAccountWait'))),
       )
       .map((action) => forwardAction(source, slot, action))
@@ -465,6 +517,11 @@ export function createVaultCommandMenu(
     apply: async (request, invocation) => {
       const state = await current()
       const { menu } = state
+      const vaultFloor =
+        request.command === options.command &&
+        request.sectionId === 'limits' &&
+        request.itemId?.startsWith(DEFAULT_ROUTE_PREFIX) &&
+        /^row:floors:[\w-]+$/.test(request.actionId)
       if (
         menu === connectedMenu &&
         (request.sectionId === 'accounts' ||
@@ -473,6 +530,7 @@ export function createVaultCommandMenu(
             (await readVaultMenu(vault)).routes.size === 0) ||
           (request.sectionId === 'limits' &&
             request.itemId !== undefined &&
+            !vaultFloor &&
             !(await readVaultMenu(vault)).status.accounts.some(
               (row) => row.routeId === request.itemId,
             )))
@@ -489,7 +547,14 @@ export function createVaultCommandMenu(
           ok: false,
           ...reads.refuseApply,
         }
-      return menu.apply(request, invocation)
+      const result = await menu.apply(request, invocation)
+      // The connected wrapper's Limits section is custom, so an id it no
+      // longer advertises would otherwise be reported as merely unavailable.
+      return menu === connectedMenu &&
+        vaultFloor &&
+        result.code === 'unavailable'
+        ? { ...result, ...selectionChanged }
+        : result
     },
   }
 }

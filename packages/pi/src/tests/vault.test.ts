@@ -37,6 +37,7 @@ import {
 } from '@earendil-works/pi-ai'
 import { closeOpenAICodexWebSocketSessions } from '@earendil-works/pi-ai/api/openai-codex-responses'
 import { streamSimple } from '@earendil-works/pi-ai/compat'
+import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import {
   chatgptAccessToken,
   type MockDaemon,
@@ -1185,7 +1186,7 @@ describe('Pi and the Claustrum vault', () => {
         {
           command: 'openai',
           sectionId: 'routing',
-          actionId: 'order',
+          actionId: menuAction(opened.menu, 'routing', 'Set order').id,
           values: { order: 'bob@example.com, alice@example.com' },
         },
         invocation,
@@ -1460,7 +1461,7 @@ describe('Pi and the Claustrum vault', () => {
           command: 'openai',
           sectionId: 'limits',
           itemId: route,
-          actionId: 'floors',
+          actionId: menuAction(menu, 'limits', 'Set floors', route).id,
           values: { primary: 22, secondary: 11 },
         },
         { notify() {} },

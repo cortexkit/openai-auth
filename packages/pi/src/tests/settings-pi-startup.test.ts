@@ -36,6 +36,7 @@ import type {
   ExtensionAPI,
   ExtensionCommandContext,
 } from '@earendil-works/pi-coding-agent'
+import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import * as commands from '../commands.ts'
 import extension from '../index.ts'
 import { PiOpenAIRuntime, type PiPoolCommands } from '../runtime.ts'
@@ -251,7 +252,14 @@ isolatedTest(
         await edit(
           menu,
           'limits',
-          'floors',
+          menuAction(
+            (
+              await menu.open(invocation)
+            ).menu,
+            'limits',
+            'Set floors',
+            'alpha',
+          ).id,
           { primary: 30, secondary: 40 },
           'alpha',
         )
@@ -300,12 +308,20 @@ isolatedTest(
     })
     const result = await startup()
     expect(result.paths).toEqual(paths)
+    const menu = menuFor(result, pool({}, true).support)
     expect(
       (
         await edit(
-          menuFor(result, pool({}, true).support),
+          menu,
           'limits',
-          'floors',
+          menuAction(
+            (
+              await menu.open(invocation)
+            ).menu,
+            'limits',
+            'Set floors',
+            'vault:alpha',
+          ).id,
           { primary: 50, secondary: 60 },
           'vault:alpha',
         )
