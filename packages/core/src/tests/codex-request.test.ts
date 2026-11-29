@@ -47,6 +47,21 @@ test('HTTP compares nested history exactly beyond the old item cap', () => {
   }
 })
 
+test('recording HTTP input clears the canonical copy an older plugin generation left', () => {
+  const { metadata, runtime } = httpSession()
+  // Older plugin generations in the same process share this record and
+  // prefer `canonicalInput` over `input`; a stale copy would make them see
+  // a new turn after this generation records different history.
+  metadata.canonicalInput = { stale: true }
+  updateHttpTurnMetadata(
+    metadata,
+    { input: [{ role: 'user', content: 'question' }] },
+    runtime,
+  )
+  expect('canonicalInput' in metadata).toBe(false)
+  expect(metadata.input).toEqual([{ role: 'user', content: 'question' }])
+})
+
 test('HTTP turn comparison preserves canonical equality for numbers outside the finite range', () => {
   const { metadata, runtime } = httpSession()
   updateHttpTurnMetadata(
