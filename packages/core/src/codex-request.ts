@@ -82,7 +82,10 @@ export function updateHttpTurnMetadata(
   runtime?: CodexRequestRuntime,
 ) {
   const input = Array.isArray(body?.input) ? body.input : undefined
-  if (input && (startsHttpUserTurn(metadata.input, input) || !metadata.turnID)) {
+  if (
+    input &&
+    (startsHttpUserTurn(metadata.input, input) || !metadata.turnID)
+  ) {
     metadata.turnID = (runtime?.uuid ?? uuidV7)()
     metadata.turnStartedAt = (runtime?.now ?? Date.now)()
   } else if (!metadata.turnStartedAt) {
