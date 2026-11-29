@@ -36,6 +36,8 @@ Turn dumps off after debugging: `.body.json` files contain the full rewritten pr
 
 ## Problems with stored credentials
 
+If OpenCode refuses startup because old and runtime credentials conflict, follow the [runtime-file recovery steps](configuration.md#the-move-from-opencodes-config-folder) before moving either copy.
+
 The **Auth doctor** in the `opencode auth login` menu checks stored credentials and offers repairs; see [Commands](commands.md#from-a-terminal-without-a-tui-session). If it reports an [untagged pool placeholder](accounts-and-routing.md#the-account-pool) or [old vault tombstone](vault.md#leftovers-from-earlier-versions), a login has been replaced by a marker, not a usable token. Follow the linked migration or vault guidance to restore access.
 
 ## OpenCode 2 says `Model unavailable` or `OPENAI_API_KEY is not set` after upgrading from OpenCode 1

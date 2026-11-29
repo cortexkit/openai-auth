@@ -206,7 +206,7 @@ function credentialConflict(stateDir: string, file: LayoutFile) {
   return new RuntimeLayoutRefusal(
     stateDir,
     'credential-conflict',
-    `openai-auth cannot start: runtime credentials conflict between ${file.old} and ${file.next}. Keep the newer one, delete the other, then restart OpenCode.`,
+    `openai-auth cannot start: runtime credentials conflict between the old file ${file.old} and the runtime file ${file.next}. Stop all OpenCode processes and make private backups of both files. OpenCode uses the runtime file; verify the credentials and keep the verified state at that path. Move the old file out of the config folder without deleting it, then restart OpenCode. See https://github.com/cortexkit/openai-auth/blob/main/docs/troubleshooting.md#problems-with-stored-credentials`,
   )
 }
 

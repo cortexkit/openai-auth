@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -623,6 +624,77 @@ describe('setup', () => {
       'enrolled',
     )
     expect(existsSync(authPath())).toBe(false)
+  })
+
+  test('CLI dry run leaves the pre-move layout byte-identical', async () => {
+    const config = join(root, '.config', 'opencode')
+    const state = join(root, 'state')
+    const files = {
+      'opencode.jsonc': '{\n  // Keep this config as written\n}\n',
+      'openai-auth-state.json': '{"version":1,"accounts":{}}\n',
+      'openai-auth-vault/opencode-enrollment.json': JSON.stringify({
+        token: '01'.repeat(32),
+        token_generation: 1,
+      }),
+      'openai-auth-vault/opencode-roster.json': '{"version":1,"accounts":[]}\n',
+      'openai-auth-sessions.json': '{"version":1,"sessions":{}}\n',
+      'openai-auth-sessions-opencode2.json': '{"version":1,"sessions":{}}\n',
+    }
+    mkdirSync(join(config, 'openai-auth-vault'), {
+      recursive: true,
+      mode: 0o700,
+    })
+    for (const [file, contents] of Object.entries(files)) {
+      seed(join(config, file), contents)
+    }
+    const before = readdirSync(root, { recursive: true }).sort()
+    const child = Bun.spawn(
+      [
+        Bun.which('node')!,
+        join(import.meta.dir, '../../dist/bin.js'),
+        'setup',
+        '--dry-run',
+        '--opencode=both',
+      ],
+      {
+        cwd: root,
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: {
+          HOME: root,
+          USERPROFILE: root,
+          PATH: join(root, 'bin'),
+          XDG_CONFIG_HOME: join(root, '.config'),
+          XDG_DATA_HOME: join(root, 'data'),
+          XDG_STATE_HOME: state,
+          XDG_CACHE_HOME: join(root, 'cache'),
+          XDG_RUNTIME_DIR: join(root, 'runtime'),
+          OPENCODE_CONFIG_DIR: config,
+          PI_CODING_AGENT_DIR: join(root, 'pi'),
+          CLAUSTRUM_SUBC_CONNECTION: join(root, 'connection.json'),
+        },
+      },
+    )
+    const [stdout, stderr, status] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ])
+    expect(stderr).toBe('')
+    expect(status).toBe(0)
+    expect(stdout).toContain(`Would write ${join(config, 'opencode.jsonc')}`)
+    expect(
+      existsSync(
+        join(state, 'cortexkit', 'openai-auth', 'opencode', 'layout.json'),
+      ),
+    ).toBe(false)
+    expect(readdirSync(root, { recursive: true }).sort()).toEqual(before)
+    for (const [file, contents] of Object.entries(files)) {
+      expect(readFileSync(join(config, file))).toEqual(Buffer.from(contents))
+    }
+    expect(stdout).toContain(
+      "Dry run: real setup prepares OpenCode's runtime layout first and moves the runtime files if eligible.",
+    )
   })
 
   test('unknown bin argument prints only one line of usage', async () => {

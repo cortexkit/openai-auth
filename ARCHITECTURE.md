@@ -173,7 +173,7 @@ On OpenCode 1, the server process writes `sidebar-state.json` and the TUI (`pack
 
 ## Runtime folder move
 
-OpenCode 2 watches its config folder, so files the plugin rewrites every few seconds must not live there. `packages/opencode/src/core/runtime-layout.ts` moves the state file, the vault folder and the sessions files to the runtime folder once, at plugin startup or during the setup command's initial layout check:
+OpenCode 2 watches its config folder, so files the plugin rewrites every few seconds must not live there. `packages/opencode/src/core/runtime-layout.ts` moves the state file, the vault folder and the sessions files to the runtime folder once, at plugin startup or during the initial layout check in a real setup run. `setup --dry-run` skips layout preparation and leaves the installation unchanged.
 
 - **One layout per process:** a process fixes its layout for a config folder before it builds the vault, the store or a sessions store, and never switches while it runs, because a live switch would race writes already in flight.
 - **When it may move:** only while no live process could still write the old files (an older version, or one on the legacy layout, read from the heartbeats). A process that can't record its choice in its heartbeat refuses to start.

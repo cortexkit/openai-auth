@@ -201,7 +201,7 @@ Each runtime folder holds `config-dir.json`, which names the config folder it be
 
 ### The move from OpenCode's config folder
 
-Earlier versions kept these files in OpenCode's config folder. At the first eligible startup or [setup run](commands.md#setup), the plugin copies them into the runtime folder, checks every copy byte for byte, records the move in `layout.json` in the runtime folder, and then removes the old files, comparing each one with its copy again just before removing it. Vault enrollment comes along unchanged.
+Earlier versions kept these files in OpenCode's config folder. At the first eligible startup or [setup run](commands.md#setup) without `--dry-run`, the plugin copies them into the runtime folder, checks every copy byte for byte, records the move in `layout.json` in the runtime folder, and then removes the old files, comparing each one with its copy again just before removing it. Vault enrollment comes along unchanged. `setup --dry-run` is read-only and leaves the runtime files in place.
 
 Only an OpenCode started without `OPENCODE_OPENAI_AUTH_STATE_FILE` and without a custom `OPENCODE_OPENAI_AUTH_FILE` moves the files. With either set, the plugin uses the moved sessions files once another start has moved them, and keeps every file in OpenCode's config folder until then. It also keeps them there, and touches nothing, when one of those paths points inside the runtime folder, when the runtime folder holds a runtime file the plugin did not put there, or when the runtime folder and OpenCode's config folder are the same folder (through a link or a mount).
 

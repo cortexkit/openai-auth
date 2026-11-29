@@ -7,13 +7,13 @@ Run `npx @cortexkit/opencode-openai-auth setup` with OpenCode and Pi stopped. It
 | Flag | What it does |
 | --- | --- |
 | `--yes` | Select all detected hosts without prompts; local sign-in remains interactive and vault enrollment needs `--claustrum`. |
-| `--dry-run` | Print the registration and enrollment plan without registering, enrolling or signing in. The OpenCode runtime-file move can still run first (see below). |
+| `--dry-run` | Preview registration and enrollment without changing your files, enrolling or signing in. |
 | `--claustrum` | Connect detected hosts to the Claustrum vault. |
 | `--no-claustrum` | Use local credentials instead of the vault; enrolled hosts refuse this mode. |
 | `--login` | Force local sign-in rather than offering the vault. Pi uses its own `/login openai-codex`. |
 | `--opencode=1\|2\|both` | Select which OpenCode generation to register when detection is ambiguous. |
 
-**Setup is not a read-only preview.** Even with `--dry-run`, it checks the [OpenCode runtime layout](configuration.md#the-move-from-opencodes-config-folder) before processing setup options. On an eligible install, it can move the existing credential, vault and session files out of OpenCode's config folder. Do not run it to preview setup if those files must stay in place. Moving an existing OpenCode 1 login from `auth.json` into the [account pool](accounts-and-routing.md#the-account-pool) is a separate operation that happens at plugin startup. [Manual install](configuration.md#manual-install) remains available as a fallback.
+`setup --dry-run` is a read-only preview of your installation. It does not run the [OpenCode runtime-file move](configuration.md#the-move-from-opencodes-config-folder). Real setup checks the runtime layout first and can move existing credential, vault and session files out of OpenCode's config folder on an eligible install. Moving an existing OpenCode 1 login from `auth.json` into the [account pool](accounts-and-routing.md#the-account-pool) is a separate operation that happens at plugin startup. [Manual install](configuration.md#manual-install) remains available as a fallback.
 
 For OpenCode 2, setup prints the detected OpenCode 2 login command and names its browser and headless pool-login methods. Run that command to store the account in the shared [account pool](accounts-and-routing.md#the-account-pool) and make it OpenCode 2's active connection. `--opencode=both` signs in to OpenCode 1 during setup and also prints the OpenCode 2 step.
 

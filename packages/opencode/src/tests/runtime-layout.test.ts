@@ -544,7 +544,7 @@ if (process.env.OPENAI_AUTH_RUNTIME_LAYOUT_TRACE_PROBE === '1') {
 const REFUSED = /^openai-auth cannot start: /
 
 const credentialConflictMessage = (relative: string) =>
-  `openai-auth cannot start: runtime credentials conflict between ${join(configDir(), relative)} and ${join(runtimeDir(), relative)}. Keep the newer one, delete the other, then restart OpenCode.`
+  `openai-auth cannot start: runtime credentials conflict between the old file ${join(configDir(), relative)} and the runtime file ${join(runtimeDir(), relative)}. Stop all OpenCode processes and make private backups of both files. OpenCode uses the runtime file; verify the credentials and keep the verified state at that path. Move the old file out of the config folder without deleting it, then restart OpenCode. See https://github.com/cortexkit/openai-auth/blob/main/docs/troubleshooting.md#problems-with-stored-credentials`
 
 const CREDENTIAL_FILES = [
   'openai-auth-state.json',
