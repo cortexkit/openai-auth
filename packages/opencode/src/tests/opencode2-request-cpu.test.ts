@@ -14,6 +14,7 @@ import {
 } from '../../../core/src/tests/fixtures/request-cpu'
 import { cacheKeepWarming } from '../v2/cache-keep'
 import { CodexHttpState } from '../v2/codex-wire'
+import { acquireFrameMirror } from '../v2/frame-mirror'
 import { opencode1HostSlot } from '../v2/host-slot'
 import { setupOpenAIAuth } from '../v2/setup'
 import {
@@ -107,6 +108,35 @@ function wholeRequestCounts(calls: readonly JsonCall[]) {
       .length,
   }
 }
+
+test('WebSocket send mirrors a shaped 4 MiB request without another parse or input serialization', async () => {
+  const { host, files } = await start(true)
+  const frame = largeRequest('ws')
+  expect(frame.length).toBe(4 * MIB)
+  await openSocket(host)
+
+  probe = installJsonProbe()
+  const { value, calls } = await probe.measure(() =>
+    host.fire('experimental.ws.send', { ...requestScope(), frame }),
+  )
+  await host.fire('experimental.ws.receive', {
+    ...requestScope(),
+    frame: '{"type":"response.completed","response":{"id":"r1","output":[]}}',
+  })
+  const { type: _, input, ...fields } = JSON.parse(value.frame)
+  expect(input[1].status).toBe('completed')
+  expect(acquireFrameMirror(files.paths()).replay(SESSION)).toBe(
+    JSON.stringify({ ...fields, input, stream: true }),
+  )
+  expect({
+    ...wholeRequestCounts(calls),
+    inputArrays: calls.filter(
+      ({ operation, arrayItems }) =>
+        operation === 'stringify' && arrayItems === input.length,
+    ).length,
+    inputItems: calls.filter(({ inputItem }) => inputItem).length,
+  }).toEqual({ parses: 1, stringifies: 1, inputArrays: 0, inputItems: 0 })
+})
 
 test('WebSocket completion captures a 4 MiB request without parsing or reading its replay body', async () => {
   const { host, files } = await start(true)

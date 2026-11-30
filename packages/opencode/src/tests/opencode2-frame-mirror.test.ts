@@ -458,6 +458,56 @@ describe('OpenCode 2 frame mirror', () => {
     expect(mirror.status().bytes).toBeLessThanOrEqual(CACHE_KEEP_CAPS.maxBytes)
   })
 
+  test.each([false, true])(
+    'preserves UTF-8 sizing and replay at the send cap (chained: %s)',
+    (chained) => {
+      const mirror = new FrameMirror(true)
+      const fields = { model: 'gpt-5.5', instructions: 'nested "input":[雪]' }
+      const prefix = [user('start 🙂')]
+      const head = { responseID: 'r雪', input: prefix }
+      const escaped = '雪🙂\\"\n\ud800'
+      const bytes = Buffer.byteLength(
+        JSON.stringify({
+          fields,
+          ...(chained ? { head } : {}),
+          pending: { input: [user(escaped)], output: [] },
+        }),
+      )
+      for (const difference of [-1, 1]) {
+        if (chained) {
+          mirror.send('ses', full(prefix, fields))
+          complete(mirror, 'ses', head.responseID)
+        }
+        const input = [
+          user(
+            escaped + 'x'.repeat(CACHE_KEEP_CAPS.maxBytes - bytes + difference),
+          ),
+        ]
+        const frame = chained
+          ? delta(head.responseID, input, fields)
+          : full(input, fields)
+        mirror.send('ses', frame)
+        expect(mirror.status().bytes).toBe(
+          difference < 0 ? CACHE_KEEP_CAPS.maxBytes + difference : 0,
+        )
+        complete(mirror, 'ses', 'next')
+        const replayInput = chained ? [...prefix, ...input] : input
+        const completedBytes = Buffer.byteLength(
+          JSON.stringify({
+            fields,
+            head: { responseID: 'next', input: replayInput },
+          }),
+        )
+        const expected =
+          difference < 0 && completedBytes <= CACHE_KEEP_CAPS.maxBytes
+            ? JSON.stringify({ ...fields, input: replayInput, stream: true })
+            : undefined
+        expect(mirror.replay('ses') === expected).toBe(true)
+        mirror.forget('ses')
+      }
+    },
+  )
+
   test('total byte cap evicts the least recently used session including pending sends', () => {
     const mirror = new FrameMirror(true)
     const chunk = user('x'.repeat(Math.floor(CACHE_KEEP_CAPS.maxBytes / 3)))

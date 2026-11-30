@@ -57,6 +57,7 @@ export type JsonCall = {
   length: number
   request: boolean
   arrayItems: number | undefined
+  inputItem: boolean
 }
 
 export function installJsonProbe() {
@@ -69,7 +70,16 @@ export function installJsonProbe() {
     value: unknown,
   ) {
     const calls = active.getStore()
-    if (!calls || typeof text !== 'string' || text.length <= LARGE_ITEM) return
+    if (!calls || typeof text !== 'string') return
+    const inputItem =
+      operation === 'stringify' &&
+      typeof value === 'object' &&
+      value !== null &&
+      'type' in value &&
+      (value.type === 'message' ||
+        value.type === 'function_call' ||
+        value.type === 'function_call_output')
+    if (!inputItem && text.length <= LARGE_ITEM) return
     calls.push({
       operation,
       length: text.length,
@@ -79,6 +89,7 @@ export function installJsonProbe() {
         'model' in value &&
         'input' in value,
       arrayItems: Array.isArray(value) ? value.length : undefined,
+      inputItem,
     })
   }
   JSON.parse = (...args: Parameters<typeof parse>) => {
