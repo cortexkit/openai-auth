@@ -702,6 +702,38 @@ test('capacity placement stops and reports cancellation on HTTP abort', async ()
   }
 })
 
+test('installer disposal ends a pending capacity wait without aborting the host request', async () => {
+  const now = Date.now()
+  const report = mock((_payload: Record<string, unknown>) => {})
+  const env = await placementRequest(
+    [{ refused: { code: 'concurrency_full', resets_at_ms: now + 6000 } }],
+    { now: () => now, report },
+  )
+  try {
+    const sent = env.send()
+    const outcome = sent.catch((error: unknown) => error)
+    await env.waitBeforeSend(sent)
+    // Leave the host signal and the capacity timer alone. Only the installer
+    // can end the wait before the adapter's own cleanup runs.
+    await env.installation.dispose()
+    expect(env.controller.signal.aborted).toBe(false)
+    expect(report).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'wait',
+        phase: 'end',
+        reason: 'account_free',
+        outcome: 'abandoned',
+      }),
+    )
+    expect(await outcome).toBeInstanceOf(Error)
+    expect(env.accountFor).toHaveBeenCalledTimes(1)
+    expect(env.providerFetch).not.toHaveBeenCalled()
+    expect(env.authorized).toEqual([])
+  } finally {
+    await env.dispose()
+  }
+})
+
 function capacityClock(start: number) {
   let now = start
   const realSetTimeout = globalThis.setTimeout

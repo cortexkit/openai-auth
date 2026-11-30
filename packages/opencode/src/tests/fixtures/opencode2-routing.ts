@@ -261,6 +261,7 @@ export async function placementRequest(
   return {
     ...env,
     host,
+    installation,
     accountFor,
     secondAsk: secondAsk.promise,
     controller,

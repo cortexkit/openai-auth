@@ -176,7 +176,7 @@ const CLEANUP_PHASES = [
   ['migration lifecycle'],
   ['limits and pool'],
   ['sidebar'],
-  ['pool hooks', 'prompt hook', 'auth methods', 'model rules'],
+  ['auth methods', 'model rules'],
   ['migration drain', 'pool drain', 'session saves', 'cache keep'],
   ['settings registration'],
   ['settings snapshot'],
@@ -186,6 +186,8 @@ type CleanupStep =
   | (typeof CLEANUP_PHASES)[number][number]
   | 'background quota'
   | 'session events'
+  | 'pool hooks'
+  | 'prompt hook'
   | 'adapter'
   | 'vault lease'
   | 'process heartbeat'
@@ -213,6 +215,9 @@ function createSetupCleanup(log: Pick<OpenAIAdapterLogger, 'warn'>) {
     try {
       await release('background quota')
       await release('session events')
+      // Stop new selections and abort pending hooks before dropping the
+      // choices and recoveries they can still write.
+      await Promise.all([release('pool hooks'), release('prompt hook')])
       await release('adapter')
       // Drop the keep-warm hold before closing the pool and vault it uses.
       // Wait for any in-flight cache-warming request alongside the other drains.
@@ -452,8 +457,8 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
             const owned =
               prepared?.get('authorization') ===
               `Bearer ${placeholderSecret(adapter.providerID)}`
-            // The WebSocket handshake exposes no abort signal, so a placement
-            // retry there can only rely on its bounded delay.
+            // Keep the host's HTTP signal separate from the installer's signal
+            // so placement can distinguish request cancellation from shutdown.
             const signal = request?.request.signal
             const observation: HookObservation = {
               signal,
@@ -675,8 +680,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
     {
       ...adapter,
       chooseAccount: (input) => {
-        // The installer does not pass the HTTP request's signal to selection.
-        const choice = { ...input, signal: observing.getStore()?.signal }
+        const choice = { ...input, requestSignal: observing.getStore()?.signal }
         return adapter.chooseAccount(choice)
       },
       dropChoice: (input) => {
@@ -748,9 +752,9 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
         if (observation) observation.attempt = input.attempt
         return adapter.rewriteHandshakeURL?.(input)
       },
-      onAttemptEnd: async (attempt, outcome) => {
+      onAttemptEnd: async (attempt, outcome, context) => {
         await dumps.end(attempt, outcome)
-        await adapter.onAttemptEnd?.(attempt, outcome)
+        await adapter.onAttemptEnd?.(attempt, outcome, context)
       },
       rewriteResponse: async (input) => {
         await dumps.response(input.request, input.response.status)

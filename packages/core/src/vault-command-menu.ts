@@ -304,13 +304,13 @@ export function createVaultCommandMenu(
               id: row.routeId,
               label: vaultAccountName(row),
             })),
-            reorder: async (ids) => {
+            reorder: async (ids, reorderOptions) => {
               if (!isVaultMenuConnected(await readVaultMenu(vault)))
                 throw new CommandError(
                   'vault-local-action',
                   VAULT_LOCAL_ACTION_REFUSAL,
                 )
-              return vault.reorder(ids)
+              return vault.reorder(ids, reorderOptions)
             },
           }
         },

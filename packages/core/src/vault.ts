@@ -46,6 +46,7 @@ import {
   hostEnrollmentPaths,
   type KeptReceiptState,
   type QuotaReceipt,
+  type ReorderVaultRosterOptions,
   readClaustrumEnrollmentStatus,
   readVaultRoster,
   VAULT_HOST_CONNECT_REFUSAL,
@@ -980,11 +981,14 @@ export class OpenAiVault {
   }
 
   /** Reorders this host's vault roster without touching its local accounts. */
-  async reorder(routeIds: readonly string[]) {
+  async reorder(
+    routeIds: readonly string[],
+    options?: ReorderVaultRosterOptions,
+  ) {
     const authority = await this.authority()
     if (authority !== 'vault' && authority !== 'host')
       throw new Error('Vault order can only be changed in vault mode.')
-    return this.#consumer.reorder(routeIds)
+    return this.#consumer.reorder(routeIds, options)
   }
 
   /** Declines a vault account: it stays listed and never routes until accepted. */

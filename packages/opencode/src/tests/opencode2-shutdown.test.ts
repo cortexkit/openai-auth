@@ -164,7 +164,17 @@ function shutdownFixture(promptFailure?: Error) {
     )
     return track('settings registration', register(path, snapshot))
   })
-  const limits = spyOn(OpenCodeLimitSource.prototype, 'dispose')
+  let liveHooksAtLimitsDispose: string[] | undefined
+  const disposeLimits = OpenCodeLimitSource.prototype.dispose
+  const limits = spyOn(
+    OpenCodeLimitSource.prototype,
+    'dispose',
+  ).mockImplementation(function (this: OpenCodeLimitSource) {
+    liveHooksAtLimitsDispose = host.hooks
+      .filter(({ disposed }) => !disposed)
+      .map(({ name }) => name)
+    return disposeLimits.call(this)
+  })
   const hook = ctx.session.hook
   const hooks = spyOn(ctx.session, 'hook').mockImplementation(
     async (...args) => {
@@ -201,6 +211,7 @@ function shutdownFixture(promptFailure?: Error) {
   return {
     host,
     released: () => called.filter((step) => !step.startsWith('hook ')).sort(),
+    liveHooksAtLimitsDispose: () => liveHooksAtLimitsDispose,
     limits,
     events,
     start: () =>
@@ -265,6 +276,7 @@ test('OpenCode 2 releases acquired resources when the prompt hook rejects', asyn
       released: fixture.released(),
     }).toEqual({ liveHooks: [], released: rollbackSteps })
     expect(fixture.limits).toHaveBeenCalledTimes(1)
+    expect(fixture.liveHooksAtLimitsDispose()).toEqual([])
   } finally {
     await fixture.dispose()
   }

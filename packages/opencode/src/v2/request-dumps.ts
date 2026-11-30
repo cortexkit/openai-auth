@@ -110,8 +110,8 @@ export class RequestDumps {
   }
 
   async settle() {
-    // The installer starts abandonment callbacks without awaiting their IO.
-    // Finish those diagnostics before shutdown releases this location's state.
+    // Diagnostic writes can outlive the installer's bounded hook drain.
+    // Finish them before shutdown releases this location's state.
     await Promise.all(this.writing)
   }
 }

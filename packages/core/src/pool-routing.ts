@@ -174,7 +174,9 @@ export interface PoolRoutingInput {
 export function waitForFirstQuotaReading(
   input: PoolRoutingInput,
   waitMs = FIRST_QUOTA_READING_WAIT_MS,
+  signal?: AbortSignal,
 ): Promise<void> | undefined {
+  signal?.throwIfAborted()
   const rows = input.rows.filter(
     (row) =>
       row.kind === 'oauth' &&
@@ -204,14 +206,23 @@ export function waitForFirstQuotaReading(
   })
   if (pulls.length === 0) return undefined
   let timer: ReturnType<typeof setTimeout>
+  let abort: (() => void) | undefined
   return Promise.race([
     Promise.all(pulls),
-    new Promise<void>((resolve) => {
+    new Promise<void>((resolve, reject) => {
       timer = setTimeout(resolve, waitMs)
+      if (signal) {
+        abort = () => reject(signal.reason)
+        signal.addEventListener('abort', abort, { once: true })
+        if (signal.aborted) abort()
+      }
     }),
   ])
     .then(() => {})
-    .finally(() => clearTimeout(timer))
+    .finally(() => {
+      clearTimeout(timer)
+      if (abort) signal?.removeEventListener('abort', abort)
+    })
 }
 
 export type PoolBlockReason =

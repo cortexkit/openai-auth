@@ -846,7 +846,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
   const terminal401s = new WeakSet<Attempt<OpenAIAttemptData>>()
   // HTTP attempt-end runs before the host asks whether to retry. Keep a
   // successful rotation only as long as that installer-owned marker survives.
-  const rotatedReceipts = new WeakMap<
+  let rotatedReceipts = new WeakMap<
     LimitSignal,
     { receipt: ClaustrumScopedAttempt; freeQuota: boolean; signal: AbortSignal }
   >()
@@ -1099,8 +1099,9 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
   }
 
   const chooseAccount = async (
-    input: ChooseAccountInput & { signal?: AbortSignal },
+    input: ChooseAccountInput & { requestSignal?: AbortSignal },
   ): Promise<ChooseAccountResult> => {
+    input.signal?.throwIfAborted()
     if (input.rerouteFrom?.limit.reason === VAULT_HTTP_401)
       return { hostRetry: 'veto' }
     let ready: OpenAiLimitsRequest | undefined
@@ -1150,6 +1151,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       }
       await source.prepareTokens(source.peek().rows, storage)
     }
+    input.signal?.throwIfAborted()
     let at = now()
     let selection = currentTargets(storage, at, vaultMode)
     const checkpoint = input.wake?.checkpoint
@@ -1165,7 +1167,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         targets.some((target) => target.id === accountId) &&
         routingInput(targets, storage, at).killswitch.get(accountId) !==
           false &&
-        (await vault?.authorize(accountId))
+        (await vault?.authorize(accountId, { signal: input.signal }))
+      input.signal?.throwIfAborted()
       if (
         !receipt ||
         receipt.credentialId !== wake.credentialId ||
@@ -1211,8 +1214,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           message: VAULT_ROUTING_REFUSAL_MESSAGE,
         })
       const deadline =
-        place && !input.signal ? new AbortController() : undefined
-      const capacitySignal = input.signal ?? deadline?.signal
+        place && !input.requestSignal ? new AbortController() : undefined
+      const capacitySignal =
+        input.signal && deadline
+          ? AbortSignal.any([input.signal, deadline.signal])
+          : (input.signal ?? deadline?.signal)
       let capacityTimer: ReturnType<typeof setTimeout> | undefined
       // Missing or expired readings do not establish that a floor was breached.
       const floorSettings = () =>
@@ -1278,13 +1284,15 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                     } while (remaining > 0)
                     end?.('resumed')
                   } catch (error) {
-                    end?.(input.signal?.aborted ? 'cancelled' : 'abandoned')
+                    end?.(
+                      input.requestSignal?.aborted ? 'cancelled' : 'abandoned',
+                    )
                     throw error
                   }
                 },
               },
             })
-            deadline?.signal.throwIfAborted()
+            capacitySignal?.throwIfAborted()
             if (capacityWaited) {
               // The capacity retry API reuses the original candidates without
               // a refresh hook. Refuse a stale pick without replacing it.
@@ -1336,7 +1344,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 signal.throwIfAborted()
                 end?.('resumed')
               } catch (error) {
-                end?.(input.signal?.aborted ? 'cancelled' : 'abandoned')
+                end?.(input.requestSignal?.aborted ? 'cancelled' : 'abandoned')
                 throw error
               }
               storage = await readStorage()
@@ -1367,6 +1375,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               storage,
               at,
             ),
+            FIRST_QUOTA_READING_WAIT_MS,
+            input.signal,
           )
     if (firstReading) {
       const end = startWait(
@@ -1375,7 +1385,13 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         at,
         FIRST_QUOTA_READING_WAIT_MS,
       )
-      await firstReading
+      try {
+        await firstReading
+        input.signal?.throwIfAborted()
+      } catch (error) {
+        end?.(input.requestSignal?.aborted ? 'cancelled' : 'abandoned')
+        throw error
+      }
       at = now()
       selection = currentTargets(storage, at, vaultMode)
       if (end)
@@ -1486,9 +1502,6 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           continuation: { previousId: from, exhausted: feedback.exhausted },
           sessionId: input.sessionID,
           request: { modelId: input.modelID, kind: input.kind },
-          // Only this input's own signal, which the host's retry hook leaves
-          // unset. Never borrow the refused attempt's request signal: it belongs
-          // to that attempt and must not cancel its replacement.
           signal: input.signal,
           routes: vault?.routes() ?? [],
           routing,
@@ -1504,6 +1517,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             )
             .map((target) => target.id),
         })
+        input.signal?.throwIfAborted()
         if (typeof answer === 'string') continued = answer
         else if (answer && 'holdMs' in answer)
           return sameAccountHold(answer.holdMs, {
@@ -1872,6 +1886,10 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         ...(identity !== undefined ? { wireIdentity: identity } : {}),
       })
     }
+    const releaseReservation = () => {
+      if (reservation) pins.rollback(reservation)
+    }
+    input.signal?.addEventListener('abort', releaseReservation, { once: true })
     try {
       while (!placementBlocked) {
         const skip = new Set([...excluded, ...refused, ...resetUnavailable])
@@ -2017,7 +2035,10 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           })
         } else {
           if (!vault) break
-          const receipt = await vault.authorize(accountId)
+          const receipt = await vault.authorize(accountId, {
+            signal: input.signal,
+          })
+          input.signal?.throwIfAborted()
           if (receipt) {
             receipts.set(receiptKey({ ...input, accountId }), {
               receipt,
@@ -2085,6 +2106,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               : vaultModeRefusalText(cause, vault.name),
         })
       }
+      input.signal?.throwIfAborted()
       if (accountId !== undefined) {
         if (ready) keepRequestHandoff(input, accountId, ready)
         const chosenId = accountId
@@ -2160,21 +2182,27 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       })
       return accountId
     } finally {
-      if (reservation) pins.rollback(reservation)
+      input.signal?.removeEventListener('abort', releaseReservation)
+      releaseReservation()
     }
   }
 
   const accountHeaders = async (
-    request: AccountRequest,
+    request: AccountRequest & { signal?: AbortSignal },
   ): Promise<AccountHeadersResult<OpenAIAttemptData>> => {
-    const { accountId } = request
+    const { accountId, signal } = request
+    signal?.throwIfAborted()
     interrupted.delete(requestKey(request))
     const choiceKey = receiptKey(request)
     const authRetry = authRetries.get(choiceKey)
     authRetries.delete(choiceKey)
     const keptChoice = keptChoices.get(choiceKey)
     keptChoices.delete(choiceKey)
+    const releaseChoice = () => keptChoice?.drop()
+    if (keptChoice)
+      signal?.addEventListener('abort', releaseChoice, { once: true })
     const commitChoice = () => {
+      signal?.throwIfAborted()
       keptChoice?.commit()
     }
     try {
@@ -2196,6 +2224,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         if (!limits) return
         const ready =
           takeRequestHandoff(choiceKey) ?? (await limits.forRequest())
+        signal?.throwIfAborted()
         if (data.kind === 'pool') {
           const currentRow = source
             .peek()
@@ -2215,6 +2244,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           () => limits.ownershipBindings(),
           accountId,
         )
+        signal?.throwIfAborted()
         const current = limits.accountKey(accountId)
         if (
           (dispatch && dispatch.status !== 'ready') ||
@@ -2255,6 +2285,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       }
       // In vault mode no pool row is sent with, so only the vault is asked.
       const inVault = vault && (await vault.authority()) !== 'local'
+      signal?.throwIfAborted()
       if (authRetry) {
         const route = inVault
           ? vault.routes().find(({ id }) => id === accountId)
@@ -2275,7 +2306,9 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       if (!row && vault) {
         const key = receiptKey(request)
         const choice = authRetry ?? receipts.get(key)
-        const receipt = choice?.receipt ?? (await vault.authorize(accountId))
+        const receipt =
+          choice?.receipt ?? (await vault.authorize(accountId, { signal }))
+        signal?.throwIfAborted()
         receipts.delete(key)
         if (!receipt) {
           log?.warn(
@@ -2334,7 +2367,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         attempt: data,
       }
     } finally {
-      keptChoice?.drop()
+      if (keptChoice) signal?.removeEventListener('abort', releaseChoice)
+      releaseChoice()
     }
   }
 
@@ -2345,6 +2379,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
   > = {
     providerID: OPENAI_PROVIDER_ID,
     async retrySameAccount(input) {
+      input.signal?.throwIfAborted()
       if (input.limit?.reason === VAULT_HTTP_401) {
         const rotated = rotatedReceipts.get(input.limit)
         rotatedReceipts.delete(input.limit)
@@ -2408,7 +2443,10 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           return undefined
       } else {
         if (data?.kind !== 'vault' || !vault) return undefined
-        const receipt = await vault.authorize(input.accountId)
+        const receipt = await vault.authorize(input.accountId, {
+          signal: input.signal,
+        })
+        input.signal?.throwIfAborted()
         if (
           !receipt ||
           receipt.credentialId !== data.credentialId ||
@@ -2447,7 +2485,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     },
     chooseAccount,
     accountHeaders,
-    async answeredBy({ request, response, attempt }) {
+    async answeredBy({ request, response, attempt, signal = request.signal }) {
       const data = attempt.data
       if (
         response.status !== 401 ||
@@ -2465,21 +2503,19 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         data.receipt.fromKeptReceipt ||
         retriedWithRotation.has(data) ||
         attemptsWithOutput.has(attempt) ||
-        request.signal.aborted
+        signal.aborted
       )
         return undefined
-      const current = await vault.authorize(data.routeId, {
-        signal: request.signal,
-      })
+      const current = await vault.authorize(data.routeId, { signal })
       if (
-        !request.signal.aborted &&
+        !signal.aborted &&
         decideScopedRetryAfter401('opencode2-http', data.receipt, current, log)
       ) {
         const marker: LimitSignal = { status: 401, reason: VAULT_HTTP_401 }
         rotatedReceipts.set(marker, {
           receipt: current,
           freeQuota: data.freeQuota === true,
-          signal: request.signal,
+          signal,
         })
         authMarkers.set(attempt, marker)
         terminal401s.delete(attempt)
@@ -3056,7 +3092,15 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       heldTurns.clear()
       waitCounts.clear()
       pendingWaits.clear()
+      // The installer skips dropChoice and dropSameAccountRetry on shutdown.
+      // Release the reserved choices and credential receipts here instead.
+      for (const choice of keptChoices.values()) choice.drop()
+      keptChoices.clear()
+      for (const key of requestHandoffs.keys()) dropRequestHandoff(key)
+      receipts.clear()
+      rotatedReceipts = new WeakMap()
       authRetries.clear()
+      interrupted.clear()
       billingCounts.clear()
     },
     attach(installation) {

@@ -786,6 +786,25 @@ describe('OpenCode 2 kept retry choice', () => {
     }
   })
 
+  test('adapter disposal releases a reserved retry choice without a drop hook', async () => {
+    const f = await fixture()
+    try {
+      const first = await f.request()
+      await f.request('other')
+      const before = f.pins.snapshot()
+      expect(await f.refuse(first)).toEqual({ retry: true, delay: 0 })
+      expect(f.pins.placementSnapshot().get('ses_1')?.accountId).toBe('b')
+
+      await f.installation.dispose()
+      expect(f.drops).toEqual([])
+      f.openai.dispose()
+      expect(f.pins.placementSnapshot()).toEqual(before)
+    } finally {
+      await f.installation.dispose()
+      f.openai.dispose()
+    }
+  })
+
   test('dropChoice discards a model-change placement without touching another session', async () => {
     const f = await fixture()
     try {

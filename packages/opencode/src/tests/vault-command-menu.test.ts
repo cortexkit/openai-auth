@@ -260,6 +260,73 @@ describe('vault command menu', () => {
     }
   }, 10_000)
 
+  test('Set order refuses an external reorder committed just before the roster write', async () => {
+    const daemon = await startMockDaemon({
+      directory: dir,
+      credentials: {
+        a: vaultLogin('account-a', { wire: { email: 'alice@example.com' } }),
+        b: vaultLogin('account-b', { wire: { email: 'bob@example.com' } }),
+        c: vaultLogin('account-c', { wire: { email: 'carol@example.com' } }),
+      },
+    })
+    const remote = new OpenAiVault({
+      host: 'opencode',
+      stateDir: join(dir, 'vault'),
+      connectionFile: () => daemon.connectionFile,
+      pollIntervalMs: 0,
+    })
+    mkdirSync(join(dir, 'vault'), { recursive: true })
+    writeFileSync(
+      remote.paths.tokenPath,
+      JSON.stringify({ token: 'ab'.repeat(32), token_generation: 1 }),
+      { mode: 0o600 },
+    )
+    try {
+      await remote.refresh()
+      const [a, b, c] = remote.snapshot()!.rows.map((row) => row.routeId)
+      await remote.decline(b!)
+      const menu = createControlPlaneMenu({ ...context(), vault: remote })
+      const opened = await menu.open('ses_1')
+      expect(
+        opened.menu.sections.find((section) => section.id === 'routing')!.lines,
+      ).toContain(
+        'Vault account order: alice@example.com, bob@example.com, carol@example.com',
+      )
+      const reorder = remote.reorder.bind(remote)
+      const externalOrder = [c!, a!, b!]
+      let orderOptions: unknown
+      remote.reorder = async (ids, options) => {
+        remote.reorder = reorder
+        orderOptions = options
+        await reorder(externalOrder)
+        return reorder(ids, options)
+      }
+      const applied = await menu.apply({
+        sectionId: 'routing',
+        actionId: menuAction(opened.menu, 'routing', 'Set order').id,
+        values: {
+          order: 'bob@example.com, alice@example.com, carol@example.com',
+        },
+      })
+      const saved = JSON.parse(readFileSync(remote.paths.rosterPath, 'utf8'))
+      expect({
+        ok: applied.ok,
+        code: applied.code,
+        text: applied.text,
+        savedOrder: saved.rows.map((row: VaultRosterRow) => row.routeId),
+      }).toEqual({
+        ok: false,
+        code: 'changed',
+        text: 'That selection changed. Choose again from the refreshed menu.',
+        savedOrder: externalOrder,
+      })
+      expect(orderOptions).toEqual({ expectedOrder: [a, b, c] })
+    } finally {
+      remote.close()
+      await daemon.stop()
+    }
+  })
+
   test('vault order by displayed name writes the roster and the next request follows it on both OpenCode menus', async () => {
     const daemon = await startMockDaemon({
       directory: dir,
