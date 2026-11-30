@@ -13,13 +13,13 @@ import {
   FrameTurnState,
   frameRequestMetadata,
   isVaultHosted,
-  prepareCodexRequest,
   prepareCodexRequestBody,
   restoreReplayedCallStatus,
   supportsMidConversationEffort,
   uuidV7,
 } from '@cortexkit/openai-auth-core/internal'
 import { CodexPrimaryTurns } from '../codex-request'
+import type { CacheKeepBody, CacheKeepReplay } from './cache-keep'
 import type { CodexSessionStore } from './codex-sessions'
 import type { FrameMirrorCapture } from './frame-mirror'
 
@@ -317,6 +317,15 @@ export interface CodexRewriteScope {
   readonly kind: string
 }
 
+// Use the rewritten Request as the key. Do not reuse a body from another attempt.
+const preparedCacheKeepBodies = new WeakMap<Request, CacheKeepBody>()
+
+export function takePreparedCacheKeepBody(request: Request) {
+  const body = preparedCacheKeepBodies.get(request)
+  preparedCacheKeepBodies.delete(request)
+  return body
+}
+
 /**
  * Shape every Responses HTTP request routed through the pool placeholder.
  * Capture the host's input before rewrites inject or replace items, so
@@ -364,16 +373,24 @@ export async function rewriteCodexHttpRequest(
       ? undefined
       : text
   if (primary) state.primaryTurns.record(session)
-  return new Request(request, { headers, body: outgoing })
+  const rewritten = new Request(request, { headers, body: outgoing })
+  if (primary && prepared && outgoing !== undefined) {
+    const model = prepared.model
+    preparedCacheKeepBodies.set(rewritten, {
+      bodyText: outgoing,
+      ...(typeof model === 'string' ? { modelHint: model } : {}),
+    })
+  }
+  return rewritten
 }
 
 /** Replay the conversation through the last completed WebSocket response over HTTP. */
-export function codexReplayRequest(
+export function prepareCodexReplayCapture(
   capture: FrameMirrorCapture,
   url: string,
   socketHeaders: Headers,
   state: CodexHttpState,
-): Request | undefined {
+): CacheKeepReplay | undefined {
   const session = state.sessions.get(capture.sessionID)
   const turn = state.frameTurns.get(capture.sessionID)
   if (!session || !turn) return undefined
@@ -388,27 +405,33 @@ export function codexReplayRequest(
     const value = socketHeaders.get(name)
     if (value !== null) headers.set(name, value)
   }
-  // Prepare only HTTP headers. FrameMirrorCapture.bodyText already contains the
-  // completed conversation and the WebSocket request's other body fields.
-  prepareCodexRequest({
-    init: { body: capture.bodyText },
+  prepareCodexRequestBody({
+    body: undefined,
     headers,
     metadata,
     installationID: state.installationID,
     runtime: state.runtime,
     websocket: false,
     skipTurnUpdate: true,
-    preserveInstructions: true,
     responsesLite: false,
   })
   const endpoint = new URL(url)
   if (endpoint.protocol === 'wss:') endpoint.protocol = 'https:'
   if (endpoint.protocol === 'ws:') endpoint.protocol = 'http:'
-  return new Request(endpoint, {
-    method: 'POST',
+  // A URL with credentials keeps the runtime's own Request rule: Bun accepts
+  // it, other runtimes refuse it. A URL without credentials needs no Request.
+  const replayURL =
+    endpoint.username || endpoint.password
+      ? new Request(endpoint, { method: 'POST' }).url
+      : endpoint.href
+  return {
+    url: replayURL,
     headers,
-    body: capture.bodyText,
-  })
+    bodyText: capture.bodyText,
+    ...(capture.modelHint !== undefined
+      ? { modelHint: capture.modelHint }
+      : {}),
+  }
 }
 
 /**

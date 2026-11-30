@@ -158,15 +158,26 @@ export interface CacheKeepManagerSetup {
   joinTimeoutMs?: number
 }
 
-/** One owned HTTP request at the post-installer seam. */
-export interface CacheKeepCaptureInput {
+export interface CacheKeepBody {
+  bodyText: string
+  modelHint?: string
+}
+
+export interface CacheKeepReplay extends CacheKeepBody {
+  url: string
+  headers: Headers
+}
+
+/** One owned HTTP request or completed WebSocket replay. */
+export interface CacheKeepCaptureInput<
+  A extends OpenAIAttemptData = OpenAIAttemptData,
+> {
   /** The host's session id; the target key. */
   sessionID: string
   kind: string
-  /** The final Request the host sends. */
-  request: Request
+  request: Request | CacheKeepReplay
   /** The account attempt that request belongs to. */
-  attempt: Attempt<OpenAIAttemptData>
+  attempt: Attempt<A>
 }
 
 /** One location's hold on its store's keep-warm manager. */
@@ -490,7 +501,7 @@ export function acquireCacheKeep(
     input: CacheKeepCaptureInput,
     order: symbol | undefined,
   ) => {
-    const { sessionID } = input
+    const { request, sessionID } = input
     const currentPrimary = () =>
       input.kind === 'primary' &&
       order !== undefined &&
@@ -504,7 +515,10 @@ export function acquireCacheKeep(
         return
       if (input.kind !== 'primary' && input.kind !== 'generate') return
       if (input.kind !== 'primary') {
-        if (isHostWarm(await input.request.clone().text())) {
+        if (
+          !('bodyText' in request) &&
+          isHostWarm(await request.clone().text())
+        ) {
           if (!active()) return
           // The shared manager cannot defer an existing target without resetting
           // its idle and retry counters. Let the host own warming until the next
@@ -522,13 +536,16 @@ export function acquireCacheKeep(
             ? 'vault'
             : undefined
       if (!credentialMode) return
-      const headers = input.request.headers
+      const headers = request.headers
       const isSubagent =
         PARENT_HEADERS.some((name) => headers.has(name)) ||
         (location.parentOf !== undefined &&
           (await location.parentOf(input.sessionID)) !== undefined)
       if (isSubagent && !settings.subagents) return
-      const bodyText = await input.request.clone().text()
+      const { bodyText, modelHint } =
+        'bodyText' in request
+          ? request
+          : { bodyText: await request.clone().text(), modelHint: undefined }
       if (!active() || !currentPrimary()) return
       const chatgptAccountId = headers.get('chatgpt-account-id') ?? undefined
       owned.manager.track({
@@ -538,9 +555,10 @@ export function acquireCacheKeep(
         isSubagent,
         meta: {
           replayHeaders: replayHeadersOf(headers),
+          ...(modelHint !== undefined ? { modelHint } : {}),
           ...(chatgptAccountId ? { chatgptAccountId } : {}),
           routingSessionId: input.sessionID,
-          url: input.request.url,
+          url: request.url,
           credentialMode,
         },
       })

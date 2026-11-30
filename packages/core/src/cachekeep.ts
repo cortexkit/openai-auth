@@ -67,6 +67,8 @@ export {
 export interface OpenAICacheKeepMeta {
   /** Captured request headers; only cache identity and Lite can be replayed. */
   replayHeaders: Record<string, string>
+  /** The model in the captured body, if the request shaper already read it. */
+  modelHint?: string
   /** The ChatGPT account header sent by the captured request, if any. */
   chatgptAccountId?: string
   /** Identity from the sent bearer when the host did not send an account header. */
@@ -139,8 +141,10 @@ const THIRTY_MIN_CACHE_SUBAGENT_MAX_IDLE_MS =
 export function openaiCacheKeepProfile(input: {
   bodyText: string
   isSubagent: boolean
+  meta?: Pick<OpenAICacheKeepMeta, 'modelHint'>
 }): CacheKeepProfile | undefined {
-  if (!is30MinCacheSupportedModel(input.bodyText)) return undefined
+  if (!is30MinCacheSupportedModel(input.bodyText, input.meta?.modelHint))
+    return undefined
   if (!input.isSubagent) return { ttlMs: THIRTY_MIN_CACHE_TTL_MS }
   return {
     ttlMs: THIRTY_MIN_CACHE_TTL_MS,

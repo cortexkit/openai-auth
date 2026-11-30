@@ -120,13 +120,19 @@ import {
 } from './adapter'
 import {
   acquireCacheKeep,
+  type CacheKeepBody,
+  type CacheKeepCaptureInput,
   type CacheKeepLease,
   type CacheKeepManagerSetup,
   cacheKeepSettingsOf,
   cacheKeepWarming,
 } from './cache-keep'
 import { acquireCodexSessions } from './codex-sessions'
-import { CodexHttpState, codexReplayRequest } from './codex-wire'
+import {
+  CodexHttpState,
+  prepareCodexReplayCapture,
+  takePreparedCacheKeepBody,
+} from './codex-wire'
 import { type ControlPlaneMenu, installControlPlane } from './control-plane'
 import {
   acquireFrameMirror,
@@ -329,12 +335,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   // Sees every owned request in its final form, with its account attempt.
   // Keep-warm captures agent-loop requests here.
   onOwnedRequest?: (
-    input: {
-      sessionID: string
-      kind: string
-      request: Request
-      attempt: Attempt<A>
-    },
+    input: CacheKeepCaptureInput<A>,
     order: symbol | undefined,
   ) => Promise<void>,
   mirror?: FrameMirror,
@@ -350,6 +351,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   // this hook's final snapshot without sharing a latest attempt across requests.
   type HookObservation = {
     attempt?: Attempt<A>
+    preparedBody?: CacheKeepBody
     signal?: AbortSignal
     transportSelection: boolean
   }
@@ -441,7 +443,13 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                 {
                   sessionID: request.sessionID,
                   kind: request.kind,
-                  request: request.request,
+                  request: observation.preparedBody
+                    ? {
+                        ...observation.preparedBody,
+                        url: request.request.url,
+                        headers: request.request.headers,
+                      }
+                    : request.request,
                   attempt: observation.attempt,
                 },
                 order,
@@ -522,7 +530,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                   )
                   if (capture?.order !== undefined) {
                     try {
-                      const request = codexReplayRequest(
+                      const request = prepareCodexReplayCapture(
                         capture,
                         socket.url,
                         socket.headers,
@@ -669,7 +677,12 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
       rewriteRequest: async (input) => {
         const observation = observing.getStore()
         if (observation) observation.attempt = input.attempt
-        return adapter.rewriteRequest?.(input)
+        const rewritten = await adapter.rewriteRequest?.(input)
+        if (observation && rewritten instanceof Request) {
+          const body = takePreparedCacheKeepBody(rewritten)
+          if (body) observation.preparedBody = body
+        }
+        return rewritten
       },
       rewriteHandshakeURL: (input) => {
         const observation = observing.getStore()
