@@ -1,1 +1,1 @@
-export const PackageVersion = '1.23.7'
+export const PackageVersion = '1.23.8'
