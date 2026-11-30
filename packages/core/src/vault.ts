@@ -674,6 +674,8 @@ export class OpenAiVault {
    * it must be able to rebuild its body. Returns undefined when the vault
    * refused before anything was sent (not enrolled, declined, cold,
    * unreachable): the caller treats the account like a row with no token.
+   * `onUnreachable` lets request routing distinguish a transport failure from
+   * an answered refusal, without exposing vault details to the host.
    * An error from `dispatch` itself (a transport failure, an abort) is
    * rethrown.
    */
@@ -683,7 +685,7 @@ export class OpenAiVault {
       token: string,
       attempt: ClaustrumScopedAttempt,
     ) => Promise<Response>,
-    options: { site: string; signal?: AbortSignal },
+    options: { site: string; signal?: AbortSignal; onUnreachable?: () => void },
   ): Promise<Response | undefined> {
     let dispatched = false
     try {
@@ -701,6 +703,7 @@ export class OpenAiVault {
     } catch (error) {
       if (dispatched) throw error
       this.#fail('vault refused to serve an account', error)
+      if (error instanceof ClaustrumUnreachableError) options.onUnreachable?.()
       return undefined
     }
   }
@@ -711,17 +714,19 @@ export class OpenAiVault {
    * send with and the record version a 401 on that send is reported
    * against (`reportFailure`). Undefined when the vault refused (not
    * enrolled, declined, cold, unreachable): the caller treats the account
-   * like a row with no token. Authorize again for every send; a receipt is
-   * never reused.
+   * like a row with no token. `onUnreachable` distinguishes a transport
+   * failure from an answered refusal. Authorize again for every send; a
+   * receipt is never reused.
    */
   async authorize(
     routeId: string,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; onUnreachable?: () => void } = {},
   ): Promise<ClaustrumScopedAttempt | undefined> {
     try {
       return await this.#consumer.authorize(routeId, options.signal)
     } catch (error) {
       this.#fail('vault refused to serve an account', error)
+      if (error instanceof ClaustrumUnreachableError) options.onUnreachable?.()
       return undefined
     }
   }

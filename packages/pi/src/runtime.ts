@@ -1137,6 +1137,7 @@ export class PiOpenAIRuntime {
     }
     const mode: RoutingMode = settings?.routing?.mode ?? 'main-first'
     let vaultRefused = false
+    let vaultUnreachable = false
     let candidates = 0
     let quotaFiltered = false
     const route: PiRouteContext<StreamAttempt> = {
@@ -1191,6 +1192,9 @@ export class PiOpenAIRuntime {
                 options,
                 account.id,
                 execution,
+                () => {
+                  vaultUnreachable = true
+                },
                 tier === 'free',
                 vaultRetry &&
                   (async (receipt) => {
@@ -1307,6 +1311,12 @@ export class PiOpenAIRuntime {
       },
     }
     const result = await routePiRequest(route, vaultRetry)
+    if (result.kind === 'vault-refused' && vaultUnreachable)
+      return {
+        kind: 'blocked',
+        block: { reason: 'no-credential' },
+        refusal: 'vault-unreachable',
+      }
     if (result.kind === 'blocked') {
       // Vault mode never falls back to a local account: a request no vault
       // account could take is refused with a fixed text naming the cause.
@@ -1314,9 +1324,11 @@ export class PiOpenAIRuntime {
       if (vaultMode && (candidates === 0 || vaultRefused))
         return {
           ...result,
-          refusal: vaultRefused
-            ? 'vault-refused'
-            : vaultModeNoRouteCause(this.vault),
+          refusal: vaultUnreachable
+            ? 'vault-unreachable'
+            : vaultRefused
+              ? 'vault-refused'
+              : vaultModeNoRouteCause(this.vault),
         }
       if (quotaFiltered && result.block.reason === 'no-credential')
         return { ...result, block: { reason: 'quota-minimum' } }
@@ -1847,6 +1859,7 @@ export class PiOpenAIRuntime {
     options: SimpleStreamOptions | undefined,
     accountId: string,
     execution: PiRouteExecution,
+    onUnreachable: () => void,
     freeQuota = false,
     revalidate?: (
       receipt: QuotaReceipt,
@@ -1878,7 +1891,11 @@ export class PiOpenAIRuntime {
         )
         return new Response(null, { status: last.httpStatus ?? 200 })
       },
-      { site: 'model', ...(options?.signal ? { signal: options.signal } : {}) },
+      {
+        site: 'model',
+        ...(options?.signal ? { signal: options.signal } : {}),
+        onUnreachable,
+      },
     )
     return response ? last : undefined
   }

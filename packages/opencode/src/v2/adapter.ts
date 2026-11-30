@@ -1112,14 +1112,16 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     // Vault mode: only the vault's accounts serve this host.
     const vaultMode = modeAuthority !== undefined && modeAuthority !== 'local'
     const routingEnabled = vaultMode && hasVaultRoutingAccessor()
-    const vaultRefusal = () =>
+    const vaultRefusal = (
+      cause: 'vault-refused' | 'vault-unreachable' = 'vault-refused',
+    ) =>
       new OpenCode2AuthError({
         kind: 'no-account',
         providerID: OPENAI_PROVIDER_ID,
         sessionID: input.sessionID,
         requestKind: input.kind,
         message: vaultModeRefusalText(
-          'vault-refused',
+          cause,
           vault?.name ?? 'openai-auth-opencode',
         ),
       })
@@ -1162,19 +1164,25 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       routingWakes.delete(checkpoint)
       routingWakeEnds.get(checkpoint)?.('resumed')
       const accountId = checkpoint.accountKey.accountId
+      let unreachable = false
       const receipt =
         vaultMode &&
         targets.some((target) => target.id === accountId) &&
         routingInput(targets, storage, at).killswitch.get(accountId) !==
           false &&
-        (await vault?.authorize(accountId, { signal: input.signal }))
+        (await vault?.authorize(accountId, {
+          signal: input.signal,
+          onUnreachable: () => {
+            unreachable = true
+          },
+        }))
       input.signal?.throwIfAborted()
       if (
         !receipt ||
         receipt.credentialId !== wake.credentialId ||
         receipt.accountIdentity !== wake.accountIdentity
       )
-        throw vaultRefusal()
+        throw vaultRefusal(unreachable ? 'vault-unreachable' : 'vault-refused')
       // The wake overrides the old timed mark, not the account's current quota tier.
       const routing = routingInput(targets, storage, at)
       const plan = planOrdered({
@@ -1868,6 +1876,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     // them, so the choice runs again without them, as the OpenCode 1 request
     // path moves on to the next account.
     const refused = new Set<string>()
+    let vaultUnreachable = false
     let plannedPin: StickyPin | undefined
     let reservation: PinReservation | undefined
     let accountId: string | undefined
@@ -2035,8 +2044,12 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           })
         } else {
           if (!vault) break
+          let unreachable = false
           const receipt = await vault.authorize(accountId, {
             signal: input.signal,
+            onUnreachable: () => {
+              unreachable = true
+            },
           })
           input.signal?.throwIfAborted()
           if (receipt) {
@@ -2047,12 +2060,15 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             break
           }
           if (routedTarget || explicitPick === accountId) {
-            const refusal = vaultRefusal()
+            const refusal = vaultRefusal(
+              unreachable ? 'vault-unreachable' : 'vault-refused',
+            )
             if (input.phase !== 'retry') throw refusal
             // OpenCode's retry veto has no message field; keep its provider error.
             log?.warn(refusal.message)
             return { hostRetry: 'veto' }
           }
+          vaultUnreachable ||= unreachable
           log?.debug('the vault refused to serve an account; choosing again', {
             accountId,
           })
@@ -2073,18 +2089,20 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       )
         refuseMissingLogin()
       // Vault mode never falls back to a local account. If no target could be
-      // tried, explain why here; a vault authorization refusal takes priority.
+      // tried, explain why here; a transport failure also takes priority over
+      // the quota refusal on waking from a reset wait.
       // A target that is still available here but refused by the later quota
       // admission check keeps the host's error.
       if (
         accountId === undefined &&
         vaultMode &&
         vault &&
-        !resetWake &&
+        (!resetWake || vaultUnreachable) &&
         (targets.length === 0 || refused.size > 0)
       ) {
-        const cause =
-          refused.size > 0
+        const cause = vaultUnreachable
+          ? 'vault-unreachable'
+          : refused.size > 0
             ? 'vault-refused'
             : quotaMinimumBlocked
               ? 'quota-minimum'
@@ -2212,13 +2230,13 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       // refusal, the one it raises when no account is chosen at all, so the
       // host stops before sending. It is never sent without a credential, nor
       // with the host's placeholder.
-      const refuse = () =>
+      const refuse = (message = NO_ACCOUNT_REFUSAL) =>
         new OpenCode2AuthError({
           kind: 'no-account',
           providerID: OPENAI_PROVIDER_ID,
           sessionID: request.sessionID,
           requestKind: request.kind,
-          message: NO_ACCOUNT_REFUSAL,
+          message,
         })
       const prepareFeedback = async (data: OpenAIAttemptData) => {
         if (!limits) return
@@ -2306,8 +2324,15 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       if (!row && vault) {
         const key = receiptKey(request)
         const choice = authRetry ?? receipts.get(key)
+        let unreachable = false
         const receipt =
-          choice?.receipt ?? (await vault.authorize(accountId, { signal }))
+          choice?.receipt ??
+          (await vault.authorize(accountId, {
+            signal,
+            onUnreachable: () => {
+              unreachable = true
+            },
+          }))
         signal?.throwIfAborted()
         receipts.delete(key)
         if (!receipt) {
@@ -2317,7 +2342,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               accountId,
             },
           )
-          throw refuse()
+          throw refuse(
+            unreachable
+              ? vaultModeRefusalText('vault-unreachable', vault.name)
+              : undefined,
+          )
         }
         const data: OpenAIAttemptData = {
           kind: 'vault',

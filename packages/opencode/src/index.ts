@@ -4132,6 +4132,7 @@ export async function CodexAuthPlugin(
               ? requestInput.url
               : String(requestInput),
           ).pathname
+          let vaultUnreachable = false
           const { response, servedId } = await servePoolRequest({
             configPath,
             source: poolSource,
@@ -4160,6 +4161,9 @@ export async function CodexAuthPlugin(
                       vault.send(id, dispatch, {
                         site: 'model',
                         ...(init?.signal ? { signal: init.signal } : {}),
+                        onUnreachable: () => {
+                          vaultUnreachable = true
+                        },
                       }),
                     requestReading: (id) => vault.requestReading(id),
                   },
@@ -4225,6 +4229,7 @@ export async function CodexAuthPlugin(
               placeStickyPin({ ...placement, sidebarSnapshot, vaultMode }),
             blocked: (block, quotas, cause) => {
               if (block.reason === 'no-credential') {
+                if (vaultUnreachable) cause = 'vault-unreachable'
                 // Routing has already tried every row that could serve, so
                 // a missing main must not prevent a healthy fallback send.
                 if (loginRequired && !isVaultModeRefusal(cause))

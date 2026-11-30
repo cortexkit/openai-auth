@@ -38,7 +38,7 @@
     "prepublishOnly": "bun run build"
   },
   "devDependencies": {
-    "@cortexkit/common-auth": "^0.60.6",
+    "@cortexkit/common-auth": "^0.61.0",
     "@cortexkit/openai-auth-core": "workspace:*"
   },
   "dependencies": {

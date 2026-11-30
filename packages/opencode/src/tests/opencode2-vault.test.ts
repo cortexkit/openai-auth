@@ -764,7 +764,7 @@ describe('vault accounts on OpenCode 2', () => {
     expect((await send(host, 401)).get('authorization')).toBe(
       `Bearer ${VAULT_ACCESS}`,
     )
-    await expectVaultRefusal(host, 'vault-refused')
+    await expectVaultRefusal(host, 'vault-unreachable')
     expect(daemon.outageCalls).not.toContain('credential.report_auth_failure')
     daemon.outage = undefined
     expect(daemon.reports).toEqual([])
@@ -803,7 +803,7 @@ describe('vault accounts on OpenCode 2', () => {
     ])
     time.expireWaits()
     daemon.outage = 'connection_dropped'
-    await expectVaultRefusal(host, 'vault-refused')
+    await expectVaultRefusal(host, 'vault-unreachable')
   })
 
   it('refuses locally a request the vault refuses to serve: no local row takes it', async () => {

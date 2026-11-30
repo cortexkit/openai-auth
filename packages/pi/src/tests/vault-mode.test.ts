@@ -52,6 +52,7 @@ import {
   startMockDaemon,
   vaultLogin,
 } from '../../../core/src/tests/fixtures/mock-claustrum.ts'
+import { vaultReceiptClock } from '../../../core/src/tests/fixtures/vault-receipt-clock.ts'
 import { createPiMenu } from '../commands.ts'
 import { registerPiProvider } from '../index.ts'
 import { PiPoolSource } from '../pool-source.ts'
@@ -909,6 +910,44 @@ describe('Pi in vault mode', () => {
       target.close()
     }
   }, 10_000)
+
+  test('a listed account distinguishes an answered refusal from unreachable authorization without using local accounts', async () => {
+    const time = vaultReceiptClock()
+    const credential = vaultLogin('chatgpt-vault')
+    daemon = await startMockDaemon({
+      directory: dir,
+      credentials: { 'oauth:openai:vault': credential },
+    })
+    const target = vault(time)
+    const runtime = runtimeWith(target)
+    try {
+      await addExpiredLocalRow()
+      enroll()
+      await target.refresh()
+      await target.pollStale(0)
+      const routes = target.routes().map(({ id }) => id)
+      expect(routes).toHaveLength(1)
+      const polls = [...whamTokens]
+
+      credential.refuse = 'declined'
+      expect(errorOf(await send(runtime))).toBe(
+        VAULT_MODE_REFUSALS['vault-refused'],
+      )
+      delete credential.refuse
+
+      time.expireWaits()
+      daemon.outage = 'connection_dropped'
+      expect(errorOf(await send(runtime))).toBe(
+        VAULT_MODE_REFUSALS['vault-unreachable'],
+      )
+      expect(target.routes().map(({ id }) => id)).toEqual(routes)
+      expect(codexTokens).toEqual([])
+      expect(whamTokens).toEqual(polls)
+      expect(refreshes).toBe(0)
+    } finally {
+      target.close()
+    }
+  })
 
   // A vault that lists no account says why when it reports Pi's grants. The
   // menu's Vault section and the request refusal give the same fix.

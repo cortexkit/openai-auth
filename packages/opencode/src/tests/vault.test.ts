@@ -859,7 +859,7 @@ describe('migrated credential refusal messages', () => {
   // The account's quota reading comes from insula, so the vault has never
   // served this process a token: once the vault is unreachable there is no
   // kept token to send with.
-  test('a vault refusal returns a distinct fixed explanatory local 401', async () => {
+  test('unreachable authorization returns a distinct fixed explanatory local 401', async () => {
     const time = vaultReceiptClock()
     const running = await startDaemon({
       'oauth:openai:vault': vaultLogin('chatgpt-vault'),
@@ -877,7 +877,7 @@ describe('migrated credential refusal messages', () => {
     const response = await request(send)
     expect(response.status).toBe(401)
     const message = await response.text()
-    expect(message).toBe(VAULT_MODE_REFUSALS['vault-refused'])
+    expect(message).toBe(VAULT_MODE_REFUSALS['vault-unreachable'])
     terminal(message)
     expect(wire.sends).toEqual([])
   })
@@ -1290,10 +1290,33 @@ describe('vault cachekeep', () => {
       Date.now(),
     )
     if (!routeId) throw new Error('no vault route')
-    time.expireWaits()
+    const wait = time.captureNextWait()
+    const attempt = vault.authorize(routeId)
+    const expire = await wait
+    try {
+      // With no kept token, a second authorization must refuse without
+      // waiting for the first to finish.
+      const concurrent = await Promise.race([
+        vault.authorize(routeId),
+        Bun.sleep(1_000).then(() => 'joined the attempt'),
+      ])
+      expect(concurrent).toBeUndefined()
+    } finally {
+      expire()
+      expect(await attempt).toBeUndefined()
+    }
+    const calls = running.outageCalls.filter(
+      (method) => method === 'credential.get_scoped',
+    )
     expect(await vault.authorize(routeId)).toBeUndefined()
-    time.expireWaits(false)
+    expect(
+      running.outageCalls.filter(
+        (method) => method === 'credential.get_scoped',
+      ),
+    ).toEqual(calls)
     running.outage = undefined
+    // A list answer ends the cooldown, even without a fresh receipt yet.
+    await vault.refresh()
     expect(await vault.authorize(routeId)).toMatchObject({ recordVersion: 7 })
     expect(running.reports).toEqual([])
   })
@@ -2764,7 +2787,7 @@ describe('a vault outage after the vault has served this process', () => {
     }
   })
 
-  test('OpenCode 1: a vault refusal while reachable drops the kept token, so a later outage refuses with the vault-refused text and sends nothing', async () => {
+  test('OpenCode 1: a vault refusal while reachable drops the kept token, so a later outage refuses with the vault-unreachable text and sends nothing', async () => {
     const time = vaultReceiptClock()
     const running = await startDaemon({
       'oauth:openai:vault': vaultLogin('chatgpt-vault'),
@@ -2794,7 +2817,7 @@ describe('a vault outage after the vault has served this process', () => {
     running.outage = 'connection_dropped'
     const later = await request(send)
     expect(later.status).toBe(401)
-    expect(await later.text()).toBe(VAULT_MODE_REFUSALS['vault-refused'])
+    expect(await later.text()).toBe(VAULT_MODE_REFUSALS['vault-unreachable'])
     expect(wire.sends).toEqual([`Bearer ${VAULT_ACCESS}`])
   })
 })
