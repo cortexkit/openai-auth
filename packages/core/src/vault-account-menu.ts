@@ -22,6 +22,7 @@ export type MenuVault = Pick<
   | 'authority'
   | 'refresh'
   | 'status'
+  | 'paths'
   | 'identities'
   | 'routes'
   | 'pollQuota'

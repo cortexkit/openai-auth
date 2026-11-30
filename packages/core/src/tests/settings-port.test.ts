@@ -669,15 +669,29 @@ test('vault menu passes the port to Routing and Limits and rewrites or removes e
       ...untouched,
     ],
   })
+  const row = {
+    routeId: id,
+    credentialId: 'chatgpt:openai:alpha',
+    addedAt: 1,
+    label: 'Alpha',
+    enabled: true,
+    state: 'ready',
+    credentialType: 'oauth',
+  }
+  const rosterPath = `${f.file}.roster`
+  await writeFile(
+    rosterPath,
+    JSON.stringify({ version: 1, rows: [row], declined: [] }),
+    { mode: 0o600 },
+  )
   const vault = {
     authority: async () => 'vault',
     refresh: async () => ({ ok: true }),
     snapshot: () => ({}),
+    paths: { rosterPath },
     status: async () => ({
       discovered: true,
-      accounts: [
-        { routeId: id, enabled: true, state: 'ready', credentialType: 'oauth' },
-      ],
+      accounts: [row],
     }),
     identities: () => new Set(),
     routes: () => [{ id }],
