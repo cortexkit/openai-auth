@@ -18,6 +18,7 @@ export interface FrameMirrorCapture {
   sessionID: string
   responseID: string
   bodyText: string
+  modelHint?: string
   order?: symbol
 }
 
@@ -327,10 +328,12 @@ export class FrameMirror {
       }
       const completed = { ...entry, head, pending: undefined }
       if (!this.keep(sessionID, completed)) return
+      const model = entry.fields.model
       track?.({
         sessionID,
         responseID: head.responseID,
         bodyText: this.body(entry.fields, head),
+        ...(typeof model === 'string' ? { modelHint: model } : {}),
         ...(pending.order === undefined ? {} : { order: pending.order }),
       })
     }

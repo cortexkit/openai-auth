@@ -11,9 +11,13 @@ export type {
 export { createSessionActivityStore }
 
 /** Conservative policy lifetime, not an estimate of the provider's cache tail. */
-export function is30MinCacheSupportedModel(bodyText: string): boolean {
+export function is30MinCacheSupportedModel(
+  bodyText: string,
+  modelHint?: string,
+): boolean {
   try {
-    const model = (JSON.parse(bodyText) as { model?: unknown })?.model
+    const model =
+      modelHint ?? (JSON.parse(bodyText) as { model?: unknown })?.model
     if (typeof model !== 'string') return false
     const match = /^gpt-(\d+)(?:\.(\d+))?(?:-|$)/.exec(model)
     if (!match) return false

@@ -144,10 +144,17 @@ test('HTTP shaping and keep-warm capture parse a 4 MiB request only once', async
   expect(cacheKeepWarming(files.paths(), SESSION).on).toBe(false)
 
   probe = installJsonProbe()
-  const { calls } = await probe.measure(() => host.fire('http.request', draft))
-
-  expect(cacheKeepWarming(files.paths(), SESSION).on).toBe(true)
-  expect(wholeRequestCounts(calls).parses).toBeLessThanOrEqual(1)
+  const read = spyOn(Request.prototype, 'text')
+  try {
+    const { calls } = await probe.measure(() => host.fire('http.request', draft))
+    expect(cacheKeepWarming(files.paths(), SESSION).on).toBe(true)
+    expect({
+      ...wholeRequestCounts(calls),
+      requestText: read.mock.calls.length,
+    }).toEqual({ parses: 1, stringifies: 1, requestText: 1 })
+  } finally {
+    read.mockRestore()
+  }
 })
 
 // Count whole-request JSON calls for this shaping fixture with keep-warm and

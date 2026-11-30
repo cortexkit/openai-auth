@@ -26,7 +26,7 @@ import {
   type CacheKeepSettingsView,
   cacheKeepWarming,
 } from '../v2/cache-keep'
-import { CodexHttpState, codexReplayRequest } from '../v2/codex-wire'
+import { CodexHttpState, prepareCodexReplayCapture } from '../v2/codex-wire'
 import { acquireFrameMirror, FrameMirror } from '../v2/frame-mirror'
 import { SessionPins } from '../v2/pins'
 import { acquireSessionAccounts } from '../v2/session-accounts'
@@ -253,7 +253,7 @@ function captured(
     kind?: string
     body?: string
   } = {},
-): CacheKeepCaptureInput {
+): CacheKeepCaptureInput & { request: Request } {
   const accountId = options.accountId ?? 'A'
   const mode = options.mode ?? 'local'
   return {
@@ -1360,7 +1360,7 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     const input = [{ role: 'user', content: 'hello' }]
     state.advanceFrame('ses_ws', { type: 'response.create', input })
     const bodyText = JSON.stringify({ model: 'gpt-5.5', input, stream: true })
-    const request = codexReplayRequest(
+    const request = prepareCodexReplayCapture(
       { sessionID: 'ses_ws', responseID: 'r1', bodyText },
       'wss://chatgpt.com/backend-api/codex/responses',
       new Headers({
@@ -1375,7 +1375,7 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     expect(request.headers.has('authorization')).toBe(false)
     expect(request.headers.has('cookie')).toBe(false)
     expect(request.headers.get('chatgpt-account-id')).toBe('chatgpt-main')
-    expect(request.method).toBe('POST')
+    expect(request.bodyText).toBe(bodyText)
   })
 
   test('two HTTP warms preserve the WebSocket turn, history and next tool-output input', async () => {
