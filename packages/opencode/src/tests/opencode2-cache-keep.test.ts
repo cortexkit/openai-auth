@@ -227,6 +227,7 @@ function acquire(
   })
   leases.push(lease)
   return {
+    rawLease: lease,
     lease: {
       ...lease,
       capture: (input: CacheKeepCaptureInput) =>
@@ -1267,11 +1268,13 @@ async function startLocation(
     kind: 'primary' | 'title' = 'primary',
     headers: Record<string, string> = {},
     instructions?: string,
+    signal?: AbortSignal,
   ) =>
     host.fire('http.request', {
       ...scope(sessionID, kind),
       request: new Request('https://api.openai.com/v1/responses', {
         method: 'POST',
+        signal,
         headers: {
           authorization: `Bearer ${placeholderSecret('openai')}`,
           'content-type': 'application/json',
@@ -1285,7 +1288,14 @@ async function startLocation(
         }),
       }),
     })
-  return { host, warms, request, dispose, codex }
+  const respond = (draft: Awaited<ReturnType<typeof request>>) =>
+    host.fire('http.response', { ...draft, response: new Response(null) })
+  const completedRequest = async (...args: Parameters<typeof request>) => {
+    const draft = await request(...args)
+    await respond(draft)
+    return draft
+  }
+  return { host, warms, request, respond, completedRequest, dispose, codex }
 }
 
 async function websocket(
@@ -1343,11 +1353,7 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     })
     expect(manager.status().tracked).toBe(0)
     const newer = await location.request(sessionID)
-    await location.host.fire('http.response', {
-      ...scope(sessionID),
-      request: newer.request,
-      response: new Response(null),
-    })
+    await location.respond(newer)
     expect(manager.status().targets).toMatchObject([
       { sessionKey: sessionID, accountId: 'main' },
     ])
@@ -1359,6 +1365,55 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     expect(location.warms[0]?.body.input).toEqual([
       { role: 'user', content: 'hi' },
     ])
+  })
+
+  test('does not warm a newer HTTP primary cancelled before dispatch', async () => {
+    const files = keepWarmPool()
+    const shared = { clock: { now: START }, timers: fakeTimers() }
+    const location = await startLocation(files, shared)
+    const sessionID = 'ses_ws'
+    const ws = await websocket(location, sessionID)
+    const manager = managerOf(files)!
+    const input = [{ role: 'user', content: 'completed WebSocket turn' }]
+    await ws.send({ type: 'response.create', model: 'gpt-5.5', input })
+
+    const abort = new AbortController()
+    const newer = await location.request(
+      sessionID,
+      'primary',
+      {},
+      undefined,
+      abort.signal,
+    )
+    expect(newer.request.headers.get('chatgpt-account-id')).toBe('chatgpt-main')
+    abort.abort()
+    expect(newer.request.signal.aborted).toBe(true)
+    await ws.complete('r1')
+
+    shared.clock.now += 4 * MINUTE
+    await manager.tick()
+    expect(location.warms).toHaveLength(1)
+    expect(location.warms[0]!.body.input).toEqual(input)
+  })
+
+  test('keeps the newest HTTP baseline when responses arrive out of order or not at all', async () => {
+    const files = keepWarmPool()
+    const shared = { clock: { now: START }, timers: fakeTimers() }
+    const location = await startLocation(files, shared)
+    const manager = managerOf(files)!
+    const older = await location.request('ses', 'primary', {}, 'older')
+    const newer = await location.request('ses', 'primary', {}, 'newer')
+    expect(manager.status().tracked).toBe(0)
+    const completed = await newer.request.json()
+    await location.respond(newer)
+    await location.respond(older)
+    // A transport failure with no response hook leaves the accepted one alone.
+    await location.request('ses', 'primary', {}, 'no response')
+
+    shared.clock.now += 4 * MINUTE
+    await manager.tick()
+    expect(location.warms).toHaveLength(1)
+    expect(location.warms[0]!.body.input).toEqual(completed.input)
   })
 
   test('frame mirror skips policy reads for deltas before considering capture', () => {
@@ -1809,7 +1864,7 @@ test('GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseline'
     }
     try {
       if (transport === 'http') {
-        await location.host.fire('http.request', {
+        const draft = await location.host.fire('http.request', {
           ...scope(sessionID),
           request: new Request('https://api.openai.com/v1/responses', {
             method: 'POST',
@@ -1821,6 +1876,7 @@ test('GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseline'
             body: JSON.stringify(body),
           }),
         })
+        await location.respond(draft)
       } else {
         const ws = await websocket(location, sessionID, parent)
         await ws.send({ type: 'response.create', ...body })
@@ -1870,7 +1926,7 @@ test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', as
     })
     fake.state.accounts.set(sessionID, 'main')
     const clock = { now: Date.UTC(2026, 0, 5, 12) }
-    const { lease } = acquire(fake.location, { clock })
+    const { rawLease: lease } = acquire(fake.location, { clock })
     let id = 0
     const codex = new CodexHttpState(
       {
@@ -1903,6 +1959,8 @@ test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', as
       { warn() {}, info() {} },
       codex,
       lease.capture,
+      undefined,
+      lease.beginPrimary,
     )
     openai.attach(installation)
     const send = async (model: string, content: string) => {
@@ -1979,7 +2037,7 @@ test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', as
     } finally {
       track.mockRestore()
       await installation.dispose()
-      await openai.dispose()
+      openai.dispose()
     }
   }
   expect(results).toMatchSnapshot()
@@ -2050,7 +2108,8 @@ describe('OpenCode 2 keep-warm in setup', () => {
         writeFileSync(files.configPath, JSON.stringify(config))
         const shared = { clock: { now: START }, timers: fakeTimers() }
         const location = await startLocation(files, shared)
-        if (transport === 'http') await location.request('runner-session')
+        if (transport === 'http')
+          await location.completedRequest('runner-session')
         else {
           const ws = await websocket(location, 'runner-session')
           await ws.send({
@@ -2219,7 +2278,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
         })
       ).ok,
     ).toBe(false)
-    await b.request('ses_off')
+    await b.completedRequest('ses_off')
     const manager = managerOf(files)!
     expect(manager.status().tracked).toBe(0)
     expect((await apply('enabled', { enabled: true })).ok).toBe(true)
@@ -2230,10 +2289,10 @@ describe('OpenCode 2 keep-warm in setup', () => {
     )
     mirror.send('ws_pending', frame)
     expect(mirror.status().sessions).toHaveLength(2)
-    await b.request('ses_on')
+    await b.completedRequest('ses_on')
     expect(manager.status().tracked).toBe(1)
     expect((await apply('subagents', { subagents: true })).ok).toBe(true)
-    await b.request('child', 'primary', {
+    await b.completedRequest('child', 'primary', {
       'x-opencode-parent-session-id': 'ses_on',
     })
     expect(
@@ -2242,7 +2301,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
     ).toBe(true)
     expect((await apply('subagents', { subagents: false })).ok).toBe(true)
     manager.remove('child')
-    await b.request('child_off', 'primary', {
+    await b.completedRequest('child_off', 'primary', {
       'x-opencode-parent-session-id': 'ses_on',
     })
     expect(manager.status().targets.map((t) => t.sessionKey)).toEqual([
@@ -2252,7 +2311,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
     expect(manager.status().sustain).toBe(true)
     expect((await apply('window', { window: '22-6' })).ok).toBe(true)
     expect(manager.status().window).toEqual({ startHour: 22, endHour: 6 })
-    await a.request('ses_outside')
+    await a.completedRequest('ses_outside')
     shared.clock.now += 4 * MINUTE
     await manager.tick()
     expect(a.warms).toHaveLength(0)
@@ -2277,7 +2336,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
     mirror.send('ws_off_again', frame)
     expect(mirror.status()).toEqual({ bytes: 0, sessions: [] })
     expect(manager.status().running).toBe(false)
-    await b.request('ses_off_again')
+    await b.completedRequest('ses_off_again')
     expect(manager.status().tracked).toBe(0)
   })
 
@@ -2287,6 +2346,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
     const location = await startLocation(files, shared)
     const primary = await location.request('ses_1', 'primary', {}, 'help')
     const sent = await primary.request.json()
+    await location.respond(primary)
     await location.request('ses_title', 'title')
     await location.host.fire('http.request', {
       ...scope('ses_key'),
@@ -2326,7 +2386,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
     const files = keepWarmPool()
     const shared = { clock: { now: Date.now() }, timers: fakeTimers() }
     const location = await startLocation(files, shared)
-    await location.request('ses_1')
+    await location.completedRequest('ses_1')
     await location.host.publish('session.deleted', { sessionID: 'ses_1' })
     expect(managerOf(files)!.status().tracked).toBe(0)
   })
@@ -2336,12 +2396,12 @@ describe('OpenCode 2 keep-warm in setup', () => {
     const shared = { clock: { now: Date.now() }, timers: fakeTimers() }
     const a = await startLocation(files, shared)
     const b = await startLocation(files, shared)
-    await a.request('ses_1')
+    await a.completedRequest('ses_1')
     const manager = managerOf(files)!
     await a.dispose()
     expect(managerOf(files)).toBe(manager)
     // A disposed location's requests are no longer captured for warming.
-    await a.request('ses_late')
+    await a.completedRequest('ses_late')
     expect(manager.status().tracked).toBe(1)
     shared.clock.now += 4 * MINUTE
     await manager.tick()

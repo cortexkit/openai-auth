@@ -332,8 +332,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   adapter: OpenCode2AuthAdapter<Q, A, ChooseAccountResult>,
   log: Pick<OpenAIAdapterLogger, 'warn' | 'info'>,
   codex = new CodexHttpState(),
-  // Sees every owned request in its final form, with its account attempt.
-  // Keep-warm captures agent-loop requests here.
+  // Keep-warm sees the final owned request and the attempt that served it.
   onOwnedRequest?: (
     input: CacheKeepCaptureInput<A>,
     order: symbol | undefined,
@@ -356,6 +355,48 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
     transportSelection: boolean
   }
   const observing = new AsyncLocalStorage<HookObservation>()
+  // The installer and host use the final Request's identity to match a reply to
+  // its attempt. A request that never gets a reply must not replace a baseline.
+  let provisionalHttp = new WeakMap<Request, () => Promise<void> | undefined>()
+  const rememberHttp = async (
+    request: Request,
+    sessionID: string,
+    attempt: Attempt<A>,
+    order: symbol,
+    preparedBody: CacheKeepBody | undefined,
+  ) => {
+    const { signal, url } = request
+    const endpoint = new URL(url)
+    if (signal.aborted || endpoint.username || endpoint.password) return
+    try {
+      const headers = new Headers(request.headers)
+      // Read the fallback now: the host may consume the stream before replying.
+      const body = preparedBody ?? { bodyText: await request.clone().text() }
+      if (signal.aborted) return
+      let capture: CacheKeepCaptureInput<A> | undefined = {
+        sessionID,
+        kind: 'primary',
+        request: { ...body, url, headers },
+        attempt,
+      }
+      const discard = () => {
+        capture = undefined
+      }
+      signal.addEventListener('abort', discard, { once: true })
+      provisionalHttp.set(request, () => {
+        signal.removeEventListener('abort', discard)
+        const accepted = capture
+        discard()
+        if (accepted && !signal.aborted)
+          return onOwnedRequest?.(accepted, order)
+      })
+    } catch (error) {
+      if (!signal.aborted)
+        log.warn('cachekeep capture failed', {
+          error: error instanceof Error ? error.message : String(error),
+        })
+    }
+  }
   // Receive/retry hooks have no request object to identify the send they answer.
   // They answer the last handshake or send for this session, so remember its
   // bearer. A send using another integration's login is not ours to rewrite.
@@ -393,6 +434,12 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               name === 'http.request'
                 ? (draft as SessionHooks['http.request'])
                 : undefined
+            if (name === 'http.response') {
+              const { request } = draft as SessionHooks['http.response']
+              const publish = provisionalHttp.get(request)
+              provisionalHttp.delete(request)
+              await publish?.()
+            }
             const handshake =
               name === 'experimental.ws.handshake'
                 ? (draft as SessionHooks['experimental.ws.handshake'])
@@ -443,21 +490,26 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                   ? onPrimarySend?.(request.sessionID, 'http')
                   : undefined
               await dumps.captureHttp(request.request, observation.attempt)
-              await onOwnedRequest?.(
-                {
-                  sessionID: request.sessionID,
-                  kind: request.kind,
-                  request: preparedBody
-                    ? {
-                        ...preparedBody,
-                        url: request.request.url,
-                        headers: request.request.headers,
-                      }
-                    : request.request,
-                  attempt: observation.attempt,
-                },
-                order,
-              )
+              if (request.kind === 'primary') {
+                if (order !== undefined && onOwnedRequest)
+                  await rememberHttp(
+                    request.request,
+                    request.sessionID,
+                    observation.attempt,
+                    order,
+                    preparedBody,
+                  )
+              } else {
+                await onOwnedRequest?.(
+                  {
+                    sessionID: request.sessionID,
+                    kind: request.kind,
+                    request: request.request,
+                    attempt: observation.attempt,
+                  },
+                  undefined,
+                )
+              }
             }
             if (handshake && owned && observation.attempt) {
               // A stable thread id lets WebSocket and HTTP fallback share the
@@ -752,6 +804,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
     dispose: async () => {
       latest.clear()
       sockets.clear()
+      provisionalHttp = new WeakMap()
       await dispose()
       await dumps.settle()
       dumps.clear()

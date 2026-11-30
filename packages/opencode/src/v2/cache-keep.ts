@@ -205,20 +205,22 @@ export interface CacheKeepLease {
 }
 
 type Holder = { location: CacheKeepLocation }
+type SessionOrder = { sent: number; latest: number }
 type Entry = {
   registryShape: number
   manager: OpenAICacheKeepManager
   settings: CacheKeepSettingsView
   holders: Holder[]
   joinTimeoutMs: number
-  pendingPrimaries: Map<string, symbol>
+  primarySessions: Map<string, SessionOrder>
+  primaryOrders: WeakMap<symbol, { session: SessionOrder; sent: number }>
 }
 
 // OpenCode 1 and OpenCode 2 are separate bundle entries that one process may
 // load more than once, so the registry lives on a process-wide symbol.
 const registryKey = Symbol.for('@cortexkit/openai-auth/opencode2-cache-keep')
 // Bump when a new bundle cannot reuse a previous bundle's manager or state.
-const registryShape = 1
+const registryShape = 2
 const processState = globalThis as typeof globalThis & {
   [registryKey]?: Map<string, Entry>
 }
@@ -424,7 +426,8 @@ function createEntry(
     settings,
     holders,
     joinTimeoutMs: setup.joinTimeoutMs ?? CACHE_KEEP_JOIN_MS,
-    pendingPrimaries: new Map(),
+    primarySessions: new Map(),
+    primaryOrders: new WeakMap(),
   }
 }
 
@@ -487,7 +490,7 @@ export function acquireCacheKeep(
     entries.set(key, entry)
   }
   const owned = entry
-  const pending = owned.pendingPrimaries
+  const { primarySessions, primaryOrders } = owned
   const mirror = acquireFrameMirror(paths)
   mirror.setEnabled(owned.settings.enabled)
   const holder: Holder = {
@@ -502,10 +505,13 @@ export function acquireCacheKeep(
     order: symbol | undefined,
   ) => {
     const { request, sessionID } = input
+    const send = order === undefined ? undefined : primaryOrders.get(order)
+    if (order !== undefined) primaryOrders.delete(order)
     const currentPrimary = () =>
       input.kind === 'primary' &&
-      order !== undefined &&
-      pending.get(sessionID) === order
+      send !== undefined &&
+      primarySessions.get(sessionID) === send.session &&
+      send.sent >= send.session.latest
     try {
       const settings = holder.location.settings()
       if (
@@ -548,7 +554,8 @@ export function acquireCacheKeep(
         'bodyText' in request
           ? request
           : { bodyText: await request.clone().text(), modelHint: undefined }
-      if (!active() || !currentPrimary()) return
+      if (!active() || !send || !currentPrimary()) return
+      send.session.latest = send.sent
       const chatgptAccountId = headers.get('chatgpt-account-id') ?? undefined
       owned.manager.track({
         sessionKey: input.sessionID,
@@ -568,8 +575,6 @@ export function acquireCacheKeep(
       location.log?.warn('cachekeep capture failed', {
         error: error instanceof Error ? error.message : String(error),
       })
-    } finally {
-      if (currentPrimary()) pending.delete(sessionID)
     }
   }
 
@@ -581,24 +586,30 @@ export function acquireCacheKeep(
     },
     beginPrimary: (sessionID, transport) => {
       if (!active()) return undefined
-      // Claim at send, not completion: an earlier WebSocket response may end
-      // after a newer HTTP fallback has already published its warm target.
-      pending.delete(sessionID)
       // While the WebSocket builds a new baseline, do not warm the old body.
       if (transport === 'ws') owned.manager.remove(sessionID)
-      if (!shouldCaptureSessionCache(sessionID, owned.settings.enabled))
+      if (!shouldCaptureSessionCache(sessionID, owned.settings.enabled)) {
+        if (transport === 'ws') primarySessions.delete(sessionID)
         return undefined
+      }
+      const session = primarySessions.get(sessionID) ?? { sent: 0, latest: 0 }
+      const sent = ++session.sent
+      // HTTP only advances the baseline when the host reports its response.
+      // A WebSocket send still retires the previous baseline immediately.
+      if (transport === 'ws') session.latest = sent
       const order = Symbol()
-      pending.set(sessionID, order)
-      if (pending.size > DEFAULT_MAX_RECORDS) {
-        const oldest = pending.keys().next().value
-        if (oldest !== undefined) pending.delete(oldest)
+      primaryOrders.set(order, { session, sent })
+      primarySessions.delete(sessionID)
+      primarySessions.set(sessionID, session)
+      if (primarySessions.size > DEFAULT_MAX_RECORDS) {
+        const oldest = primarySessions.keys().next().value
+        if (oldest !== undefined) primarySessions.delete(oldest)
       }
       return order
     },
     capture,
     forget: (sessionID) => {
-      pending.delete(sessionID)
+      primarySessions.delete(sessionID)
       owned.manager.remove(sessionID)
     },
     async release() {
