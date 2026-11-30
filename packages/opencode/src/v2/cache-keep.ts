@@ -204,11 +204,18 @@ export interface CacheKeepLease {
   release(): Promise<void>
 }
 
-type Holder = { location: CacheKeepLocation }
+// Older bundles push holders without `registryShape`; see `live` in createEntry.
+type Holder = { location: CacheKeepLocation; registryShape: number }
 type SessionOrder = { sent: number; latest: number }
 type Entry = {
   registryShape: number
+  /**
+   * The manager's other bundles can reach it through the registry; its own
+   * `track` refuses (see createEntry). Leases of this shape track through
+   * the `track` field instead.
+   */
   manager: OpenAICacheKeepManager
+  track: OpenAICacheKeepManager['track']
   settings: CacheKeepSettingsView
   holders: Holder[]
   joinTimeoutMs: number
@@ -245,8 +252,13 @@ function createEntry(
 ): Entry {
   const holders: Holder[] = []
   // The newest holder lends the dependencies: after a location reloads, the
-  // reloaded one serves its warms.
-  const live = () => holders.at(-1)?.location
+  // reloaded one serves its warms. Bundles from before the shape check join
+  // any entry they find and push their own holders, whose session accounts
+  // and settings know nothing of this bundle's targets, so only holders of
+  // this shape lend.
+  const live = () =>
+    holders.findLast((holder) => holder.registryShape === registryShape)
+      ?.location
   const need = () => {
     const location = live()
     if (!location) throw new Error('no location holds keep-warm')
@@ -420,9 +432,17 @@ function createEntry(
         )
     },
   })
+  // Bundles from before the shape check also call `manager.track` on any
+  // entry they find, with no send-order check, so a capture they finish late
+  // would replace this bundle's newer target with an older body. Refuse them,
+  // the way a retired entry refuses, and track this shape's captures through
+  // the entry's own `track`.
+  const track = manager.track.bind(manager)
+  manager.track = () => ({ tracked: false, reason: 'unsupported' })
   return {
     registryShape,
     manager,
+    track,
     settings,
     holders,
     joinTimeoutMs: setup.joinTimeoutMs ?? CACHE_KEEP_JOIN_MS,
@@ -464,6 +484,15 @@ function replayHeadersOf(headers: Headers): Record<string, string> {
 }
 
 /**
+ * Stops another bundle's entry for good. Its leases can still finish captures
+ * after stop(), and tracking would rearm its manager, so refuse those first.
+ */
+function retire(entry: Entry) {
+  entry.manager.track = () => ({ tracked: false, reason: 'unsupported' })
+  entry.manager.stop()
+}
+
+/**
  * Gives one location a hold on the keep-warm manager this process keeps for
  * the account store. The first holder builds it; later ones share it.
  */
@@ -480,12 +509,7 @@ export function acquireCacheKeep(
   ])
   let entry = entries.get(key)
   if (entry?.registryShape !== registryShape) {
-    if (entry) {
-      // Old leases can still finish captures after stop(), and tracking would
-      // rearm the old manager. Retire that instance before publishing the new one.
-      entry.manager.track = () => ({ tracked: false, reason: 'unsupported' })
-      entry.manager.stop()
-    }
+    if (entry) retire(entry)
     entry = createEntry(setup, location.settings())
     entries.set(key, entry)
   }
@@ -495,10 +519,37 @@ export function acquireCacheKeep(
   mirror.setEnabled(owned.settings.enabled)
   const holder: Holder = {
     location: { ...location, settings: () => owned.settings },
+    registryShape,
   }
   owned.holders.push(holder)
   let released = false
-  const active = () => !released && entries.get(key) === owned
+  // An entry of another shape in the registry means an older bundle started
+  // after this one and retired this entry; `reclaim` takes it back.
+  const active = () => {
+    if (released) return false
+    const current = entries.get(key)
+    return current === owned || current?.registryShape !== registryShape
+  }
+  // During an in-place update an older bundle can start a location after this
+  // one. If it checks the shape, it retires this entry at that start and
+  // publishes its own; its send-order check covers only its own sends, so a
+  // capture it finishes late could become the warm target over this bundle's
+  // newer one. The newer bundle wins instead: its next capture retires that
+  // entry the same way and publishes this one again. The older location then
+  // loses keep-warm until it reloads, which the update brings anyway. It
+  // cannot take the entry back, because it retires only when a location
+  // starts and its captures stop once the registry no longer holds its
+  // entry. Only one manager ever warms. While retired, this manager kept its
+  // targets, and the older bundle may have captured newer bodies for those
+  // sessions meanwhile, so it starts again empty.
+  const reclaim = () => {
+    const current = entries.get(key)
+    if (current === owned) return
+    if (current) retire(current)
+    for (const target of owned.manager.status().targets)
+      owned.manager.remove(target.sessionKey)
+    entries.set(key, owned)
+  }
 
   const capture = async (
     input: CacheKeepCaptureInput,
@@ -555,9 +606,10 @@ export function acquireCacheKeep(
           ? request
           : { bodyText: await request.clone().text(), modelHint: undefined }
       if (!active() || !send || !currentPrimary()) return
+      reclaim()
       send.session.latest = send.sent
       const chatgptAccountId = headers.get('chatgpt-account-id') ?? undefined
-      owned.manager.track({
+      owned.track({
         sessionKey: input.sessionID,
         bodyText,
         accountId: input.attempt.accountId,
@@ -617,7 +669,9 @@ export function acquireCacheKeep(
       released = true
       const index = owned.holders.indexOf(holder)
       if (index >= 0) owned.holders.splice(index, 1)
-      if (owned.holders.length > 0) return
+      // Holders an older bundle pushed do not keep this manager running.
+      if (owned.holders.some((held) => held.registryShape === registryShape))
+        return
       if (entries.get(key) === owned) entries.delete(key)
       // Stopping aborts a warm in flight; the tick it runs in then ends at
       // its next step. `tick()` returns that running tick, so awaiting it

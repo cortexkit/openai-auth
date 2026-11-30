@@ -216,7 +216,8 @@ function acquire(
 ) {
   const timers = options.timers ?? fakeTimers()
   const clock = options.clock ?? { now: START }
-  const lease = acquireCacheKeep(options.paths ?? storePaths(), location, {
+  const paths = options.paths ?? storePaths()
+  const lease = acquireCacheKeep(paths, location, {
     now: () => clock.now,
     codexResponsesUrl: 'https://fallback.invalid/responses',
     setIntervalImpl: timers.setIntervalImpl,
@@ -227,6 +228,7 @@ function acquire(
   })
   leases.push(lease)
   return {
+    paths,
     rawLease: lease,
     lease: {
       ...lease,
@@ -306,7 +308,8 @@ function served(ses = 'ses') {
 
 test('HTTP keep-warm refuses URL credentials in both capture and send', async () => {
   const fake = served()
-  const { lease, clock } = acquire(fake.location)
+  const paths = storePaths()
+  const { lease, clock } = acquire(fake.location, { paths })
   const input = captured('ses')
   const url = 'https://:pass@chatgpt.com/backend-api/codex/responses'
   await lease.capture({
@@ -320,11 +323,11 @@ test('HTTP keep-warm refuses URL credentials in both capture and send', async ()
   expect(lease.manager.status().tracked).toBe(0)
 
   // A target registered before the capture check must still not reach fetch.
-  const track = spyOn(lease.manager, 'track')
+  const { entry, track } = spyOnCaptureTrack(paths)
   try {
     await lease.capture(input)
     const [valid] = track.mock.calls[0]!
-    lease.manager.track({ ...valid, meta: { ...valid.meta, url } })
+    entry.track!({ ...valid, meta: { ...valid.meta, url } })
     await advance(lease, clock, 4 * MINUTE)
     expect(fake.sent).toHaveLength(0)
     expect(lease.manager.status().tracked).toBe(0)
@@ -1205,11 +1208,30 @@ describe('OpenCode 2 keep-warm holders', () => {
 
 const registry = (globalThis as Record<symbol, unknown>)[
   Symbol.for('@cortexkit/openai-auth/opencode2-cache-keep')
-] as Map<string, { manager: CacheKeepManager<unknown> }>
+] as Map<
+  string,
+  {
+    manager: CacheKeepManager<unknown>
+    // Absent from the entries older bundles wrote.
+    track?: CacheKeepLease['manager']['track']
+  }
+>
 
 function managerOf(files: ReturnType<typeof poolFiles>) {
   const key = JSON.stringify([files.configPath, files.statePath])
   return registry.get(key)?.manager
+}
+
+/**
+ * Captures track through the registry entry's own `track`: the manager's
+ * `track` refuses other bundles. Spy on the one captures call.
+ */
+function spyOnCaptureTrack(paths: { configPath: string; statePath: string }) {
+  const entry = registry.get(
+    JSON.stringify([paths.configPath, paths.statePath]),
+  )
+  if (!entry?.track) throw new Error('no keep-warm entry for the store')
+  return { entry, track: spyOn(entry as Required<typeof entry>, 'track') }
 }
 
 async function startLocation(
@@ -1864,7 +1886,7 @@ test('GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseline'
       codex,
     )
     const manager = managerOf(files)!
-    const track = spyOn(manager, 'track')
+    const { track } = spyOnCaptureTrack(files)
     const body = {
       model: 'gpt-6.2-sol',
       instructions: 'Read the file.',
@@ -1941,7 +1963,7 @@ test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', as
     })
     fake.state.accounts.set(sessionID, 'main')
     const clock = { now: Date.UTC(2026, 0, 5, 12) }
-    const { rawLease: lease } = acquire(fake.location, { clock })
+    const { rawLease: lease, paths } = acquire(fake.location, { clock })
     let id = 0
     const codex = new CodexHttpState(
       {
@@ -2003,7 +2025,7 @@ test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', as
         response: new Response(null),
       })
     }
-    const track = spyOn(lease.manager, 'track')
+    const track = spyOnCaptureTrack(paths).track
     try {
       if (variant === 'oversized') {
         await send('gpt-5.5', 'Previous baseline.')

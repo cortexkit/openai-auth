@@ -82,16 +82,20 @@ export async function installControlPlane(
   const signal = location.closed.signal
   const ownsCommand = () =>
     !signal.aborted && state.locations.get(directory) === location
-  const adopt = async (retry = false) => {
+  // `retry` follows a failed first hand-over; `restore` follows another
+  // copy stopping this location's server (see the stop wrapper below).
+  const adopt = async (
+    mode: 'first' | 'retry' | 'restore' = 'first',
+  ): Promise<boolean> => {
     try {
       setupTrace('before adoptRpcServer', directory)
       const adopted = await adoptRpcServer(
         RPC_SERVER_REGISTRY_KEY,
         rpcDir.dir,
-        () => {
-          if (retry && !ownsCommand())
+        async () => {
+          if (mode !== 'first' && !ownsCommand())
             throw new Error('The OpenAI menu location was closed')
-          return startRpcServer({
+          const server = await startRpcServer({
             ...rpcDir,
             drain: drainNotifications,
             apply: (request) => {
@@ -101,13 +105,40 @@ export async function installControlPlane(
               return owner.menu.apply(request)
             },
           })
+          let stopped = false
+          return {
+            ...server,
+            stop: async () => {
+              await server.stop()
+              if (stopped) return
+              stopped = true
+              // Every copy of this plugin loaded in the process shares the
+              // server registry. During an in-place update an older copy's
+              // queued start-up retry can stop this server and then give up,
+              // because this location already owns the command, leaving the
+              // dialog with no server. Every stop this location makes itself
+              // happens after it closed, so a stop while it still owns the
+              // command came from another copy: start again behind that
+              // copy's turn, unless it published a server of its own.
+              if (!ownsCommand()) return
+              void adopt('restore').then((restored) => {
+                if (!restored && ownsCommand())
+                  log.warn('OpenAI menu RPC server restart failed', {
+                    directory,
+                  })
+              })
+            },
+          }
         },
-        retry
+        mode === 'retry'
           ? { shouldAdopt: (queued, current) => queued === current }
-          : undefined,
+          : mode === 'restore'
+            ? { shouldAdopt: (_queued, current) => current === undefined }
+            : undefined,
       )
       setupTrace('after adoptRpcServer', directory)
-      // A successor was published while the retry waited; stop retrying.
+      // A successor was published while the retry or restart waited; leave
+      // it serving.
       if (!adopted) return true
       // A timed-out setup can be disposed or replaced while adoption is still
       // waiting for the previous server. Never leave its late server behind.
@@ -229,7 +260,7 @@ export async function installControlPlane(
       } catch {
         return // Location closed during the backoff.
       }
-      if (!ownsCommand() || (await adopt(true))) return
+      if (!ownsCommand() || (await adopt('retry'))) return
     }
     // Server errors can contain request data; log only the affected folder.
     if (ownsCommand())
