@@ -23,6 +23,10 @@ export interface FrameMirrorCapture {
 }
 
 type Fields = Record<string, unknown>
+
+/** The serialized frame and the object that produced it, before any later rewrite. */
+export type PreparedMirrorFrame = { text: string; body: Fields }
+
 type InvalidationReason =
   | 'output-incomplete'
   | 'provider-transformed'
@@ -197,6 +201,7 @@ export class FrameMirror {
     sessionID: string,
     frame: string,
     beginPrimary?: () => symbol | undefined,
+    prepared?: PreparedMirrorFrame,
   ): void {
     if (!shouldCaptureSessionCache(sessionID, this.enabled)) {
       // Drop the old warm even if this send cannot capture a replacement.
@@ -204,7 +209,8 @@ export class FrameMirror {
       this.dropSnapshot(sessionID)
       return
     }
-    const body = object(frame)
+    const matched = prepared?.text === frame ? prepared : undefined
+    const body = matched ? matched.body : object(frame)
     if (body?.type !== 'response.create') return
     const order = beginPrimary?.()
     if (!Array.isArray(body.input)) {
@@ -223,9 +229,14 @@ export class FrameMirror {
     const {
       type: _type,
       previous_response_id: _previous,
-      input,
-      ...fields
+      input: _input,
+      ...rawFields
     } = body
+    const input: unknown[] = body.input
+    const fieldsText = matched ? JSON.stringify(rawFields) : undefined
+    // Shaping can set undefined tool fields. Keep only fields on the wire.
+    const fields: Fields =
+      fieldsText === undefined ? rawFields : JSON.parse(fieldsText)
     if (
       chained &&
       prior &&
@@ -234,14 +245,32 @@ export class FrameMirror {
       this.invalidate(sessionID, 'fields-changed')
       return
     }
+    const wireFieldsBytes =
+      fieldsText === undefined ? undefined : Buffer.byteLength(fieldsText)
+    // Remove the fields object, the extra field separators and the input
+    // punctuation. The remaining bytes are the sum of the serialized items.
+    const itemsBytes =
+      wireFieldsBytes === undefined
+        ? inputBytes(input)
+        : Buffer.byteLength(frame) -
+          wireFieldsBytes -
+          '"type":"response.create","input":'.length -
+          (fieldsText === '{}' ? 0 : 1) -
+          (chained && head
+            ? ',"previous_response_id":'.length + head.responseIDBytes
+            : 0) -
+          arrayBytes(0, input.length)
     this.keep(sessionID, {
       fields: chained && prior ? prior.fields : fields,
-      fieldsBytes: chained && prior ? prior.fieldsBytes : jsonBytes(fields),
+      fieldsBytes:
+        chained && prior
+          ? prior.fieldsBytes
+          : (wireFieldsBytes ?? jsonBytes(fields)),
       ...(chained && head ? { head } : {}),
       pending: {
         ...(order === undefined ? {} : { order }),
-        input: input as unknown[],
-        inputBytes: inputBytes(input as unknown[]),
+        input,
+        inputBytes: itemsBytes,
         output: [],
         outputBytes: 0,
         responseIDBytes: 0,

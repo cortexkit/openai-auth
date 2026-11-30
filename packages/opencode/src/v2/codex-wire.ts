@@ -4,6 +4,7 @@
 // socket reuse by handshake headers, so a frame's turn metadata travels in the
 // frame's `client_metadata`, never in a handshake header.
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   applyMidConversationEffort,
   type CodexEffortState,
@@ -21,7 +22,7 @@ import {
 import { CodexPrimaryTurns } from '../codex-request'
 import type { CacheKeepBody, CacheKeepReplay } from './cache-keep'
 import type { CodexSessionStore } from './codex-sessions'
-import type { FrameMirrorCapture } from './frame-mirror'
+import type { FrameMirrorCapture, PreparedMirrorFrame } from './frame-mirror'
 
 const INSTALLATION_KEY = Symbol.for(
   '@cortexkit/openai-auth/opencode2/codex-installation',
@@ -320,6 +321,18 @@ export interface CodexRewriteScope {
 // Use the rewritten Request as the key. Do not reuse a body from another attempt.
 const preparedCacheKeepBodies = new WeakMap<Request, CacheKeepBody>()
 
+// Overlapping send hooks must not share a prepared frame.
+const preparedFrames = new AsyncLocalStorage<{
+  preparedFrame?: PreparedMirrorFrame
+}>()
+
+export function observePreparedCodexFrame<T>(
+  observation: { preparedFrame?: PreparedMirrorFrame },
+  rewrite: () => T,
+): T {
+  return preparedFrames.run(observation, rewrite)
+}
+
 export function takePreparedCacheKeepBody(request: Request) {
   const body = preparedCacheKeepBodies.get(request)
   preparedCacheKeepBodies.delete(request)
@@ -602,9 +615,16 @@ export function rewriteCodexFrame(
   })
   if (!sent) return undefined
   onRequest?.(sent)
-  if (!frameInputKept(hostInput, sent.input, fullFrameModel)) {
+  const inputKept = frameInputKept(hostInput, sent.input, fullFrameModel)
+  if (!inputKept) {
     if (hadInput) sent.input = hostInput
     else delete sent.input
   }
-  return JSON.stringify(sent)
+  const text = JSON.stringify(sent)
+  // The fallback can restore numbers that serialize to a different value.
+  if (inputKept) {
+    const observation = preparedFrames.getStore()
+    if (observation) observation.preparedFrame = { text, body: sent }
+  }
+  return text
 }

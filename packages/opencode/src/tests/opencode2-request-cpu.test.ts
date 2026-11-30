@@ -143,7 +143,12 @@ test('WebSocket send mirrors a shaped 4 MiB request without another parse or inp
   })
   const off = counts(control.calls)
   const on = counts(calls)
-  expect(off).toEqual({ parses: 1, stringifies: 1, inputArrays: 0, inputItems: 1 })
+  expect(off).toEqual({
+    parses: 1,
+    stringifies: 1,
+    inputArrays: 0,
+    inputItems: 1,
+  })
   expect({
     parses: on.parses - off.parses,
     stringifies: on.stringifies - off.stringifies,
