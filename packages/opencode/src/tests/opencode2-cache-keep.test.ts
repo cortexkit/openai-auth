@@ -1787,7 +1787,8 @@ test('GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseline'
       expect(manager.status().targets).toMatchObject([
         { sessionKey: sessionID, ttlMs: 30 * MINUTE, isSubagent: true },
       ])
-      await advance({ manager }, clock, 29 * MINUTE)
+      clock.now += 29 * MINUTE
+      await manager.tick()
       expect(location.warms).toHaveLength(1)
       const warm = location.warms[0]!
       const meta = capture.meta as { url: string; replayHeaders: unknown }

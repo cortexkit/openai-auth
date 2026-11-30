@@ -424,7 +424,9 @@ export function prepareCodexReplayCapture(
     url: endpoint.href,
     headers,
     bodyText: capture.bodyText,
-    ...(capture.modelHint !== undefined ? { modelHint: capture.modelHint } : {}),
+    ...(capture.modelHint !== undefined
+      ? { modelHint: capture.modelHint }
+      : {}),
   }
 }
 

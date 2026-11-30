@@ -146,7 +146,9 @@ test('HTTP shaping and keep-warm capture parse a 4 MiB request only once', async
   probe = installJsonProbe()
   const read = spyOn(Request.prototype, 'text')
   try {
-    const { calls } = await probe.measure(() => host.fire('http.request', draft))
+    const { calls } = await probe.measure(() =>
+      host.fire('http.request', draft),
+    )
     expect(cacheKeepWarming(files.paths(), SESSION).on).toBe(true)
     expect({
       ...wholeRequestCounts(calls),
