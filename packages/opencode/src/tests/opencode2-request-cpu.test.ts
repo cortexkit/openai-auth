@@ -110,12 +110,17 @@ function wholeRequestCounts(calls: readonly JsonCall[]) {
 }
 
 test('WebSocket send mirrors a shaped 4 MiB request without another parse or input serialization', async () => {
+  const { host: noWarm } = await start()
   const { host, files } = await start(true)
   const frame = largeRequest('ws')
   expect(frame.length).toBe(4 * MIB)
+  await openSocket(noWarm)
   await openSocket(host)
 
   probe = installJsonProbe()
+  const control = await probe.measure(() =>
+    noWarm.fire('experimental.ws.send', { ...requestScope(), frame }),
+  )
   const { value, calls } = await probe.measure(() =>
     host.fire('experimental.ws.send', { ...requestScope(), frame }),
   )
@@ -128,14 +133,23 @@ test('WebSocket send mirrors a shaped 4 MiB request without another parse or inp
   expect(acquireFrameMirror(files.paths()).replay(SESSION)).toBe(
     JSON.stringify({ ...fields, input, stream: true }),
   )
-  expect({
+  const counts = (calls: readonly JsonCall[]) => ({
     ...wholeRequestCounts(calls),
     inputArrays: calls.filter(
       ({ operation, arrayItems }) =>
         operation === 'stringify' && arrayItems === input.length,
     ).length,
     inputItems: calls.filter(({ inputItem }) => inputItem).length,
-  }).toEqual({ parses: 1, stringifies: 1, inputArrays: 0, inputItems: 0 })
+  })
+  const off = counts(control.calls)
+  const on = counts(calls)
+  expect(off).toEqual({ parses: 1, stringifies: 1, inputArrays: 0, inputItems: 1 })
+  expect({
+    parses: on.parses - off.parses,
+    stringifies: on.stringifies - off.stringifies,
+    inputArrays: on.inputArrays - off.inputArrays,
+    inputItems: on.inputItems - off.inputItems,
+  }).toEqual({ parses: 0, stringifies: 0, inputArrays: 0, inputItems: 0 })
 })
 
 test('WebSocket completion captures a 4 MiB request without parsing or reading its replay body', async () => {
