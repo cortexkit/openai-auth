@@ -440,6 +440,55 @@ describe('OpenCode 2 frame mirror', () => {
     expect(tracked).toEqual([])
   })
 
+  test('keeps multi-item full and chained sends at the exact byte cap', () => {
+    const fields = { model: 'gpt-5.5' }
+    const head = { responseID: 'r雪"', input: [user('first')] }
+    const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+    const cap = CACHE_KEEP_CAPS.maxBytes
+    for (const [chained, extra] of [
+      [false, -16],
+      [false, 0],
+      [false, 1],
+      [true, 0],
+    ] as const) {
+      const input = [user('雪🙂'), user('quote " and newline\n'), user('')]
+      const overhead = size({
+        fields,
+        ...(chained ? { head } : {}),
+        pending: { input, output: [] },
+      })
+      input[2] = user('x'.repeat(cap + extra - overhead))
+      const frame = chained
+        ? delta(head.responseID, input, fields)
+        : full(input, fields)
+      const replayInput = chained ? [...head.input, ...input] : input
+      const replayText =
+        chained || extra < 0
+          ? JSON.stringify({ ...fields, input: replayInput, stream: true })
+          : undefined
+      const legacy = new FrameMirror(true)
+      const prepared = new FrameMirror(true)
+      for (const mirror of [legacy, prepared]) {
+        if (chained) {
+          mirror.send('ses', full(head.input, fields))
+          complete(mirror, 'ses', head.responseID)
+        }
+        if (mirror === prepared) {
+          Reflect.apply(mirror.send, mirror, [
+            'ses',
+            frame,
+            undefined,
+            { text: frame, body: JSON.parse(frame) },
+          ])
+        } else mirror.send('ses', frame)
+        expect(mirror.status().bytes).toBe(extra > 0 ? 0 : cap + extra)
+        expect(mirror.status().sessions).toHaveLength(extra > 0 ? 0 : 1)
+        complete(mirror, 'ses', 'r2')
+        expect(mirror.replay('ses') === replayText).toBe(true)
+      }
+    }
+  })
+
   test('per-session byte cap drops oversized full frames, pending deltas and completed output', () => {
     const mirror = new FrameMirror(true)
     const huge = user('密'.repeat(Math.ceil(CACHE_KEEP_CAPS.maxBytes / 3)))
