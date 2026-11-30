@@ -1186,13 +1186,13 @@ async function startLocation(
   shared: { clock: { now: number }; timers: ReturnType<typeof fakeTimers> },
   directory?: string,
   parents?: Map<string, string>,
-) {
-  const host = fakeOpenCode2Host({ directory, parents })
-  const codex = new CodexHttpState({
+  codex = new CodexHttpState({
     now: () => shared.clock.now,
     uuid: randomUUID,
-  })
-  const warms: Sent[] = []
+  }),
+) {
+  const host = fakeOpenCode2Host({ directory, parents })
+  const warms: Array<Sent & { bodyText: string }> = []
   const stop = await setupOpenAIAuth(host.ctx, {
     paths: files.paths,
     codex,
@@ -1207,11 +1207,13 @@ async function startLocation(
       async (url: string | URL | Request, init?: RequestInit) => {
         if (!String(url).endsWith('/responses'))
           return new Response('{}', { status: 503 })
+        const bodyText = String(init?.body)
         warms.push({
           url: String(url),
           method: init?.method,
           headers: new Headers(init?.headers),
-          body: JSON.parse(String(init?.body)),
+          bodyText,
+          body: JSON.parse(bodyText),
         })
         return new Response('{}', { status: 200 })
       },
@@ -1722,6 +1724,92 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
       })
     }
   }
+})
+
+test('GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseline', async () => {
+  const results = []
+  const sessionID = 'ses_child'
+  const parent = { 'x-opencode-parent-session-id': 'ses_parent' }
+  for (const transport of ['http', 'ws'] as const) {
+    const files = keepWarmPool()
+    const config = JSON.parse(readFileSync(files.configPath, 'utf8'))
+    config.cacheKeep.subagents = true
+    writeFileSync(files.configPath, JSON.stringify(config))
+    const clock = { now: Date.UTC(2026, 0, 5, 12) }
+    let id = 0
+    const codex = new CodexHttpState(
+      {
+        now: () => clock.now,
+        uuid: () => `00000000-0000-7000-8000-${String(++id).padStart(12, '0')}`,
+      },
+      'golden-installation',
+    )
+    const location = await startLocation(
+      files,
+      { clock, timers: fakeTimers() },
+      undefined,
+      new Map([[sessionID, 'ses_parent']]),
+      codex,
+    )
+    const manager = managerOf(files)!
+    const track = spyOn(manager, 'track')
+    const body = {
+      model: 'gpt-6.2-sol',
+      instructions: 'Read the file.',
+      input: [{ role: 'user', content: 'Compare café and \\u0061.' }],
+      reasoning: { effort: 'medium' },
+      max_output_tokens: 120,
+      store: true,
+    }
+    try {
+      if (transport === 'http') {
+        await location.host.fire('http.request', {
+          ...scope(sessionID),
+          request: new Request('https://api.openai.com/v1/responses', {
+            method: 'POST',
+            headers: {
+              ...parent,
+              authorization: `Bearer ${placeholderSecret('openai')}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify(body),
+          }),
+        })
+      } else {
+        const ws = await websocket(location, sessionID, parent)
+        await ws.send({ type: 'response.create', ...body })
+        await ws.complete('r1', [
+          { type: 'reasoning', encrypted_content: 'opaque' },
+        ])
+      }
+      expect(track).toHaveBeenCalledTimes(1)
+      const [capture] = track.mock.calls[0]!
+      expect(manager.status().targets).toMatchObject([
+        { sessionKey: sessionID, ttlMs: 30 * MINUTE, isSubagent: true },
+      ])
+      await advance({ manager }, clock, 29 * MINUTE)
+      expect(location.warms).toHaveLength(1)
+      const warm = location.warms[0]!
+      const meta = capture.meta as { url: string; replayHeaders: unknown }
+      results.push({
+        transport,
+        capture: {
+          url: meta.url,
+          headers: meta.replayHeaders,
+          bodyText: capture.bodyText,
+        },
+        warm: {
+          url: warm.url,
+          method: warm.method,
+          headers: Object.fromEntries(warm.headers),
+          bodyText: warm.bodyText,
+        },
+      })
+    } finally {
+      track.mockRestore()
+    }
+  }
+  expect(results).toMatchSnapshot()
 })
 
 function keepWarmPool() {
