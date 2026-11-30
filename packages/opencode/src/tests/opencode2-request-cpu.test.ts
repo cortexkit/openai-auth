@@ -117,7 +117,7 @@ test('WebSocket send mirrors a shaped 4 MiB request without another parse or inp
   await openSocket(noWarm)
   await openSocket(host)
 
-  probe = installJsonProbe()
+  probe = installJsonProbe(true)
   const control = await probe.measure(() =>
     noWarm.fire('experimental.ws.send', { ...requestScope(), frame }),
   )

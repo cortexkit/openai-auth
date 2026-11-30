@@ -534,6 +534,32 @@ describe('OpenCode 2 frame mirror', () => {
     )
   })
 
+  test('a legacy send can chain from a prepared frame with omitted tool fields', () => {
+    const mirror = new FrameMirror(true)
+    const prefix = [user('first')]
+    const body = {
+      type: 'response.create',
+      model: 'gpt-5.5',
+      input: prefix,
+      tools: [{ type: 'function', name: 'read', description: undefined }],
+    }
+    const tools = [{ type: 'function', name: 'read' }]
+    const frame = JSON.stringify(body)
+    mirror.send('ses', frame, undefined, { text: frame, body })
+    complete(mirror, 'ses', 'r1')
+    const input = [user('next')]
+    mirror.send('ses', delta('r1', input, { tools }))
+    complete(mirror, 'ses', 'r2')
+    expect(mirror.replay('ses')).toBe(
+      JSON.stringify({
+        model: 'gpt-5.5',
+        tools,
+        input: [...prefix, ...input],
+        stream: true,
+      }),
+    )
+  })
+
   test('total byte cap evicts the least recently used session including pending sends', () => {
     const mirror = new FrameMirror(true)
     const chunk = user('x'.repeat(Math.floor(CACHE_KEEP_CAPS.maxBytes / 3)))
