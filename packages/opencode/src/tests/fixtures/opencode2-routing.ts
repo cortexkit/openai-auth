@@ -95,7 +95,10 @@ export function fixture(
   vaultMode = true,
   mode: 'ordered' | 'sticky-balanced' = 'ordered',
   now: () => number = Date.now,
-  deps: Pick<OpenAIAdapterDeps, 'limits' | 'log' | 'sessionAccounts'> = {},
+  deps: Pick<
+    OpenAIAdapterDeps,
+    'codex' | 'limits' | 'log' | 'responsesLite' | 'sessionAccounts'
+  > = {},
 ) {
   const rows: PoolRow[] = [
     {

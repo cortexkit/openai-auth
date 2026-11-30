@@ -4,7 +4,7 @@
 // the real setup on the fake host, capturing at the post-installer seam.
 
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -30,7 +30,7 @@ import { CodexHttpState, prepareCodexReplayCapture } from '../v2/codex-wire'
 import { acquireFrameMirror, FrameMirror } from '../v2/frame-mirror'
 import { SessionPins } from '../v2/pins'
 import { acquireSessionAccounts } from '../v2/session-accounts'
-import { setupOpenAIAuth } from '../v2/setup'
+import { installPoolHooks, setupOpenAIAuth } from '../v2/setup'
 import { expectedBaseInstructions } from './fixtures/codex-instructions'
 import {
   fakeOpenCode2Host,
@@ -38,6 +38,7 @@ import {
   scope,
   seedPool,
 } from './fixtures/opencode2-host'
+import { fixture as routingFixture } from './fixtures/opencode2-routing'
 
 const MINUTE = 60_000
 // Local noon, so a clock window can be put around it in any time zone.
@@ -301,6 +302,35 @@ function served(ses = 'ses') {
   fake.state.accounts.set(ses, 'A')
   return fake
 }
+
+test('HTTP keep-warm refuses URL credentials in both capture and send', async () => {
+  const fake = served()
+  const { lease, clock } = acquire(fake.location)
+  const input = captured('ses')
+  const url = 'https://:pass@chatgpt.com/backend-api/codex/responses'
+  await lease.capture({
+    ...input,
+    request: {
+      url,
+      headers: input.request.headers,
+      bodyText: await input.request.clone().text(),
+    },
+  })
+  expect(lease.manager.status().tracked).toBe(0)
+
+  // A target registered before the capture check must still not reach fetch.
+  const track = spyOn(lease.manager, 'track')
+  try {
+    await lease.capture(input)
+    const [valid] = track.mock.calls[0]!
+    lease.manager.track({ ...valid, meta: { ...valid.meta, url } })
+    await advance(lease, clock, 4 * MINUTE)
+    expect(fake.sent).toHaveLength(0)
+    expect(lease.manager.status().tracked).toBe(0)
+  } finally {
+    track.mockRestore()
+  }
+})
 
 async function advance(
   lease: Pick<CacheKeepLease, 'manager'>,
@@ -1378,27 +1408,20 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     expect(request.bodyText).toBe(bodyText)
   })
 
-  test('replay applies the runtime Request rule to a URL with credentials', () => {
+  test('WebSocket replay refuses a URL with credentials', () => {
     const state = new CodexHttpState({ now: () => START, uuid: randomUUID })
     state.get('ses_ws')
     state.advanceFrame('ses_ws', { type: 'response.create', input: [] })
-    const socketURL = 'wss://user:pass@codex.test/backend-api/codex/responses'
-    let expected: string | undefined
-    try {
-      expected = new Request(
-        'https://user:pass@codex.test/backend-api/codex/responses',
-        { method: 'POST' },
-      ).url
-    } catch {}
-    const replay = () =>
-      prepareCodexReplayCapture(
-        { sessionID: 'ses_ws', responseID: 'r1', bodyText: '{}' },
-        socketURL,
-        new Headers(),
-        state,
-      )
-    if (expected === undefined) expect(replay).toThrow(TypeError)
-    else expect(replay()!.url).toBe(expected)
+    for (const userinfo of ['user', ':pass']) {
+      expect(
+        prepareCodexReplayCapture(
+          { sessionID: 'ses_ws', responseID: 'r1', bodyText: '{}' },
+          `wss://${userinfo}@codex.test/backend-api/codex/responses`,
+          new Headers(),
+          state,
+        ),
+      ).toBeUndefined()
+    }
   })
 
   test('two HTTP warms preserve the WebSocket turn, history and next tool-output input', async () => {
@@ -1831,6 +1854,132 @@ test('GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseline'
       })
     } finally {
       track.mockRestore()
+    }
+  }
+  expect(results).toMatchSnapshot()
+})
+
+test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', async () => {
+  const results = []
+  for (const variant of ['replaced', 'lite', 'oversized'] as const) {
+    const sessionID = `ses_${variant}`
+    const fake = fakeLocation()
+    fake.state.rows.set('main', {
+      token: 'local-token',
+      identity: 'local-account',
+    })
+    fake.state.accounts.set(sessionID, 'main')
+    const clock = { now: Date.UTC(2026, 0, 5, 12) }
+    const { lease } = acquire(fake.location, { clock })
+    let id = 0
+    const codex = new CodexHttpState(
+      {
+        now: () => clock.now,
+        uuid: () => `00000000-0000-7000-8000-${String(++id).padStart(12, '0')}`,
+      },
+      'golden-installation',
+    )
+    const { openai } = routingFixture(false, 'ordered', () => clock.now, {
+      codex,
+      responsesLite: () => variant === 'lite',
+    })
+    const host = fakeOpenCode2Host()
+    const adapter = openai.adapter
+    const installation = await installPoolHooks(
+      host.ctx,
+      variant === 'replaced'
+        ? {
+            ...adapter,
+            async rewriteRequest(input) {
+              const shaped = (await adapter.rewriteRequest?.(input)) as Request
+              const body = await shaped.clone().json()
+              expect(body.model).toBe('gpt-6.2-sol')
+              body.model = 'gpt-5.5'
+              body.input = [{ role: 'user', content: 'Replaced café \\u0061.' }]
+              return new Request(shaped, { body: JSON.stringify(body) })
+            },
+          }
+        : adapter,
+      { warn() {}, info() {} },
+      codex,
+      lease.capture,
+    )
+    openai.attach(installation)
+    const send = async (model: string, content: string) => {
+      const draft = await host.fire('http.request', {
+        ...scope(sessionID),
+        request: new Request(
+          'https://chatgpt.com/backend-api/codex/responses',
+          {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${placeholderSecret('openai')}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              model,
+              instructions: 'Read the file.',
+              input: [{ role: 'user', content }],
+            }),
+          },
+        ),
+      })
+      await host.fire('http.response', {
+        ...scope(sessionID),
+        request: draft.request,
+        response: new Response(null),
+      })
+    }
+    const track = spyOn(lease.manager, 'track')
+    try {
+      if (variant === 'oversized') {
+        await send('gpt-5.5', 'Previous baseline.')
+        expect(lease.manager.status().tracked).toBe(1)
+        track.mockClear()
+      }
+      await send(
+        variant === 'lite' ? 'gpt-5.6-luna' : 'gpt-6.2-sol',
+        variant === 'oversized'
+          ? 'é'.repeat(4 * 1024 * 1024)
+          : 'Read café \\u0061.',
+      )
+      expect(track).toHaveBeenCalledTimes(1)
+      const [capture] = track.mock.calls[0]!
+      const targets = lease.manager.status().targets
+      if (variant === 'oversized') {
+        expect(targets).toHaveLength(0)
+        await advance(lease, clock, 29 * MINUTE)
+        expect(fake.sent).toHaveLength(0)
+        results.push({
+          variant,
+          candidateBytes: Buffer.byteLength(capture.bodyText),
+          candidateSha256: createHash('sha256')
+            .update(capture.bodyText)
+            .digest('hex'),
+          tracked: targets.length,
+          warmed: fake.sent.length,
+        })
+        continue
+      }
+      const ttlMs = targets[0]!.ttlMs
+      if (variant === 'replaced') expect(ttlMs).toBe(5 * MINUTE)
+      await advance(lease, clock, ttlMs - MINUTE)
+      expect(fake.sent).toHaveLength(1)
+      const { body: _parsed, headers, ...warm } = fake.sent[0]!
+      results.push({
+        variant,
+        ttlMs,
+        capture: {
+          bodyText: capture.bodyText,
+          url: capture.meta?.url,
+          headers: capture.meta?.replayHeaders,
+        },
+        warm: { ...warm, headers: Object.fromEntries(headers) },
+      })
+    } finally {
+      track.mockRestore()
+      await installation.dispose()
+      await openai.dispose()
     }
   }
   expect(results).toMatchSnapshot()

@@ -414,8 +414,10 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
             }
             if (handshake)
               sockets.delete(`${handshake.sessionID}:${handshake.kind}`)
+            let preparedBody: CacheKeepBody | undefined
             try {
               await observing.run(observation, () => callback(draft))
+              preparedBody = observation.preparedBody
             } catch (error) {
               // Preserve cancellation without exposing a custom abort reason.
               if (owned && signal?.aborted && error === signal.reason)
@@ -426,6 +428,8 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               if (owned && !(error instanceof OpenCode2AuthError))
                 throw redactCredentialError(error)
               throw error
+            } finally {
+              delete observation.preparedBody
             }
             if (request && owned && observation.attempt) {
               // accountHeaders runs after the HTTP rewrite and restores the host
@@ -443,9 +447,9 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                 {
                   sessionID: request.sessionID,
                   kind: request.kind,
-                  request: observation.preparedBody
+                  request: preparedBody
                     ? {
-                        ...observation.preparedBody,
+                        ...preparedBody,
                         url: request.request.url,
                         headers: request.request.headers,
                       }
@@ -678,10 +682,13 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
         const observation = observing.getStore()
         if (observation) observation.attempt = input.attempt
         const rewritten = await adapter.rewriteRequest?.(input)
-        if (observation && rewritten instanceof Request) {
-          const body = takePreparedCacheKeepBody(rewritten)
-          if (body) observation.preparedBody = body
-        }
+        // The installer calls the rewrite once and copies only headers from
+        // this point. The final Request still has exactly these body bytes.
+        if (observation)
+          observation.preparedBody =
+            rewritten instanceof Request
+              ? takePreparedCacheKeepBody(rewritten)
+              : undefined
         return rewritten
       },
       rewriteHandshakeURL: (input) => {

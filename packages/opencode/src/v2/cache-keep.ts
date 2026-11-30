@@ -528,6 +528,8 @@ export function acquireCacheKeep(
         return
       }
       if (!currentPrimary()) return
+      const url = new URL(request.url)
+      if (url.username || url.password) return
       const data = input.attempt.data
       const credentialMode =
         data?.kind === 'pool'

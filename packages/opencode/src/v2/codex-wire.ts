@@ -394,6 +394,10 @@ export function prepareCodexReplayCapture(
   const session = state.sessions.get(capture.sessionID)
   const turn = state.frameTurns.get(capture.sessionID)
   if (!session || !turn) return undefined
+  const endpoint = new URL(url)
+  if (endpoint.username || endpoint.password) return undefined
+  if (endpoint.protocol === 'wss:') endpoint.protocol = 'https:'
+  if (endpoint.protocol === 'ws:') endpoint.protocol = 'http:'
   const metadata = frameRequestMetadata(session, turn)
   // Keep routing identity and the host's parent hint, not the handshake bearer.
   const headers = new Headers({ 'content-type': 'application/json' })
@@ -415,17 +419,8 @@ export function prepareCodexReplayCapture(
     skipTurnUpdate: true,
     responsesLite: false,
   })
-  const endpoint = new URL(url)
-  if (endpoint.protocol === 'wss:') endpoint.protocol = 'https:'
-  if (endpoint.protocol === 'ws:') endpoint.protocol = 'http:'
-  // A URL with credentials keeps the runtime's own Request rule: Bun accepts
-  // it, other runtimes refuse it. A URL without credentials needs no Request.
-  const replayURL =
-    endpoint.username || endpoint.password
-      ? new Request(endpoint, { method: 'POST' }).url
-      : endpoint.href
   return {
-    url: replayURL,
+    url: endpoint.href,
     headers,
     bodyText: capture.bodyText,
     ...(capture.modelHint !== undefined

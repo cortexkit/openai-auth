@@ -86,3 +86,97 @@ exports[`GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseli
   },
 ]
 `;
+
+exports[`replaced, Lite, and oversized HTTP keep-warm bytes match the baseline 1`] = `
+[
+  {
+    "capture": {
+      "bodyText": "{"model":"gpt-5.5","input":[{"role":"user","content":"Replaced café \\\\u0061."}],"parallel_tool_calls":true,"prompt_cache_key":"00000000-0000-7000-8000-000000000001","client_metadata":{"x-codex-installation-id":"golden-installation","x-codex-window-id":"00000000-0000-7000-8000-000000000001:0"}}",
+      "headers": {
+        "accept": "text/event-stream",
+        "originator": "codex_exec",
+        "session-id": "00000000-0000-7000-8000-000000000001",
+        "thread-id": "00000000-0000-7000-8000-000000000001",
+        "user-agent": "codex_exec/0.166.0 (Debian 12.0.0; aarch64) unknown (codex_exec; 0.166.0)",
+        "version": "0.166.0",
+        "x-client-request-id": "00000000-0000-7000-8000-000000000001",
+        "x-codex-beta-features": "terminal_resize_reflow",
+        "x-codex-turn-metadata": "{"session_id":"00000000-0000-7000-8000-000000000001","thread_id":"00000000-0000-7000-8000-000000000001","thread_source":"user","turn_id":"00000000-0000-7000-8000-000000000003","sandbox":"seccomp","turn_started_at_unix_ms":1767614400000,"request_kind":"turn","window_id":"00000000-0000-7000-8000-000000000001:0"}",
+        "x-codex-window-id": "00000000-0000-7000-8000-000000000001:0",
+      },
+      "url": "https://chatgpt.com/backend-api/codex/responses",
+    },
+    "ttlMs": 300000,
+    "variant": "replaced",
+    "warm": {
+      "bodyText": "{"model":"gpt-5.5","input":[{"role":"user","content":"Replaced café \\\\u0061."}],"parallel_tool_calls":true,"store":false,"prompt_cache_key":"00000000-0000-7000-8000-000000000001","client_metadata":{"x-codex-installation-id":"golden-installation","x-codex-window-id":"00000000-0000-7000-8000-000000000001:0"}}",
+      "headers": {
+        "accept": "text/event-stream",
+        "authorization": "Bearer local-token",
+        "chatgpt-account-id": "local-account",
+        "content-type": "application/json",
+        "originator": "codex_exec",
+        "session-id": "00000000-0000-7000-8000-000000000001",
+        "thread-id": "00000000-0000-7000-8000-000000000001",
+        "user-agent": "codex_exec/0.166.0 (Debian 12.0.0; aarch64) unknown (codex_exec; 0.166.0)",
+        "version": "0.166.0",
+        "x-client-request-id": "00000000-0000-7000-8000-000000000001",
+        "x-codex-beta-features": "terminal_resize_reflow",
+        "x-codex-turn-metadata": "{"session_id":"00000000-0000-7000-8000-000000000001","thread_id":"00000000-0000-7000-8000-000000000001","thread_source":"user","turn_id":"00000000-0000-7000-8000-000000000003","sandbox":"seccomp","turn_started_at_unix_ms":1767614400000,"request_kind":"turn","window_id":"00000000-0000-7000-8000-000000000001:0"}",
+        "x-codex-window-id": "00000000-0000-7000-8000-000000000001:0",
+      },
+      "method": "POST",
+      "url": "https://chatgpt.com/backend-api/codex/responses",
+    },
+  },
+  {
+    "capture": {
+      "bodyText": "{"model":"gpt-5.6-luna","input":[{"type":"additional_tools","role":"developer","tools":[]},{"type":"message","id":"msg_bc36780f-ef0c-5c92-a919-1a8500aa9b03","role":"developer","content":[{"type":"input_text","text":"Read the file."}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["model.base_instructions"],"content_item_metadata":[{"provenance":{"type":"harness","hook":false}}]}},{"role":"user","content":"Read café \\\\u0061."}],"parallel_tool_calls":false,"reasoning":{"context":"all_turns"},"prompt_cache_key":"00000000-0000-7000-8000-000000000001","client_metadata":{"x-codex-installation-id":"golden-installation","x-codex-window-id":"00000000-0000-7000-8000-000000000001:0"}}",
+      "headers": {
+        "accept": "text/event-stream",
+        "originator": "codex_exec",
+        "session-id": "00000000-0000-7000-8000-000000000001",
+        "thread-id": "00000000-0000-7000-8000-000000000001",
+        "user-agent": "codex_exec/0.166.0 (Debian 12.0.0; aarch64) unknown (codex_exec; 0.166.0)",
+        "version": "0.166.0",
+        "x-client-request-id": "00000000-0000-7000-8000-000000000001",
+        "x-codex-beta-features": "terminal_resize_reflow",
+        "x-codex-turn-metadata": "{"session_id":"00000000-0000-7000-8000-000000000001","thread_id":"00000000-0000-7000-8000-000000000001","thread_source":"user","turn_id":"00000000-0000-7000-8000-000000000003","sandbox":"seccomp","turn_started_at_unix_ms":1767614400000,"request_kind":"turn","window_id":"00000000-0000-7000-8000-000000000001:0"}",
+        "x-codex-window-id": "00000000-0000-7000-8000-000000000001:0",
+        "x-openai-internal-codex-responses-lite": "true",
+      },
+      "url": "https://chatgpt.com/backend-api/codex/responses",
+    },
+    "ttlMs": 1800000,
+    "variant": "lite",
+    "warm": {
+      "bodyText": "{"model":"gpt-5.6-luna","input":[{"type":"additional_tools","role":"developer","tools":[]},{"type":"message","id":"msg_bc36780f-ef0c-5c92-a919-1a8500aa9b03","role":"developer","content":[{"type":"input_text","text":"Read the file."}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["model.base_instructions"],"content_item_metadata":[{"provenance":{"type":"harness","hook":false}}]}},{"role":"user","content":"Read café \\\\u0061."}],"parallel_tool_calls":false,"reasoning":{"context":"all_turns"},"store":false,"prompt_cache_key":"00000000-0000-7000-8000-000000000001","client_metadata":{"x-codex-installation-id":"golden-installation","x-codex-window-id":"00000000-0000-7000-8000-000000000001:0"}}",
+      "headers": {
+        "accept": "text/event-stream",
+        "authorization": "Bearer local-token",
+        "chatgpt-account-id": "local-account",
+        "content-type": "application/json",
+        "originator": "codex_exec",
+        "session-id": "00000000-0000-7000-8000-000000000001",
+        "thread-id": "00000000-0000-7000-8000-000000000001",
+        "user-agent": "codex_exec/0.166.0 (Debian 12.0.0; aarch64) unknown (codex_exec; 0.166.0)",
+        "version": "0.166.0",
+        "x-client-request-id": "00000000-0000-7000-8000-000000000001",
+        "x-codex-beta-features": "terminal_resize_reflow",
+        "x-codex-turn-metadata": "{"session_id":"00000000-0000-7000-8000-000000000001","thread_id":"00000000-0000-7000-8000-000000000001","thread_source":"user","turn_id":"00000000-0000-7000-8000-000000000003","sandbox":"seccomp","turn_started_at_unix_ms":1767614400000,"request_kind":"turn","window_id":"00000000-0000-7000-8000-000000000001:0"}",
+        "x-codex-window-id": "00000000-0000-7000-8000-000000000001:0",
+        "x-openai-internal-codex-responses-lite": "true",
+      },
+      "method": "POST",
+      "url": "https://chatgpt.com/backend-api/codex/responses",
+    },
+  },
+  {
+    "candidateBytes": 8389124,
+    "candidateSha256": "d3668dec64f17d7f355ec581fd2c549adac2422023fc3915cf58e56dab01c2ef",
+    "tracked": 0,
+    "variant": "oversized",
+    "warmed": 0,
+  },
+]
+`;
