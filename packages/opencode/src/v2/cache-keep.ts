@@ -218,7 +218,7 @@ type Entry = {
 // load more than once, so the registry lives on a process-wide symbol.
 const registryKey = Symbol.for('@cortexkit/openai-auth/opencode2-cache-keep')
 // Bump when a new bundle cannot reuse a previous bundle's manager or state.
-const registryShape = 2
+const registryShape = 1
 const processState = globalThis as typeof globalThis & {
   [registryKey]?: Map<string, Entry>
 }
