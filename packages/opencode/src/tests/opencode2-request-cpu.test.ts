@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { placeholderSecret } from '@cortexkit/common-auth/opencode2'
@@ -12,6 +12,7 @@ import {
   MODEL,
   user,
 } from '../../../core/src/tests/fixtures/request-cpu'
+import { cacheKeepWarming } from '../v2/cache-keep'
 import { CodexHttpState } from '../v2/codex-wire'
 import { opencode1HostSlot } from '../v2/host-slot'
 import { setupOpenAIAuth } from '../v2/setup'
@@ -106,6 +107,48 @@ function wholeRequestCounts(calls: readonly JsonCall[]) {
       .length,
   }
 }
+
+test('WebSocket completion captures a 4 MiB request without parsing or reading its replay body', async () => {
+  const { host, files } = await start(true)
+  const frame = largeRequest('ws')
+  expect(frame.length).toBe(4 * MIB)
+  await openSocket(host)
+  await host.fire('experimental.ws.send', { ...requestScope(), frame })
+  expect(cacheKeepWarming(files.paths(), SESSION).on).toBe(false)
+  const completion = {
+    ...requestScope(),
+    frame: '{"type":"response.completed","response":{"id":"r1","output":[]}}',
+  }
+
+  probe = installJsonProbe()
+  const read = spyOn(Request.prototype, 'text')
+  try {
+    const { calls } = await probe.measure(() =>
+      host.fire('experimental.ws.receive', completion),
+    )
+    expect(cacheKeepWarming(files.paths(), SESSION).on).toBe(true)
+    expect({
+      ...wholeRequestCounts(calls),
+      requestText: read.mock.calls.length,
+    }).toEqual({ parses: 0, stringifies: 1, requestText: 0 })
+  } finally {
+    read.mockRestore()
+  }
+})
+
+test('HTTP shaping and keep-warm capture parse a 4 MiB request only once', async () => {
+  const { host, files } = await start(true)
+  const body = largeRequest('http')
+  expect(body.length).toBe(4 * MIB)
+  const draft = httpDraft(body)
+  expect(cacheKeepWarming(files.paths(), SESSION).on).toBe(false)
+
+  probe = installJsonProbe()
+  const { calls } = await probe.measure(() => host.fire('http.request', draft))
+
+  expect(cacheKeepWarming(files.paths(), SESSION).on).toBe(true)
+  expect(wholeRequestCounts(calls).parses).toBeLessThanOrEqual(1)
+})
 
 // Count whole-request JSON calls for this shaping fixture with keep-warm and
 // dumps off, not every JSON call an enabled transport hook might make.
