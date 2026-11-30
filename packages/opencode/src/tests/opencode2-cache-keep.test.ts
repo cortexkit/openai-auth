@@ -4,7 +4,7 @@
 // the real setup on the fake host, capturing at the post-installer seam.
 
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -26,11 +26,11 @@ import {
   type CacheKeepSettingsView,
   cacheKeepWarming,
 } from '../v2/cache-keep'
-import { CodexHttpState, codexReplayRequest } from '../v2/codex-wire'
+import { CodexHttpState, prepareCodexReplayCapture } from '../v2/codex-wire'
 import { acquireFrameMirror, FrameMirror } from '../v2/frame-mirror'
 import { SessionPins } from '../v2/pins'
 import { acquireSessionAccounts } from '../v2/session-accounts'
-import { setupOpenAIAuth } from '../v2/setup'
+import { installPoolHooks, setupOpenAIAuth } from '../v2/setup'
 import { expectedBaseInstructions } from './fixtures/codex-instructions'
 import {
   fakeOpenCode2Host,
@@ -38,6 +38,7 @@ import {
   scope,
   seedPool,
 } from './fixtures/opencode2-host'
+import { fixture as routingFixture } from './fixtures/opencode2-routing'
 
 const MINUTE = 60_000
 // Local noon, so a clock window can be put around it in any time zone.
@@ -226,6 +227,7 @@ function acquire(
   })
   leases.push(lease)
   return {
+    rawLease: lease,
     lease: {
       ...lease,
       capture: (input: CacheKeepCaptureInput) =>
@@ -253,7 +255,7 @@ function captured(
     kind?: string
     body?: string
   } = {},
-): CacheKeepCaptureInput {
+): CacheKeepCaptureInput & { request: Request } {
   const accountId = options.accountId ?? 'A'
   const mode = options.mode ?? 'local'
   return {
@@ -301,6 +303,35 @@ function served(ses = 'ses') {
   fake.state.accounts.set(ses, 'A')
   return fake
 }
+
+test('HTTP keep-warm refuses URL credentials in both capture and send', async () => {
+  const fake = served()
+  const { lease, clock } = acquire(fake.location)
+  const input = captured('ses')
+  const url = 'https://:pass@chatgpt.com/backend-api/codex/responses'
+  await lease.capture({
+    ...input,
+    request: {
+      url,
+      headers: input.request.headers,
+      bodyText: await input.request.clone().text(),
+    },
+  })
+  expect(lease.manager.status().tracked).toBe(0)
+
+  // A target registered before the capture check must still not reach fetch.
+  const track = spyOn(lease.manager, 'track')
+  try {
+    await lease.capture(input)
+    const [valid] = track.mock.calls[0]!
+    lease.manager.track({ ...valid, meta: { ...valid.meta, url } })
+    await advance(lease, clock, 4 * MINUTE)
+    expect(fake.sent).toHaveLength(0)
+    expect(lease.manager.status().tracked).toBe(0)
+  } finally {
+    track.mockRestore()
+  }
+})
 
 async function advance(
   lease: Pick<CacheKeepLease, 'manager'>,
@@ -1186,13 +1217,13 @@ async function startLocation(
   shared: { clock: { now: number }; timers: ReturnType<typeof fakeTimers> },
   directory?: string,
   parents?: Map<string, string>,
-) {
-  const host = fakeOpenCode2Host({ directory, parents })
-  const codex = new CodexHttpState({
+  codex = new CodexHttpState({
     now: () => shared.clock.now,
     uuid: randomUUID,
-  })
-  const warms: Sent[] = []
+  }),
+) {
+  const host = fakeOpenCode2Host({ directory, parents })
+  const warms: Array<Sent & { bodyText: string }> = []
   const stop = await setupOpenAIAuth(host.ctx, {
     paths: files.paths,
     codex,
@@ -1207,11 +1238,13 @@ async function startLocation(
       async (url: string | URL | Request, init?: RequestInit) => {
         if (!String(url).endsWith('/responses'))
           return new Response('{}', { status: 503 })
+        const bodyText = String(init?.body)
         warms.push({
           url: String(url),
           method: init?.method,
           headers: new Headers(init?.headers),
-          body: JSON.parse(String(init?.body)),
+          bodyText,
+          body: JSON.parse(bodyText),
         })
         return new Response('{}', { status: 200 })
       },
@@ -1235,11 +1268,13 @@ async function startLocation(
     kind: 'primary' | 'title' = 'primary',
     headers: Record<string, string> = {},
     instructions?: string,
+    signal?: AbortSignal,
   ) =>
     host.fire('http.request', {
       ...scope(sessionID, kind),
       request: new Request('https://api.openai.com/v1/responses', {
         method: 'POST',
+        signal,
         headers: {
           authorization: `Bearer ${placeholderSecret('openai')}`,
           'content-type': 'application/json',
@@ -1253,7 +1288,14 @@ async function startLocation(
         }),
       }),
     })
-  return { host, warms, request, dispose, codex }
+  const respond = (draft: Awaited<ReturnType<typeof request>>) =>
+    host.fire('http.response', { ...draft, response: new Response(null) })
+  const completedRequest = async (...args: Parameters<typeof request>) => {
+    const draft = await request(...args)
+    await respond(draft)
+    return draft
+  }
+  return { host, warms, request, respond, completedRequest, dispose, codex }
 }
 
 async function websocket(
@@ -1311,11 +1353,7 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     })
     expect(manager.status().tracked).toBe(0)
     const newer = await location.request(sessionID)
-    await location.host.fire('http.response', {
-      ...scope(sessionID),
-      request: newer.request,
-      response: new Response(null),
-    })
+    await location.respond(newer)
     expect(manager.status().targets).toMatchObject([
       { sessionKey: sessionID, accountId: 'main' },
     ])
@@ -1327,6 +1365,55 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     expect(location.warms[0]?.body.input).toEqual([
       { role: 'user', content: 'hi' },
     ])
+  })
+
+  test('does not warm a newer HTTP primary cancelled before dispatch', async () => {
+    const files = keepWarmPool()
+    const shared = { clock: { now: START }, timers: fakeTimers() }
+    const location = await startLocation(files, shared)
+    const sessionID = 'ses_ws'
+    const ws = await websocket(location, sessionID)
+    const manager = managerOf(files)!
+    const input = [{ role: 'user', content: 'completed WebSocket turn' }]
+    await ws.send({ type: 'response.create', model: 'gpt-5.5', input })
+
+    const abort = new AbortController()
+    const newer = await location.request(
+      sessionID,
+      'primary',
+      {},
+      undefined,
+      abort.signal,
+    )
+    expect(newer.request.headers.get('chatgpt-account-id')).toBe('chatgpt-main')
+    abort.abort()
+    expect(newer.request.signal.aborted).toBe(true)
+    await ws.complete('r1')
+
+    shared.clock.now += 4 * MINUTE
+    await manager.tick()
+    expect(location.warms).toHaveLength(1)
+    expect(location.warms[0]!.body.input).toEqual(input)
+  })
+
+  test('keeps the newest HTTP baseline when responses arrive out of order or not at all', async () => {
+    const files = keepWarmPool()
+    const shared = { clock: { now: START }, timers: fakeTimers() }
+    const location = await startLocation(files, shared)
+    const manager = managerOf(files)!
+    const older = await location.request('ses', 'primary', {}, 'older')
+    const newer = await location.request('ses', 'primary', {}, 'newer')
+    expect(manager.status().tracked).toBe(0)
+    const completed = await newer.request.json()
+    await location.respond(newer)
+    await location.respond(older)
+    // A transport failure with no response hook leaves the accepted one alone.
+    await location.request('ses', 'primary', {}, 'no response')
+
+    shared.clock.now += 4 * MINUTE
+    await manager.tick()
+    expect(location.warms).toHaveLength(1)
+    expect(location.warms[0]!.body.input).toEqual(completed.input)
   })
 
   test('frame mirror skips policy reads for deltas before considering capture', () => {
@@ -1358,7 +1445,7 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     const input = [{ role: 'user', content: 'hello' }]
     state.advanceFrame('ses_ws', { type: 'response.create', input })
     const bodyText = JSON.stringify({ model: 'gpt-5.5', input, stream: true })
-    const request = codexReplayRequest(
+    const request = prepareCodexReplayCapture(
       { sessionID: 'ses_ws', responseID: 'r1', bodyText },
       'wss://chatgpt.com/backend-api/codex/responses',
       new Headers({
@@ -1373,7 +1460,23 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     expect(request.headers.has('authorization')).toBe(false)
     expect(request.headers.has('cookie')).toBe(false)
     expect(request.headers.get('chatgpt-account-id')).toBe('chatgpt-main')
-    expect(request.method).toBe('POST')
+    expect(request.bodyText).toBe(bodyText)
+  })
+
+  test('WebSocket replay refuses a URL with credentials', () => {
+    const state = new CodexHttpState({ now: () => START, uuid: randomUUID })
+    state.get('ses_ws')
+    state.advanceFrame('ses_ws', { type: 'response.create', input: [] })
+    for (const userinfo of ['user', ':pass']) {
+      expect(
+        prepareCodexReplayCapture(
+          { sessionID: 'ses_ws', responseID: 'r1', bodyText: '{}' },
+          `wss://${userinfo}@codex.test/backend-api/codex/responses`,
+          new Headers(),
+          state,
+        ),
+      ).toBeUndefined()
+    }
   })
 
   test('two HTTP warms preserve the WebSocket turn, history and next tool-output input', async () => {
@@ -1724,6 +1827,222 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
   }
 })
 
+test('GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseline', async () => {
+  const results = []
+  const sessionID = 'ses_child'
+  const parent = { 'x-opencode-parent-session-id': 'ses_parent' }
+  for (const transport of ['http', 'ws'] as const) {
+    const files = keepWarmPool()
+    const config = JSON.parse(readFileSync(files.configPath, 'utf8'))
+    config.cacheKeep.subagents = true
+    writeFileSync(files.configPath, JSON.stringify(config))
+    const clock = { now: Date.UTC(2026, 0, 5, 12) }
+    let id = 0
+    const codex = new CodexHttpState(
+      {
+        now: () => clock.now,
+        uuid: () => `00000000-0000-7000-8000-${String(++id).padStart(12, '0')}`,
+      },
+      'golden-installation',
+    )
+    const location = await startLocation(
+      files,
+      { clock, timers: fakeTimers() },
+      undefined,
+      new Map([[sessionID, 'ses_parent']]),
+      codex,
+    )
+    const manager = managerOf(files)!
+    const track = spyOn(manager, 'track')
+    const body = {
+      model: 'gpt-6.2-sol',
+      instructions: 'Read the file.',
+      input: [{ role: 'user', content: 'Compare café and \\u0061.' }],
+      reasoning: { effort: 'medium' },
+      max_output_tokens: 120,
+      store: true,
+    }
+    try {
+      if (transport === 'http') {
+        const draft = await location.host.fire('http.request', {
+          ...scope(sessionID),
+          request: new Request('https://api.openai.com/v1/responses', {
+            method: 'POST',
+            headers: {
+              ...parent,
+              authorization: `Bearer ${placeholderSecret('openai')}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify(body),
+          }),
+        })
+        await location.respond(draft)
+      } else {
+        const ws = await websocket(location, sessionID, parent)
+        await ws.send({ type: 'response.create', ...body })
+        await ws.complete('r1', [
+          { type: 'reasoning', encrypted_content: 'opaque' },
+        ])
+      }
+      expect(track).toHaveBeenCalledTimes(1)
+      const [capture] = track.mock.calls[0]!
+      expect(manager.status().targets).toMatchObject([
+        { sessionKey: sessionID, ttlMs: 30 * MINUTE, isSubagent: true },
+      ])
+      clock.now += 29 * MINUTE
+      await manager.tick()
+      expect(location.warms).toHaveLength(1)
+      const warm = location.warms[0]!
+      const meta = capture.meta as { url: string; replayHeaders: unknown }
+      results.push({
+        transport,
+        capture: {
+          url: meta.url,
+          headers: meta.replayHeaders,
+          bodyText: capture.bodyText,
+        },
+        warm: {
+          url: warm.url,
+          method: warm.method,
+          headers: Object.fromEntries(warm.headers),
+          bodyText: warm.bodyText,
+        },
+      })
+    } finally {
+      track.mockRestore()
+    }
+  }
+  expect(results).toMatchSnapshot()
+})
+
+test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', async () => {
+  const results = []
+  for (const variant of ['replaced', 'lite', 'oversized'] as const) {
+    const sessionID = `ses_${variant}`
+    const fake = fakeLocation()
+    fake.state.rows.set('main', {
+      token: 'local-token',
+      identity: 'local-account',
+    })
+    fake.state.accounts.set(sessionID, 'main')
+    const clock = { now: Date.UTC(2026, 0, 5, 12) }
+    const { rawLease: lease } = acquire(fake.location, { clock })
+    let id = 0
+    const codex = new CodexHttpState(
+      {
+        now: () => clock.now,
+        uuid: () => `00000000-0000-7000-8000-${String(++id).padStart(12, '0')}`,
+      },
+      'golden-installation',
+    )
+    const { openai } = routingFixture(false, 'ordered', () => clock.now, {
+      codex,
+      responsesLite: () => variant === 'lite',
+    })
+    const host = fakeOpenCode2Host()
+    const adapter = openai.adapter
+    const installation = await installPoolHooks(
+      host.ctx,
+      variant === 'replaced'
+        ? {
+            ...adapter,
+            async rewriteRequest(input) {
+              const shaped = (await adapter.rewriteRequest?.(input)) as Request
+              const body = await shaped.clone().json()
+              expect(body.model).toBe('gpt-6.2-sol')
+              body.model = 'gpt-5.5'
+              body.input = [{ role: 'user', content: 'Replaced café \\u0061.' }]
+              return new Request(shaped, { body: JSON.stringify(body) })
+            },
+          }
+        : adapter,
+      { warn() {}, info() {} },
+      codex,
+      lease.capture,
+      undefined,
+      lease.beginPrimary,
+    )
+    openai.attach(installation)
+    const send = async (model: string, content: string) => {
+      const draft = await host.fire('http.request', {
+        ...scope(sessionID),
+        request: new Request(
+          'https://chatgpt.com/backend-api/codex/responses',
+          {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${placeholderSecret('openai')}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              model,
+              instructions: 'Read the file.',
+              input: [{ role: 'user', content }],
+            }),
+          },
+        ),
+      })
+      await host.fire('http.response', {
+        ...scope(sessionID),
+        request: draft.request,
+        response: new Response(null),
+      })
+    }
+    const track = spyOn(lease.manager, 'track')
+    try {
+      if (variant === 'oversized') {
+        await send('gpt-5.5', 'Previous baseline.')
+        expect(lease.manager.status().tracked).toBe(1)
+        track.mockClear()
+      }
+      await send(
+        variant === 'lite' ? 'gpt-5.6-luna' : 'gpt-6.2-sol',
+        variant === 'oversized'
+          ? 'é'.repeat(4 * 1024 * 1024)
+          : 'Read café \\u0061.',
+      )
+      expect(track).toHaveBeenCalledTimes(1)
+      const [capture] = track.mock.calls[0]!
+      const targets = lease.manager.status().targets
+      if (variant === 'oversized') {
+        expect(targets).toHaveLength(0)
+        await advance(lease, clock, 29 * MINUTE)
+        expect(fake.sent).toHaveLength(0)
+        results.push({
+          variant,
+          candidateBytes: Buffer.byteLength(capture.bodyText),
+          candidateSha256: createHash('sha256')
+            .update(capture.bodyText)
+            .digest('hex'),
+          tracked: targets.length,
+          warmed: fake.sent.length,
+        })
+        continue
+      }
+      const ttlMs = targets[0]!.ttlMs
+      if (variant === 'replaced') expect(ttlMs).toBe(5 * MINUTE)
+      await advance(lease, clock, ttlMs - MINUTE)
+      expect(fake.sent).toHaveLength(1)
+      const { body: _parsed, headers, ...warm } = fake.sent[0]!
+      results.push({
+        variant,
+        ttlMs,
+        capture: {
+          bodyText: capture.bodyText,
+          url: capture.meta?.url,
+          headers: capture.meta?.replayHeaders,
+        },
+        warm: { ...warm, headers: Object.fromEntries(headers) },
+      })
+    } finally {
+      track.mockRestore()
+      await installation.dispose()
+      openai.dispose()
+    }
+  }
+  expect(results).toMatchSnapshot()
+})
+
 function keepWarmPool() {
   const files = poolFiles()
   cleanups.push(() => rmSync(files.dir, { recursive: true, force: true }))
@@ -1789,7 +2108,8 @@ describe('OpenCode 2 keep-warm in setup', () => {
         writeFileSync(files.configPath, JSON.stringify(config))
         const shared = { clock: { now: START }, timers: fakeTimers() }
         const location = await startLocation(files, shared)
-        if (transport === 'http') await location.request('runner-session')
+        if (transport === 'http')
+          await location.completedRequest('runner-session')
         else {
           const ws = await websocket(location, 'runner-session')
           await ws.send({
@@ -1958,7 +2278,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
         })
       ).ok,
     ).toBe(false)
-    await b.request('ses_off')
+    await b.completedRequest('ses_off')
     const manager = managerOf(files)!
     expect(manager.status().tracked).toBe(0)
     expect((await apply('enabled', { enabled: true })).ok).toBe(true)
@@ -1969,10 +2289,10 @@ describe('OpenCode 2 keep-warm in setup', () => {
     )
     mirror.send('ws_pending', frame)
     expect(mirror.status().sessions).toHaveLength(2)
-    await b.request('ses_on')
+    await b.completedRequest('ses_on')
     expect(manager.status().tracked).toBe(1)
     expect((await apply('subagents', { subagents: true })).ok).toBe(true)
-    await b.request('child', 'primary', {
+    await b.completedRequest('child', 'primary', {
       'x-opencode-parent-session-id': 'ses_on',
     })
     expect(
@@ -1981,7 +2301,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
     ).toBe(true)
     expect((await apply('subagents', { subagents: false })).ok).toBe(true)
     manager.remove('child')
-    await b.request('child_off', 'primary', {
+    await b.completedRequest('child_off', 'primary', {
       'x-opencode-parent-session-id': 'ses_on',
     })
     expect(manager.status().targets.map((t) => t.sessionKey)).toEqual([
@@ -1991,7 +2311,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
     expect(manager.status().sustain).toBe(true)
     expect((await apply('window', { window: '22-6' })).ok).toBe(true)
     expect(manager.status().window).toEqual({ startHour: 22, endHour: 6 })
-    await a.request('ses_outside')
+    await a.completedRequest('ses_outside')
     shared.clock.now += 4 * MINUTE
     await manager.tick()
     expect(a.warms).toHaveLength(0)
@@ -2016,7 +2336,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
     mirror.send('ws_off_again', frame)
     expect(mirror.status()).toEqual({ bytes: 0, sessions: [] })
     expect(manager.status().running).toBe(false)
-    await b.request('ses_off_again')
+    await b.completedRequest('ses_off_again')
     expect(manager.status().tracked).toBe(0)
   })
 
@@ -2026,6 +2346,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
     const location = await startLocation(files, shared)
     const primary = await location.request('ses_1', 'primary', {}, 'help')
     const sent = await primary.request.json()
+    await location.respond(primary)
     await location.request('ses_title', 'title')
     await location.host.fire('http.request', {
       ...scope('ses_key'),
@@ -2065,7 +2386,7 @@ describe('OpenCode 2 keep-warm in setup', () => {
     const files = keepWarmPool()
     const shared = { clock: { now: Date.now() }, timers: fakeTimers() }
     const location = await startLocation(files, shared)
-    await location.request('ses_1')
+    await location.completedRequest('ses_1')
     await location.host.publish('session.deleted', { sessionID: 'ses_1' })
     expect(managerOf(files)!.status().tracked).toBe(0)
   })
@@ -2075,12 +2396,12 @@ describe('OpenCode 2 keep-warm in setup', () => {
     const shared = { clock: { now: Date.now() }, timers: fakeTimers() }
     const a = await startLocation(files, shared)
     const b = await startLocation(files, shared)
-    await a.request('ses_1')
+    await a.completedRequest('ses_1')
     const manager = managerOf(files)!
     await a.dispose()
     expect(managerOf(files)).toBe(manager)
     // A disposed location's requests are no longer captured for warming.
-    await a.request('ses_late')
+    await a.completedRequest('ses_late')
     expect(manager.status().tracked).toBe(1)
     shared.clock.now += 4 * MINUTE
     await manager.tick()

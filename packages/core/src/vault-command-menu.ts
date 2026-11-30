@@ -1,10 +1,12 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import {
   DEFAULT_ROUTE_PREFIX,
+  readVaultRoster,
   type VaultRosterRow,
 } from '@cortexkit/common-auth/claustrum'
 import {
   type ActionDefinition,
+  type BuiltinSettingsPort,
   CommandError,
   type CommandInvocation,
   type CommandMenu,
@@ -49,6 +51,7 @@ const selectionChanged = {
   code: 'changed',
   text: 'That selection changed. Choose again from the refreshed menu.',
 }
+const vaultFloorAction = /^row:floors:[\w-]+$/
 
 function vaultRowEpoch(row: VaultRosterRow, authority: string): number {
   // Use a keyed number because common-auth's row generation is numeric, and
@@ -65,6 +68,32 @@ function vaultRowEpoch(row: VaultRosterRow, authority: string): number {
     )
     .digest()
     .readUIntBE(0, 6)
+}
+
+function vaultFloorSettings(
+  settings: BuiltinSettingsPort,
+  vault: MenuVault,
+  shown: VaultRosterRow,
+  authority: string,
+): BuiltinSettingsPort {
+  const { routeId } = shown
+  const expectedEpoch = vaultRowEpoch(shown, authority)
+  return {
+    read: () => settings.read(),
+    update: (mutator) =>
+      settings.update(async (draft) => {
+        const next = await mutator(draft)
+        const currentAuthority = await vault.authority()
+        const row = (await readVaultRoster(vault.paths.rosterPath))?.rows.find(
+          (row) => row.routeId === routeId,
+        )
+        // The separate settings write leaves a small window: a re-added row
+        // with the same route could still receive the floor chosen for it.
+        if (!row || vaultRowEpoch(row, currentAuthority) !== expectedEpoch)
+          throw new CommandError(selectionChanged.code, selectionChanged.text)
+        return next
+      }),
+  }
 }
 
 /**
@@ -255,7 +284,7 @@ export function createVaultCommandMenu(
   } = {},
 ): CommandMenu {
   const localMenu = createCommandMenu(options)
-  const projection = (mainId: string | null) =>
+  const projection = (mainId: string | null, settings = options.settings) =>
     createCommandMenu({
       command: options.command,
       title: options.title,
@@ -263,7 +292,7 @@ export function createVaultCommandMenu(
       accounts: options.accounts,
       quota: options.quota,
       limits: options.limits,
-      ...(options.settings ? { settings: options.settings } : {}),
+      ...(settings ? { settings } : {}),
       routing: {
         ...options.routing,
         formerMainId: mainId ?? '',
@@ -382,6 +411,18 @@ export function createVaultCommandMenu(
     }
     const items = section.items.map((item: MenuItem) => {
       const remote = vaultById.get(item.id)
+      const floorSource =
+        remote && slot === 'limits' && options.settings
+          ? projection(
+              mainId,
+              vaultFloorSettings(
+                options.settings,
+                vault,
+                remote,
+                view.authority,
+              ),
+            )
+          : source
       const detail =
         remote && slot === 'accounts'
           ? `Vault · ${remote.credentialType === 'oauth' ? 'login' : 'API key'} · ${remote.state} · ${remote.enabled ? 'enabled' : 'declined'}`
@@ -404,7 +445,12 @@ export function createVaultCommandMenu(
           remote && slot !== 'limits'
             ? []
             : item.actions.map((action) =>
-                forwardAction(source, slot, action, item.id),
+                forwardAction(
+                  vaultFloorAction.test(action.id) ? floorSource : source,
+                  slot,
+                  action,
+                  item.id,
+                ),
               ),
       }
     })
@@ -521,7 +567,7 @@ export function createVaultCommandMenu(
         request.command === options.command &&
         request.sectionId === 'limits' &&
         request.itemId?.startsWith(DEFAULT_ROUTE_PREFIX) &&
-        /^row:floors:[\w-]+$/.test(request.actionId)
+        vaultFloorAction.test(request.actionId)
       if (
         menu === connectedMenu &&
         (request.sectionId === 'accounts' ||

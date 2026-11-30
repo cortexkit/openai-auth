@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -10,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   drainVaultQuota,
+  readVaultRoster,
   type VaultRosterRow,
 } from '@cortexkit/common-auth/claustrum'
 import type {
@@ -22,11 +24,15 @@ import {
   projectQuota,
   type QuotaMap,
 } from '@cortexkit/common-auth/quota'
+import { openSettings } from '@cortexkit/common-auth/settings'
 import {
   loadAccounts,
   OpenAiVault,
   QuotaManager,
 } from '@cortexkit/openai-auth-core/internal'
+import { openaiSettings } from '@cortexkit/openai-auth-core/settings-definition'
+import { createBuiltinSettingsPort } from '@cortexkit/openai-auth-core/settings-port'
+import { createSettingsSnapshot } from '@cortexkit/openai-auth-core/settings-snapshot'
 import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import {
   startMockDaemon,
@@ -102,6 +108,7 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
 function vault(connected = true): OpenAiVault {
   return {
+    paths: { rosterPath: join(dir, 'vault-roster.json') },
     authority: async () => (connected ? 'vault' : 'local'),
     status: async () => ({
       host: 'opencode',
@@ -720,6 +727,75 @@ describe('vault command menu', () => {
       [files.configFile, files.stateFile].map((file) => readFileSync(file)),
     ).toEqual(before)
   })
+  test('shared vault floor edit refuses a row re-added before the settings write', async () => {
+    const file = join(dir, 'settings.jsonc')
+    const before = '{"killswitch_account_floors":[]}\n'
+    writeFileSync(file, before)
+    const host = 'opencode'
+    const log = { warn() {}, info() {} }
+    const handle = openSettings(openaiSettings, {
+      file,
+      log,
+      separateInstall: false,
+      createMissing: true,
+    })
+    const snapshot = await createSettingsSnapshot({ handle, file, host })
+    const remote = vault()
+    const original = roster[0]!
+    const itemId = original.routeId
+    const rosterPath = remote.paths.rosterPath
+    const publishRoster = () => {
+      const staged = `${rosterPath}.new`
+      writeFileSync(staged, JSON.stringify(remote.snapshot()), { mode: 0o600 })
+      renameSync(staged, rosterPath)
+    }
+    publishRoster()
+    expect((await readVaultRoster(rosterPath))?.rows[0]?.addedAt).toBe(1)
+    // Another process can replace the roster before this menu's view refreshes.
+    const shownStatus = { ...(await remote.status()), accounts: [...roster] }
+    remote.status = async () => shownStatus
+    const port = createBuiltinSettingsPort({ file, host, snapshot, log })
+    const settings: typeof port = {
+      ...port,
+      update: async (...args) => {
+        // A change inside the writer's own update is outside the pre-write check.
+        roster.shift()
+        roster.unshift({ ...original, addedAt: original.addedAt + 1 })
+        publishRoster()
+        return port.update(...args)
+      },
+    }
+    try {
+      const command = createControlPlaneMenu({
+        ...context(),
+        vault: remote,
+        settings,
+      })
+      const { menu } = await command.open('ses_1')
+      const actionId = menuAction(menu, 'limits', 'Set floors', itemId).id
+      const result = await command.apply({
+        sectionId: 'limits',
+        itemId,
+        actionId,
+        values: { primary: 25, secondary: 10 },
+      })
+      expect(roster[0]).toMatchObject({ routeId: itemId, addedAt: 2 })
+      expect({
+        ok: result.ok,
+        code: result.code,
+        text: result.text,
+        sharedSettings: readFileSync(file, 'utf8'),
+      }).toEqual({
+        ok: false,
+        code: 'changed',
+        text: 'That selection changed. Choose again from the refreshed menu.',
+        sharedSettings: before,
+      })
+    } finally {
+      snapshot.dispose()
+    }
+  })
+
   test('vault mode hides local-writing dialog actions and disconnect restores them unchanged', async () => {
     const ctx = context()
     const command = createOpenCodeMenu(ctx)

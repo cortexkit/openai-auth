@@ -67,6 +67,8 @@ export {
 export interface OpenAICacheKeepMeta {
   /** Captured request headers; only cache identity and Lite can be replayed. */
   replayHeaders: Record<string, string>
+  /** The model in the captured body, if the request shaper already read it. */
+  modelHint?: string
   /** The ChatGPT account header sent by the captured request, if any. */
   chatgptAccountId?: string
   /** Identity from the sent bearer when the host did not send an account header. */
@@ -139,8 +141,10 @@ const THIRTY_MIN_CACHE_SUBAGENT_MAX_IDLE_MS =
 export function openaiCacheKeepProfile(input: {
   bodyText: string
   isSubagent: boolean
+  meta?: Pick<OpenAICacheKeepMeta, 'modelHint'>
 }): CacheKeepProfile | undefined {
-  if (!is30MinCacheSupportedModel(input.bodyText)) return undefined
+  if (!is30MinCacheSupportedModel(input.bodyText, input.meta?.modelHint))
+    return undefined
   if (!input.isSubagent) return { ttlMs: THIRTY_MIN_CACHE_TTL_MS }
   return {
     ttlMs: THIRTY_MIN_CACHE_TTL_MS,
@@ -468,6 +472,13 @@ export function createOpenAICacheKeepAdapter(
     buildBody: (target) => buildKeepwarmBody(target.bodyText),
 
     async send({ target, body, signal }) {
+      const url = target.meta.url ?? options.codexResponsesUrl
+      const endpoint = new URL(url)
+      if (endpoint.username || endpoint.password) {
+        const reason = 'the replay URL contains credentials'
+        dropTarget?.(target.sessionKey, reason)
+        throw new Error(reason)
+      }
       let physicalAttempt = 0
       // `vaultAttempt` is the vault's receipt when the vault sends (it calls
       // this with the served token and the receipt); a local send passes the
@@ -553,10 +564,7 @@ export function createOpenAICacheKeepAdapter(
             headerKeys: [...new Headers(request.headers).keys()],
             hasChatGptAccountId: headerIdentity !== undefined,
           })
-          const received = await options.fetchImpl(
-            target.meta.url ?? options.codexResponsesUrl,
-            request,
-          )
+          const received = await options.fetchImpl(url, request)
           const response = billing ? billing.response(received) : received
           if (vaultAttempt && target.accountId)
             options.vault?.reportUsage(
