@@ -1315,7 +1315,8 @@ describe('vault cachekeep', () => {
       ),
     ).toEqual(calls)
     running.outage = undefined
-    // A list answer ends the cooldown, even without a fresh receipt yet.
+    // Any vault answer, here a refreshed account list, ends the 30 s rest
+    // after a failed outage attempt, even before a fresh receipt is served.
     await vault.refresh()
     expect(await vault.authorize(routeId)).toMatchObject({ recordVersion: 7 })
     expect(running.reports).toEqual([])
