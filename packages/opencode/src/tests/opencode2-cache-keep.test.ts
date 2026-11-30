@@ -1378,6 +1378,29 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     expect(request.bodyText).toBe(bodyText)
   })
 
+  test('replay applies the runtime Request rule to a URL with credentials', () => {
+    const state = new CodexHttpState({ now: () => START, uuid: randomUUID })
+    state.get('ses_ws')
+    state.advanceFrame('ses_ws', { type: 'response.create', input: [] })
+    const socketURL = 'wss://user:pass@codex.test/backend-api/codex/responses'
+    let expected: string | undefined
+    try {
+      expected = new Request(
+        'https://user:pass@codex.test/backend-api/codex/responses',
+        { method: 'POST' },
+      ).url
+    } catch {}
+    const replay = () =>
+      prepareCodexReplayCapture(
+        { sessionID: 'ses_ws', responseID: 'r1', bodyText: '{}' },
+        socketURL,
+        new Headers(),
+        state,
+      )
+    if (expected === undefined) expect(replay).toThrow(TypeError)
+    else expect(replay()!.url).toBe(expected)
+  })
+
   test('two HTTP warms preserve the WebSocket turn, history and next tool-output input', async () => {
     const files = keepWarmPool()
     const shared = { clock: { now: START }, timers: fakeTimers() }
