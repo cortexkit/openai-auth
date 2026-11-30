@@ -1827,6 +1827,17 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
   }
 })
 
+// Byte baselines recorded on v1.23.7's product code: compare the captured and
+// warmed bytes against the committed fixture instead of a snapshot file, so
+// the tests also pass on read-only checkouts where Bun cannot open a
+// snapshot file for writing.
+const keepWarmByteBaseline = JSON.parse(
+  readFileSync(
+    new URL('./fixtures/opencode2-cache-keep.json', import.meta.url),
+    'utf8',
+  ),
+) as Record<string, unknown>
+
 test('GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseline', async () => {
   const results = []
   const sessionID = 'ses_child'
@@ -1912,7 +1923,11 @@ test('GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseline'
       track.mockRestore()
     }
   }
-  expect(results).toMatchSnapshot()
+  expect<unknown>(results).toEqual(
+    keepWarmByteBaseline[
+      'GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseline'
+    ],
+  )
 })
 
 test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', async () => {
@@ -2040,7 +2055,11 @@ test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', as
       openai.dispose()
     }
   }
-  expect(results).toMatchSnapshot()
+  expect<unknown>(results).toEqual(
+    keepWarmByteBaseline[
+      'replaced, Lite, and oversized HTTP keep-warm bytes match the baseline'
+    ],
+  )
 })
 
 function keepWarmPool() {
