@@ -418,10 +418,14 @@ export function prepareCodexReplayCapture(
   const endpoint = new URL(url)
   if (endpoint.protocol === 'wss:') endpoint.protocol = 'https:'
   if (endpoint.protocol === 'ws:') endpoint.protocol = 'http:'
-  if (endpoint.username || endpoint.password)
-    throw new TypeError('WebSocket replay URL contains credentials')
+  // A URL with credentials keeps the runtime's own Request rule: Bun accepts
+  // it, other runtimes refuse it. A URL without credentials needs no Request.
+  const replayURL =
+    endpoint.username || endpoint.password
+      ? new Request(endpoint, { method: 'POST' }).url
+      : endpoint.href
   return {
-    url: endpoint.href,
+    url: replayURL,
     headers,
     bodyText: capture.bodyText,
     ...(capture.modelHint !== undefined
