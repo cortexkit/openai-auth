@@ -130,6 +130,7 @@ import {
 import { acquireCodexSessions } from './codex-sessions'
 import {
   CodexHttpState,
+  observePreparedCodexFrame,
   prepareCodexReplayCapture,
   takePreparedCacheKeepBody,
 } from './codex-wire'
@@ -138,6 +139,7 @@ import {
   acquireFrameMirror,
   type FrameMirror,
   type FrameMirrorCapture,
+  type PreparedMirrorFrame,
 } from './frame-mirror'
 import { opencode1HostSlot } from './host-slot'
 import {
@@ -356,6 +358,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   type HookObservation = {
     attempt?: Attempt<A>
     preparedBody?: CacheKeepBody
+    preparedFrame?: PreparedMirrorFrame
     signal?: AbortSignal
     transportSelection: boolean
   }
@@ -421,14 +424,6 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
     for (const key of sockets.keys())
       if (key.startsWith(`${sessionID}:`)) sockets.delete(key)
   }
-  const recordPrimaryWebSocketFrame = (
-    sent: SessionHooks['experimental.ws.send'],
-  ) => {
-    // The mirror carries this send's identity through to the completed body.
-    mirror?.send(sent.sessionID, sent.frame, () =>
-      onPrimarySend?.(sent.sessionID, 'ws'),
-    )
-  }
   const context: OpenCode2HookContext = {
     session: {
       hook: (name, callback, options) =>
@@ -449,6 +444,14 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               name === 'experimental.ws.handshake'
                 ? (draft as SessionHooks['experimental.ws.handshake'])
                 : undefined
+            const sent =
+              name === 'experimental.ws.send'
+                ? (draft as SessionHooks['experimental.ws.send'])
+                : undefined
+            const observeFrame =
+              mirror &&
+              sent?.kind === 'primary' &&
+              sockets.has(`${sent.sessionID}:${sent.kind}`)
             const prepared = request
               ? request.request.headers
               : handshake
@@ -467,9 +470,17 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
             if (handshake)
               sockets.delete(`${handshake.sessionID}:${handshake.kind}`)
             let preparedBody: CacheKeepBody | undefined
+            let preparedFrame: PreparedMirrorFrame | undefined
             try {
-              await observing.run(observation, () => callback(draft))
+              const rewrite = () => callback(draft)
+              await observing.run(
+                observation,
+                observeFrame
+                  ? () => observePreparedCodexFrame(observation, rewrite)
+                  : rewrite,
+              )
               preparedBody = observation.preparedBody
+              preparedFrame = observation.preparedFrame
             } catch (error) {
               // Preserve cancellation without exposing a custom abort reason.
               if (owned && signal?.aborted && error === signal.reason)
@@ -482,6 +493,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               throw error
             } finally {
               delete observation.preparedBody
+              if (observeFrame) delete observation.preparedFrame
             }
             if (request && owned && observation.attempt) {
               // accountHeaders runs after the HTTP rewrite and restores the host
@@ -523,12 +535,16 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                 handshake.sessionID,
               ).threadID
             }
-            if (name === 'experimental.ws.send') {
-              const sent = draft as SessionHooks['experimental.ws.send']
+            if (sent) {
               const socket = sockets.get(`${sent.sessionID}:${sent.kind}`)
               if (socket) socket.pending = true
               if (socket && sent.kind === 'primary')
-                recordPrimaryWebSocketFrame(sent)
+                mirror?.send(
+                  sent.sessionID,
+                  sent.frame,
+                  () => onPrimarySend?.(sent.sessionID, 'ws'),
+                  preparedFrame,
+                )
               if (socket) await dumps.frame(sent.frame, socket.attempt)
             }
             if (request || handshake) {

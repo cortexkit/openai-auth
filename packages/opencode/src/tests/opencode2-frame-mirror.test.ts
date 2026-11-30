@@ -440,6 +440,55 @@ describe('OpenCode 2 frame mirror', () => {
     expect(tracked).toEqual([])
   })
 
+  test('keeps multi-item full and chained sends at the exact byte cap', () => {
+    const fields = { model: 'gpt-5.5' }
+    const head = { responseID: 'r雪"', input: [user('first')] }
+    const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+    const cap = CACHE_KEEP_CAPS.maxBytes
+    for (const [chained, extra] of [
+      [false, -16],
+      [false, 0],
+      [false, 1],
+      [true, 0],
+    ] as const) {
+      const input = [user('雪🙂'), user('quote " and newline\n'), user('')]
+      const overhead = size({
+        fields,
+        ...(chained ? { head } : {}),
+        pending: { input, output: [] },
+      })
+      input[2] = user('x'.repeat(cap + extra - overhead))
+      const frame = chained
+        ? delta(head.responseID, input, fields)
+        : full(input, fields)
+      const replayInput = chained ? [...head.input, ...input] : input
+      const replayText =
+        chained || extra < 0
+          ? JSON.stringify({ ...fields, input: replayInput, stream: true })
+          : undefined
+      const legacy = new FrameMirror(true)
+      const prepared = new FrameMirror(true)
+      for (const mirror of [legacy, prepared]) {
+        if (chained) {
+          mirror.send('ses', full(head.input, fields))
+          complete(mirror, 'ses', head.responseID)
+        }
+        if (mirror === prepared) {
+          Reflect.apply(mirror.send, mirror, [
+            'ses',
+            frame,
+            undefined,
+            { text: frame, body: JSON.parse(frame) },
+          ])
+        } else mirror.send('ses', frame)
+        expect(mirror.status().bytes).toBe(extra > 0 ? 0 : cap + extra)
+        expect(mirror.status().sessions).toHaveLength(extra > 0 ? 0 : 1)
+        complete(mirror, 'ses', 'r2')
+        expect(mirror.replay('ses') === replayText).toBe(true)
+      }
+    }
+  })
+
   test('per-session byte cap drops oversized full frames, pending deltas and completed output', () => {
     const mirror = new FrameMirror(true)
     const huge = user('密'.repeat(Math.ceil(CACHE_KEEP_CAPS.maxBytes / 3)))
@@ -456,6 +505,108 @@ describe('OpenCode 2 frame mirror', () => {
     complete(mirror, 'ses', 'r2', [huge])
     expect(mirror.status().sessions.map((s) => s.sessionID)).toEqual(['safe'])
     expect(mirror.status().bytes).toBeLessThanOrEqual(CACHE_KEEP_CAPS.maxBytes)
+  })
+
+  test.each([false, true])(
+    'preserves UTF-8 sizing and replay at the send cap (chained: %s)',
+    (chained) => {
+      const legacy = new FrameMirror(true)
+      const prepared = new FrameMirror(true)
+      const send = (frame: string) => {
+        legacy.send('ses', frame)
+        prepared.send('ses', frame, undefined, {
+          text: frame,
+          body: JSON.parse(frame),
+        })
+      }
+      const fields = { model: 'gpt-5.5', instructions: 'nested "input":[雪]' }
+      const prefix = [user('start 🙂')]
+      const head = { responseID: 'r雪', input: prefix }
+      const escaped = '雪🙂\\"\n\ud800'
+      const bytes = Buffer.byteLength(
+        JSON.stringify({
+          fields,
+          ...(chained ? { head } : {}),
+          pending: { input: [user(escaped)], output: [] },
+        }),
+      )
+      for (const difference of [-1, 1]) {
+        if (chained) {
+          send(full(prefix, fields))
+          for (const mirror of [legacy, prepared])
+            complete(mirror, 'ses', head.responseID)
+        }
+        const input = [
+          user(
+            escaped + 'x'.repeat(CACHE_KEEP_CAPS.maxBytes - bytes + difference),
+          ),
+        ]
+        const frame = chained
+          ? delta(head.responseID, input, fields)
+          : full(input, fields)
+        send(frame)
+        expect(legacy.status().bytes).toBe(
+          difference < 0 ? CACHE_KEEP_CAPS.maxBytes + difference : 0,
+        )
+        expect(prepared.status()).toEqual(legacy.status())
+        const replayInput = chained ? [...prefix, ...input] : input
+        const completedBytes = Buffer.byteLength(
+          JSON.stringify({
+            fields,
+            head: { responseID: 'next', input: replayInput },
+          }),
+        )
+        const expected =
+          difference < 0 && completedBytes <= CACHE_KEEP_CAPS.maxBytes
+            ? JSON.stringify({ ...fields, input: replayInput, stream: true })
+            : undefined
+        for (const mirror of [legacy, prepared]) {
+          complete(mirror, 'ses', 'next')
+          expect(mirror.replay('ses') === expected).toBe(true)
+          mirror.forget('ses')
+        }
+      }
+    },
+  )
+
+  test('ignores a prepared body if a later rewrite changes the frame text', () => {
+    const mirror = new FrameMirror(true)
+    const before = full([user('before')])
+    const input = [user('after 雪\\"')]
+    mirror.send('ses', full(input), undefined, {
+      text: before,
+      body: JSON.parse(before),
+    })
+    complete(mirror, 'ses', 'r1')
+    expect(mirror.replay('ses')).toBe(
+      JSON.stringify({ model: 'gpt-5.5', input, stream: true }),
+    )
+  })
+
+  test('a legacy send can chain from a prepared frame with omitted tool fields', () => {
+    const mirror = new FrameMirror(true)
+    const prefix = [user('first')]
+    const body = {
+      type: 'response.create',
+      model: 'gpt-5.5',
+      input: prefix,
+      tools: [{ type: 'function', name: 'read', description: undefined }],
+    }
+    const tools = [{ type: 'function', name: 'read' }]
+    const frame = JSON.stringify(body)
+    mirror.send('ses', frame, undefined, { text: frame, body })
+    complete(mirror, 'ses', 'r1')
+    const input = [user('next')]
+    mirror.send('ses', delta('r1', input, { tools }))
+    complete(mirror, 'ses', 'r2')
+    expect(mirror.replay('ses')).toBe(
+      JSON.stringify({
+        model: 'gpt-5.5',
+        tools,
+        input: [...prefix, ...input],
+        stream: true,
+      }),
+    )
   })
 
   test('total byte cap evicts the least recently used session including pending sends', () => {
