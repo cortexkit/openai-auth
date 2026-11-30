@@ -10,6 +10,10 @@ import {
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import type {
+  VaultRosterFile,
+  VaultRosterRow,
+} from '@cortexkit/common-auth/claustrum'
 import * as commandEngine from '@cortexkit/common-auth/commands'
 import { lockPathFor } from '@cortexkit/common-auth/fs'
 import { openSettings } from '@cortexkit/common-auth/settings'
@@ -141,6 +145,30 @@ async function startup() {
 
 function pool(settings: PoolSettings = {}, vaultMode = false) {
   let saved = structuredClone(settings)
+  // A vault floor edit re-reads the roster file just before it writes and
+  // refuses unless the row it showed is still there unchanged, so the status
+  // row and the roster file row must describe the same account.
+  const rosterPath = join(folder, 'vault', 'vault-roster.json')
+  const row: VaultRosterRow = {
+    routeId: 'vault:alpha',
+    credentialId: 'chatgpt:openai:alpha',
+    credentialType: 'oauth',
+    accountIdentity: 'chatgpt-alpha',
+    state: 'ready',
+    label: 'alpha',
+    enabled: true,
+    addedAt: 1,
+  }
+  if (vaultMode) {
+    const roster: VaultRosterFile = {
+      version: 1,
+      complete: true,
+      rows: [row],
+      declined: [],
+    }
+    mkdirSync(dirname(rosterPath), { recursive: true })
+    writeFileSync(rosterPath, JSON.stringify(roster), { mode: 0o600 })
+  }
   const store = {
     read: async () => ({
       status: 'ready',
@@ -167,21 +195,13 @@ function pool(settings: PoolSettings = {}, vaultMode = false) {
     mainQuota: () => undefined,
     vault: {
       name: 'pi-test',
+      paths: { rosterPath },
       authority,
       refresh: async () => ({ ok: true }),
       snapshot: () => ({}),
       status: async () => ({
         discovered: true,
-        accounts: vaultMode
-          ? [
-              {
-                routeId: 'vault:alpha',
-                enabled: true,
-                state: 'ready',
-                credentialType: 'oauth',
-              },
-            ]
-          : [],
+        accounts: vaultMode ? [structuredClone(row)] : [],
       }),
       identities: () => new Set(),
       routes: () => (vaultMode ? [{ id: 'vault:alpha' }] : []),
