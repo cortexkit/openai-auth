@@ -45,6 +45,7 @@ type Input = {
   /** OC1's built entry or OC2's packed package export, resolved by the wrapper. */
   plugin: string
   wrapperRoot: string
+  prepareConfig?: (configDir: string) => void
   vault?: boolean
   delayedRoster?: boolean
   transport?: 'http' | 'websocket'
@@ -203,6 +204,8 @@ export async function runLimitAcceptance(input: Input) {
     'TMPDIR',
   ] as const)
     mkdirSync(env[key], { recursive: true })
+  const configDir = join(env.XDG_CONFIG_HOME, 'opencode')
+  input.prepareConfig?.(configDir)
   writeFileSync(env.OPENAI_AUTH_E2E_CLOCK, String(POLICY_NOW))
   const now = () => Number(readFileSync(env.OPENAI_AUTH_E2E_CLOCK, 'utf8'))
   const mock = startMockCodex(
@@ -222,7 +225,6 @@ export async function runLimitAcceptance(input: Input) {
     },
   )
   env.OPENAI_AUTH_E2E_MOCK_URL = mock.url
-  const configDir = join(env.XDG_CONFIG_HOME, 'opencode')
   const runtimeDir = runtimeStateDir(env.XDG_STATE_HOME, configDir)
   mkdirSync(runtimeDir, { recursive: true })
   // Seed the old location so the real runtime-layout migration, not the

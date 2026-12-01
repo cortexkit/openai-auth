@@ -15,6 +15,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -66,6 +67,7 @@ const BUILT_PLUGIN = resolve(import.meta.dir, '..', '..', 'dist', 'index.js')
 
 let scratch = ''
 let binary = ''
+let configDependencyCache = ''
 
 function freePort(): Promise<number> {
   return new Promise((done, fail) => {
@@ -108,6 +110,15 @@ function isolatedEnv(root: string) {
     OPENCODE_OPENAI_AUTH_LOG_FILE: join(root, 'openai-auth.log'),
     OPENCODE_OPENAI_AUTH_LOG_LEVEL: 'debug',
   }
+}
+
+// OpenCode 1 waits for its config-dependency install before loading any plugin.
+// A cold install takes minutes; these tests exercise the plugin, not the installer.
+function preseedConfigDependencies(configDir: string) {
+  cpSync(configDependencyCache, configDir, {
+    recursive: true,
+    verbatimSymlinks: true,
+  })
 }
 
 /**
@@ -258,9 +269,10 @@ async function runScenario(
   const project = join(root, 'project')
   mkdirSync(project, { recursive: true })
   spawnSync('git', ['init', '-q'], { cwd: project })
-  const mock: MockCodex = startMockCodex([])
   const env = isolatedEnv(root)
   const configDir = join(env.XDG_CONFIG_HOME, 'opencode')
+  preseedConfigDependencies(configDir)
+  const mock: MockCodex = startMockCodex([])
   const dataDir = join(env.XDG_DATA_HOME, 'opencode')
   const configFile = join(configDir, 'openai-auth.json')
   // The plugin keeps its runtime files in the state home once it has moved
@@ -599,7 +611,7 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 1 (real host)', () => {
   const acceptance = (
     options: Omit<
       Parameters<typeof runLimitAcceptance>[0],
-      'host' | 'binary' | 'plugin' | 'wrapperRoot'
+      'host' | 'binary' | 'plugin' | 'wrapperRoot' | 'prepareConfig'
     >,
   ) =>
     runLimitAcceptance({
@@ -607,6 +619,7 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 1 (real host)', () => {
       binary,
       plugin: pathToFileURL(BUILT_PLUGIN).href,
       wrapperRoot: scratch,
+      prepareConfig: preseedConfigDependencies,
       ...options,
     })
   const checkAcceptance = (
@@ -823,6 +836,27 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 1 (real host)', () => {
     if (version !== OPENCODE1_VERSION)
       throw new Error(
         `expected opencode ${OPENCODE1_VERSION}, found "${version}" at ${binary}`,
+      )
+    configDependencyCache = join(scratch, 'config-dependencies')
+    mkdirSync(configDependencyCache)
+    const dependency = `@opencode-ai/plugin@${version}`
+    const install = spawnSync(
+      'npm',
+      ['install', '--ignore-scripts', '--save-exact', dependency],
+      {
+        cwd: configDependencyCache,
+        env: isolatedEnv(scratch),
+        encoding: 'utf8',
+        shell: process.platform === 'win32',
+      },
+    )
+    if (install.status !== 0 || install.error)
+      throw new Error(
+        `could not preseed OpenCode 1 config dependencies (${dependency}): ${
+          install.error?.message ||
+          install.stderr?.trim() ||
+          `npm exited with ${install.signal ?? install.status}`
+        }`,
       )
   }, 300_000)
 
