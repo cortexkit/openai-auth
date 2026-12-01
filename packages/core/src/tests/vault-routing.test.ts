@@ -107,6 +107,141 @@ test.each([undefined, 'route-b'])(
   },
 )
 
+const selectionRefusal = {
+  refused: {
+    code: 'account_selection_refused',
+    routing_code: 'account_selection_unavailable',
+    retry_after_secs: 2,
+  },
+}
+
+function selectionAnswers(answers: readonly unknown[]) {
+  const asks: Record<string, unknown>[] = []
+  Reflect.set(globalThis, key, () => ({
+    accountFor: async (request: Record<string, unknown>) => {
+      asks.push(request)
+      return answers[asks.length - 1]
+    },
+  }))
+  const reasons: string[] = []
+  const capacityWait = {
+    sleep: async (
+      _ms: number,
+      _signal: AbortSignal | undefined,
+      details: { reason: string },
+    ) => {
+      reasons.push(details.reason)
+    },
+  }
+  return { asks, reasons, capacityWait }
+}
+
+test.each([
+  ['a placement that waits for selection', true, true],
+  ['a placement for a run that holds an account', false, false],
+] as const)(
+  'waits_for_selection is sent only on %s',
+  async (_case, waitsForSelection, sent) => {
+    const { asks, capacityWait } = selectionAnswers([
+      { account_id: 'account-b' },
+    ])
+    expect(
+      await chooseVaultRouting({ ...input(), capacityWait, waitsForSelection }),
+    ).toBe('route-b')
+    expect(asks).toHaveLength(1)
+    if (sent) expect(asks[0]).toHaveProperty('waits_for_selection', true)
+    else expect(asks[0]).not.toHaveProperty('waits_for_selection')
+  },
+)
+
+test('a continue never waits for selection', async () => {
+  const { asks, capacityWait } = selectionAnswers([{ account_id: 'account-b' }])
+  expect(
+    await chooseVaultRouting({
+      ...input(),
+      fresh: false,
+      capacityWait,
+      waitsForSelection: true,
+      continuation: {
+        previousId: 'route-a',
+        exhausted: {
+          accountId: 'account-a',
+          credentialId: 'credential-a',
+          limitWindow: 'five_hour',
+          observedAtMs: Date.now(),
+        },
+      },
+    }),
+  ).toBe('route-b')
+  expect(asks).toEqual([
+    expect.objectContaining({
+      mode: 'continue',
+      request_id: expect.any(String),
+    }),
+  ])
+  expect(asks[0]).not.toHaveProperty('waits_for_selection')
+})
+
+test('a selection wait sends on the account routing then selects', async () => {
+  const { asks, reasons, capacityWait } = selectionAnswers([
+    selectionRefusal,
+    selectionRefusal,
+    { account_id: 'account-b' },
+  ])
+  expect(
+    await chooseVaultRouting({
+      ...input(),
+      capacityWait,
+      waitsForSelection: true,
+    }),
+  ).toBe('route-b')
+  expect(reasons).toEqual(['selection', 'selection'])
+  expect(asks).toHaveLength(3)
+  for (const ask of asks) expect(ask).toEqual(asks[0]!)
+})
+
+test('silence after a selection wait is a refusal; silence from the start is not', async () => {
+  const waited = selectionAnswers([selectionRefusal, undefined])
+  expect(
+    await chooseVaultRouting({
+      ...input(),
+      capacityWait: waited.capacityWait,
+      waitsForSelection: true,
+    }),
+  ).toEqual({ refused: { code: 'account_selection_refused' } })
+  expect(waited.reasons).toEqual(['selection'])
+
+  const silent = selectionAnswers([undefined])
+  expect(
+    await chooseVaultRouting({
+      ...input(),
+      capacityWait: silent.capacityWait,
+      waitsForSelection: true,
+    }),
+  ).toBeUndefined()
+  expect(silent.reasons).toEqual([])
+})
+
+test('aborting a selection wait rejects without another ask', async () => {
+  const { asks } = selectionAnswers([selectionRefusal, { account_id: 'a' }])
+  const controller = new AbortController()
+  const reason = new Error('stopped by the user')
+  const outcome = chooseVaultRouting({
+    ...input(),
+    signal: controller.signal,
+    waitsForSelection: true,
+    capacityWait: {
+      sleep: (_ms, signal) =>
+        new Promise<void>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason))
+          controller.abort(reason)
+        }),
+    },
+  })
+  await expect(outcome).rejects.toBe(reason)
+  expect(asks).toHaveLength(1)
+})
+
 test('wait reporting skips absent accessors and waits planned below two seconds', () => {
   Reflect.deleteProperty(globalThis, key)
   const uuid = spyOn(crypto, 'randomUUID')

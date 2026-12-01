@@ -12,7 +12,10 @@ import {
   VAULT_ROUTING_REFUSAL_MESSAGE,
 } from '@cortexkit/openai-auth-core/internal'
 import type { OpenCodeLimitSource } from '../core/limit-source'
-import type { OpenAIAttemptData } from '../v2/adapter'
+import {
+  type OpenAIAttemptData,
+  SELECTION_WAIT_ENDED_MESSAGE,
+} from '../v2/adapter'
 import { SessionAccounts } from '../v2/session-accounts'
 import { installPoolHooks } from '../v2/setup'
 import { fakeOpenCode2Host, scope } from './fixtures/opencode2-host'
@@ -371,19 +374,11 @@ test.each(['primary', 'title', 'compaction', 'generate'] as const)(
       }
       expect(first.candidates.accounts).toHaveLength(2)
       expect(first).not.toHaveProperty('mode')
-      expect(placementId(env.accountFor.mock.calls[1]?.[0])).not.toBe(
-        placementId(first),
-      )
-      expect(env.accountFor.mock.calls[1]?.[0]).toEqual({
-        ...first,
-        request_id: expect.any(String),
-        candidates: {
-          view_digest: expect.any(String),
-          accounts: [
-            { account_id: 'account-b', credential_id: 'credential-b' },
-          ],
-        },
-      })
+      expect(first).toHaveProperty('waits_for_selection', true)
+      // A selection wait asks the same question again: same request id and
+      // the candidates offered first. The pick is checked against the
+      // current floors before it is used.
+      expect(env.accountFor.mock.calls[1]?.[0]).toEqual(first)
       expect(env.openai.activeAccount(env.request.sessionID)).toBe(
         kind === 'primary' ? 'vault:b' : undefined,
       )
@@ -393,11 +388,36 @@ test.each(['primary', 'title', 'compaction', 'generate'] as const)(
   },
 )
 
-test('a second short first placement refusal stops without another wait', async () => {
+test("repeated selection refusals keep waiting, then send on routing's account", async () => {
   const env = await placementRequest([
     shortPlacementRefusal,
     shortPlacementRefusal,
+    shortPlacementRefusal,
+    { account_id: 'account-b' },
   ])
+  try {
+    const sent = env.send()
+    for (const index of [0, 1, 2]) {
+      const wait = await env.nthWaitBeforeSend(index, sent)
+      expect(wait.delay).toBe(3000)
+      expect(env.accountFor).toHaveBeenCalledTimes(index + 1)
+      expect(env.providerFetch).not.toHaveBeenCalled()
+      expect(env.authorized).toEqual([])
+      wait.wake()
+    }
+    expect(await sent).toBe('Bearer vault:b-token')
+    expect(env.accountFor).toHaveBeenCalledTimes(4)
+    expect(env.authorized).toEqual(['vault:b'])
+    const asks = accountAsks(env)
+    expect(asks[0]).toHaveProperty('waits_for_selection', true)
+    for (const ask of asks) expect(ask).toEqual(asks[0])
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('silence after a selection wait refuses instead of using the local vault choice', async () => {
+  const env = await placementRequest([shortPlacementRefusal, undefined])
   try {
     const sent = env.send()
     const wait = await env.waitBeforeSend(sent)
@@ -406,6 +426,37 @@ test('a second short first placement refusal stops without another wait', async 
     expect(env.accountFor).toHaveBeenCalledTimes(2)
     expect(env.providerFetch).not.toHaveBeenCalled()
     expect(env.authorized).toEqual([])
+    expect(env.openai.activeAccount(env.request.sessionID)).toBeUndefined()
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('silence from the start still uses the local vault choice', async () => {
+  const env = await placementRequest([undefined])
+  env.routes.pop()
+  try {
+    expect(await env.send()).toBe('Bearer vault:a-token')
+    expect(env.accountFor).toHaveBeenCalledTimes(1)
+    expect(accountAsks(env)[0]).toHaveProperty('waits_for_selection', true)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('a turn that holds an account asks without waiting for selection and keeps it on silence', async () => {
+  const env = await placementRequest([{ account_id: 'account-b' }, undefined])
+  const { sessionID } = env.request
+  try {
+    env.openai.beginTurn(sessionID)
+    expect(await env.send()).toBe('Bearer vault:b-token')
+    env.openai.beginTurn(sessionID)
+    expect(await env.send()).toBe('Bearer vault:b-token')
+    const asks = accountAsks(env)
+    expect(asks).toHaveLength(2)
+    expect(asks[0]).toHaveProperty('waits_for_selection', true)
+    expect(asks[1]).not.toHaveProperty('waits_for_selection')
+    expect(asks[1]).toHaveProperty('warm_credential', 'credential-b')
   } finally {
     await env.dispose()
   }
@@ -440,7 +491,8 @@ test('losing all vault routes during a placement wait keeps the local no-account
       kind: 'no-account',
       message: VAULT_MODE_REFUSALS['vault-unreachable'],
     })
-    expect(env.accountFor).toHaveBeenCalledTimes(1)
+    // The selection wait asks once more with the routes it offered first.
+    expect(env.accountFor).toHaveBeenCalledTimes(2)
     expect(env.providerFetch).not.toHaveBeenCalled()
     expect(env.authorized).toEqual([])
   } finally {
@@ -734,7 +786,7 @@ test('installer disposal ends a pending capacity wait without aborting the host 
   }
 })
 
-function capacityClock(start: number) {
+function capacityClock(start: number, shortestVirtualDelayMs = 60_000) {
   let now = start
   const realSetTimeout = globalThis.setTimeout
   const realClearTimeout = globalThis.clearTimeout
@@ -747,7 +799,7 @@ function capacityClock(start: number) {
     delay?: number,
     ...args: unknown[]
   ) => {
-    if (delay === undefined || delay < 60_000)
+    if (delay === undefined || delay < shortestVirtualDelayMs)
       return realSetTimeout(run, delay, ...args)
     const timer = realSetTimeout(() => {}, delay)
     realClearTimeout(timer)
@@ -906,6 +958,94 @@ test.each([
   },
 )
 
+test.each([
+  ['a selection wait', SELECTION_WAIT_ENDED_MESSAGE],
+  ['a capacity wait', VAULT_ROUTING_REFUSAL_MESSAGE],
+] as const)(
+  'the ten-minute WebSocket cap ending %s',
+  async (scenario, message) => {
+    const start = Date.now()
+    // Routing's 30-second retries run on the virtual clock; the bridge's
+    // own 1.5-second answer deadline stays on real time.
+    const clock = capacityClock(start, 10_000)
+    const selection = scenario === 'a selection wait'
+    const accountFor = mock(async (_ask: unknown) =>
+      selection
+        ? {
+            refused: {
+              code: 'account_selection_refused',
+              routing_code: 'account_selection_unavailable',
+              retry_after_secs: 30,
+            },
+          }
+        : {
+            refused: {
+              code: 'concurrency_full',
+              resets_at_ms: clock.now() + 30_000,
+            },
+          },
+    )
+    const starts = () =>
+      report.mock.calls.filter(
+        ([payload]) => payload.kind === 'wait' && payload.phase === 'start',
+      ).length
+    const report = mock((_payload: Record<string, unknown>) => {})
+    Reflect.set(globalThis, key, () => ({ accountFor, report }))
+    const env = fixture(true, 'sticky-balanced', clock.now)
+    const host = fakeOpenCode2Host()
+    const providerSend = mock(() => {})
+    const installation = await installPoolHooks(host.ctx, env.openai.adapter, {
+      warn() {},
+      info() {},
+    })
+    env.openai.attach(installation)
+    try {
+      const outcome = host
+        .fire('experimental.ws.handshake', {
+          ...scope(env.request.sessionID),
+          url: 'wss://chatgpt.com/backend-api/codex/responses',
+          headers: {
+            authorization: `Bearer ${placeholderSecret('openai')}`,
+          },
+        })
+        .then(providerSend, (error: unknown) => error)
+      let settled = false
+      void outcome.then(() => {
+        settled = true
+      })
+      // Asks at 0 s, 30 s, ... 570 s; the cap at 600 s ends the last wait.
+      for (let count = 1; count <= 20; count++) {
+        while (starts() < count && !settled)
+          await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(settled).toBe(false)
+        clock.advance(30_000)
+      }
+      const error = await outcome
+      expect(error).toBeInstanceOf(OpenCode2AuthError)
+      expect(error).toMatchObject({ kind: 'no-account', message })
+      expect(accountFor).toHaveBeenCalledTimes(20)
+      const asks = accountFor.mock.calls.map(([ask]) => ask)
+      expect(asks[0]).toHaveProperty('waits_for_selection', true)
+      for (const ask of asks) expect(ask).toEqual(asks[0])
+      expect(providerSend).not.toHaveBeenCalled()
+      expect(env.authorized).toEqual([])
+      const waits = report.mock.calls
+        .map(([payload]) => payload)
+        .filter((payload) => payload.kind === 'wait')
+      expect(waits).toHaveLength(40)
+      expect(waits.at(-1)).toMatchObject({
+        phase: 'end',
+        reason: 'account_free',
+        outcome: 'abandoned',
+      })
+    } finally {
+      await installation.dispose()
+      env.openai.dispose()
+      clock.restore()
+    }
+  },
+)
+
 test('capacity placement does not use a credential that changed while waiting', async () => {
   const now = Date.now()
   const env = await placementRequest(
@@ -986,6 +1126,7 @@ test('OpenCode 2 follows its recorded ordered account without asking again', asy
       hold_wait_max_s: 0,
       refusals: true,
       waits_for_capacity: true,
+      waits_for_selection: true,
       request_id: expect.any(String),
       candidates: {
         view_digest: expect.any(String),
@@ -1014,6 +1155,7 @@ test('OpenCode 2 cold sticky choice does not hint a provisional pin', async () =
       hold_wait_max_s: 0,
       refusals: true,
       waits_for_capacity: true,
+      waits_for_selection: true,
       request_id: expect.any(String),
       candidates: expect.objectContaining({ view_digest: expect.any(String) }),
     },

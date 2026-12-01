@@ -275,7 +275,6 @@ test('05-transient-backoff: relay observation reply leaves the retry on A', asyn
 })
 
 test.each([
-  [refusalsFile, '06-first-refusal-with-retry', 30_000],
   [refusalsFile, '06-first-refusal-without-retry', 0],
   [emptyViewFile, '07-synthetic-signed-out-no-alternate', 0],
   [resetOnlyFile, '09-pool-reserve-limited', 90_000],
@@ -300,6 +299,36 @@ test.each([
     }
   },
 )
+
+// A run with no account asks with waits_for_selection, so a refusal saying no
+// account can be selected yet is a wait: the same question is asked again
+// after the retry time, and nothing is sent meanwhile.
+test('06-first-refusal-with-retry: a selection refusal waits and asks again', async () => {
+  const env = await replay(
+    [
+      ...capture(refusalsFile, '06-first-refusal-with-retry').replies,
+      ...capture(placementFile, '01-first-placement').replies,
+    ],
+    { extraTimerDelays: [30_000] },
+  )
+  try {
+    const sent = env.send()
+    const wait = await env.waitBeforeSend(sent)
+    expect(wait.delay).toBe(30_000)
+    expect(env.accountFor).toHaveBeenCalledTimes(1)
+    expect(env.providerFetch).not.toHaveBeenCalled()
+    expect(env.authorized).toEqual([])
+    wait.wake()
+    expect(await sent).toBe('Bearer vault:b-token')
+    expect(env.accountFor).toHaveBeenCalledTimes(2)
+    expect(env.accountFor.mock.calls[1]?.[0]).toEqual(
+      env.accountFor.mock.calls[0]?.[0],
+    )
+    expect(env.authorized).toEqual(['vault:b'])
+  } finally {
+    await env.dispose()
+  }
+})
 
 test('10-selection-unavailable: relay short refusal waits once and re-asks', async () => {
   const env = await replay([

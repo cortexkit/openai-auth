@@ -181,6 +181,15 @@ export const DEFAULT_LIMIT_MARK_MS = 60_000
 
 /** The WebSocket handshake supplies no request signal to cancel a capacity wait. */
 const CAPACITY_WAIT_WITHOUT_SIGNAL_MS = 600_000
+/**
+ * Ends a turn whose wait for routing to select an account reached the cap
+ * above. Thalamus recognises this exact text as an account wait, so the next
+ * send tries again. It must equal common-auth's SELECTION_WAIT_ENDED_MESSAGE
+ * from `@cortexkit/common-auth/routing-accessor`; import that instead once
+ * common-auth 0.63.0 is published.
+ */
+export const SELECTION_WAIT_ENDED_MESSAGE =
+  'No account is available yet. The wait for an account ended; send the message again to keep waiting.'
 const VAULT_HTTP_401 = 'vault_http_401'
 
 /**
@@ -1213,13 +1222,13 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         pins.get(input.sessionID)
       const newTurn = primary && unplacedTurns.delete(input.sessionID)
       const place = newTurn || current === undefined
-      const routingRefusal = () =>
+      const routingRefusal = (message = VAULT_ROUTING_REFUSAL_MESSAGE) =>
         new OpenCode2AuthError({
           kind: 'no-account',
           providerID: OPENAI_PROVIDER_ID,
           sessionID: input.sessionID,
           requestKind: input.kind,
-          message: VAULT_ROUTING_REFUSAL_MESSAGE,
+          message,
         })
       const deadline =
         place && !input.requestSignal ? new AbortController() : undefined
@@ -1228,6 +1237,9 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           ? AbortSignal.any([input.signal, deadline.signal])
           : (input.signal ?? deadline?.signal)
       let capacityTimer: ReturnType<typeof setTimeout> | undefined
+      // Whether the latest routing wait is for routing to select an account,
+      // so the ten-minute cap can say the turn ended waiting for one.
+      let waitingForSelection = false
       // Missing or expired readings do not establish that a floor was breached.
       const floorSettings = () =>
         storage && {
@@ -1253,11 +1265,21 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             }
             const activity = limits?.activity.get(input.sessionID)
             let capacityWaited = false
+            let selectionWaited = false
             // Start at the first ask, not at the first reported sleep. Keep the
             // same deadline if routing asks us to retry placement.
+            // A cap that ends a wait for routing to select an account ends the
+            // turn as an account wait, with the fixed text Thalamus
+            // recognises, so the next send tries again. Any other cap is a
+            // plain routing refusal.
             if (deadline && capacityTimer === undefined) {
               capacityTimer = setTimeout(
-                () => deadline.abort(routingRefusal()),
+                () =>
+                  deadline.abort(
+                    waitingForSelection
+                      ? routingRefusal(SELECTION_WAIT_ENDED_MESSAGE)
+                      : routingRefusal(),
+                  ),
                 CAPACITY_WAIT_WITHOUT_SIGNAL_MS,
               )
               capacityTimer.unref()
@@ -1277,11 +1299,33 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 maxSameAccountWait: storage?.routing?.maxSameAccountWait,
               },
               signal: capacitySignal,
+              // A run with no account yet waits while routing selects one;
+              // a turn that already holds an account keeps using it.
+              waitsForSelection: current === undefined,
               capacityWait: {
                 now,
-                sleep: async (delayMs, signal) => {
+                sleep: async (delayMs, capacityWaitSignal, { reason }) => {
                   capacityWaited = true
-                  const end = startWait(input, 'account_free', now(), delayMs)
+                  waitingForSelection = reason === 'selection'
+                  if (waitingForSelection) selectionWaited = true
+                  // A new user prompt abandons a selection wait. Stop it
+                  // instead of asking again for a turn that has moved on.
+                  const abandoned = new AbortController()
+                  const signal = capacityWaitSignal
+                    ? AbortSignal.any([capacityWaitSignal, abandoned.signal])
+                    : abandoned.signal
+                  const end = startWait(
+                    input,
+                    'account_free',
+                    now(),
+                    delayMs,
+                    waitingForSelection
+                      ? (outcome) => {
+                          if (outcome === 'abandoned')
+                            abandoned.abort(routingRefusal())
+                        }
+                      : undefined,
+                  )
                   try {
                     // Platform timers fire early on delays longer than 2^31-1 ms.
                     let remaining = delayMs
@@ -1300,6 +1344,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 },
               },
             })
+            waitingForSelection = false
             capacitySignal?.throwIfAborted()
             if (capacityWaited) {
               // The capacity retry API reuses the original candidates without
@@ -1308,6 +1353,23 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               capacitySignal?.throwIfAborted()
               at = now()
               selection = currentTargets(storage, at, vaultMode)
+              if (
+                selectionWaited &&
+                typeof answer !== 'string' &&
+                !vault
+                  ?.routes()
+                  .some(
+                    (route) =>
+                      route.kind === 'oauth' &&
+                      route.identity &&
+                      route.credentialId,
+                  )
+              ) {
+                // Every vault login went away while routing was selecting:
+                // refuse for that cause, as before the wait.
+                placementBlocked = true
+                break
+              }
               if (typeof answer === 'string') {
                 // A route offered before a capacity wait may no longer be eligible.
                 const offered = eligible.find((route) => route.id === answer)

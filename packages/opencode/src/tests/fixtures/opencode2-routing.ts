@@ -243,6 +243,9 @@ export async function placementRequest(
     request.headers.get('authorization'),
   )
   const scheduled = Promise.withResolvers<{ delay: number; wake: () => void }>()
+  // Every scheduled wait in order, for tests that wait more than once.
+  const waits: { delay: number; wake: () => void }[] = []
+  let waitAdded = Promise.withResolvers<void>()
   const timerDelays = [0, 3000, 5000, 6000, ...(options.extraTimerDelays ?? [])]
   const realSetTimeout = globalThis.setTimeout
   const timers = spyOn(globalThis, 'setTimeout').mockImplementation(((
@@ -252,6 +255,9 @@ export async function placementRequest(
   ) => {
     if (delay !== undefined && timerDelays.includes(delay)) {
       scheduled.resolve({ delay, wake: run })
+      waits.push({ delay, wake: run })
+      waitAdded.resolve()
+      waitAdded = Promise.withResolvers<void>()
       const timer = realSetTimeout(() => {}, delay)
       clearTimeout(timer)
       return timer
@@ -272,6 +278,16 @@ export async function placementRequest(
       if (!wait || typeof wait !== 'object')
         throw new Error('request sent before the placement wait')
       return wait
+    },
+    /** The wait numbered `index` from zero, once it is scheduled. */
+    async nthWaitBeforeSend(index: number, sent: Promise<string | null>) {
+      for (;;) {
+        const wait = waits[index]
+        if (wait) return wait
+        const added = waitAdded.promise
+        if ((await Promise.race([added, sent])) !== undefined)
+          throw new Error('request sent before the placement wait')
+      }
     },
     async send(kind: ChooseAccountInput['kind'] = 'primary') {
       const draft = await host.fire('http.request', {

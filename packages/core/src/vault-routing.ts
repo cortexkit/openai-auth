@@ -3,6 +3,7 @@ import {
   type AskRoutingInput,
   askRouting,
   askRoutingUntilCapacity,
+  type RoutingCandidate,
   type RoutingRefusal,
   reportRouting,
 } from '@cortexkit/common-auth/routing-accessor'
@@ -107,6 +108,36 @@ export function startVaultRoutingWait(input: {
   }
 }
 
+type CapacityWaitOptions = Parameters<typeof askRoutingUntilCapacity>[1] & {
+  sleep: NonNullable<Parameters<typeof askRoutingUntilCapacity>[1]['sleep']>
+}
+
+/**
+ * Once routing has said it is still selecting an account for this ask, the
+ * plugin must not send on its own pick for the same ask. So a missing answer
+ * after such a wait becomes a refusal here, while a missing answer from the
+ * start (a bridge that isn't answering at all) stays undefined and keeps the
+ * caller's own fallback.
+ */
+async function askUntilCapacity<Candidate extends RoutingCandidate>(
+  ask: AskRoutingInput<Candidate, boolean>,
+  options: CapacityWaitOptions,
+) {
+  // The helper tells only its sleep why it waits; that is the one place a
+  // selection wait shows.
+  let selectionWaited = false
+  const answer = await askRoutingUntilCapacity(ask, {
+    ...options,
+    sleep: (ms, signal, details) => {
+      if (details.reason === 'selection') selectionWaited = true
+      return options.sleep(ms, signal, details)
+    },
+  })
+  if (answer === undefined && selectionWaited)
+    return { refused: { code: 'account_selection_refused' } } as const
+  return answer
+}
+
 /**
  * Placement offers every eligible vault login that passes the user's floors.
  * A continue still uses the local plan to find alternatives to the exhausted account.
@@ -124,7 +155,19 @@ export async function chooseVaultRouting(input: {
   wait?: RoutingWaitInput
   warmAccountId?: string
   signal?: AbortSignal
-  capacityWait?: Parameters<typeof askRoutingUntilCapacity>[1]
+  /**
+   * Ask until routing has capacity. The caller supplies the sleep, so it can
+   * show and report each wait.
+   */
+  capacityWait?: CapacityWaitOptions
+  /**
+   * Set only when the run holds no account yet. Routing then answers "no
+   * account can be selected right now" with a refusal instead of silence, and
+   * the capacity helper waits and asks again. Used only with `capacityWait`
+   * on a placement ask; a continue ask always comes from a run that holds an
+   * account.
+   */
+  waitsForSelection?: boolean
 }): Promise<string | RoutingRefusal | { holdMs: number } | undefined> {
   const { request, sessionId, continuation } = input
   if (
@@ -201,8 +244,12 @@ export async function chooseVaultRouting(input: {
         requestId: crypto.randomUUID(),
       })
     : input.capacityWait
-      ? await askRoutingUntilCapacity(
-          { ...ask, requestId: crypto.randomUUID() },
+      ? await askUntilCapacity(
+          {
+            ...ask,
+            requestId: crypto.randomUUID(),
+            ...(input.waitsForSelection ? { waitsForSelection: true } : {}),
+          },
           input.capacityWait,
         )
       : await askRouting(ask)
