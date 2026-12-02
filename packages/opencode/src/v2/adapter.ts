@@ -187,9 +187,11 @@ export const DEFAULT_LIMIT_MARK_MS = 60_000
 /** The WebSocket handshake supplies no request signal to cancel a capacity wait. */
 const CAPACITY_WAIT_WITHOUT_SIGNAL_MS = 600_000
 
-// Thalamus recognises these exact texts: the first ends a turn whose wait for
-// routing to select an account reached the cap above, as an account wait; the
-// second ends a request whose account routing says must sign in again.
+// Thalamus, the runner that starts these OpenCode 2 hosts and owns routing,
+// matches these exact texts in the turn's error: the first ends a turn whose
+// wait for routing to select an account reached the cap above, shown as an
+// account wait; the second ends a request whose account routing says must sign
+// in again. common-auth owns the texts, so they never drift from Thalamus's.
 export { SELECTION_WAIT_ENDED_MESSAGE, SIGN_IN_REQUIRED_MESSAGE }
 
 /** Routing's refusal saying the account must be signed in again. */

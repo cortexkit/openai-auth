@@ -116,7 +116,7 @@ type CapacityWaitOptions = Parameters<typeof askRoutingUntilCapacity>[1] & {
  * Once routing has said it is still selecting an account for this ask, the
  * plugin must not send on its own pick for the same ask. So a missing answer
  * after such a wait becomes a refusal here, while a missing answer from the
- * start (a bridge that isn't answering at all) stays undefined and keeps the
+ * start (routing that isn't answering at all) stays undefined and keeps the
  * caller's own fallback.
  */
 async function askUntilCapacity<Candidate extends RoutingCandidate>(
