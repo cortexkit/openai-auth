@@ -23,7 +23,7 @@
     "check:local-deps": "bun scripts/check-local-deps.mjs"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.8",
+    "@biomejs/biome": "2.6.9",
     "@cortexkit/openai-auth-core": "workspace:*",
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
@@ -31,8 +31,8 @@
     "@opencode-ai/plugin": "1.19.6",
     "@tsconfig/bun": "1.0.12",
     "@types/bun": "1.4.5",
-    "bun-types": "1.4.4",
-    "lefthook": "2.2.2",
+    "bun-types": "1.4.5",
+    "lefthook": "2.2.4",
     "tsdown": "0.23.1",
     "typescript": "7.0.2"
   }
