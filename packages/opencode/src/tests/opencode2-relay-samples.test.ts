@@ -2,6 +2,7 @@ import { afterEach, expect, mock, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { VAULT_ROUTING_REFUSAL_MESSAGE } from '@cortexkit/openai-auth-core/internal'
+import { SIGN_IN_REQUIRED_MESSAGE } from '../v2/adapter'
 import { scope } from './fixtures/opencode2-host'
 import {
   placementRequest,
@@ -22,6 +23,12 @@ const shortWaitFile = 'refusal-timing-v2/10-selection-unavailable.json'
 
 const at = 1_784_721_600_000
 const refusal = { kind: 'no-account', message: VAULT_ROUTING_REFUSAL_MESSAGE }
+// How Thalamus's relay answers a refusals ask when routing says the account
+// must be signed in again.
+const signInRefusal = {
+  choice: null,
+  refused: { code: 'account_selection_final', routing_code: 'auth_required' },
+}
 const antigravityCandidates = [
   { account_id: 'identity-0', credential_id: 'credential-0' },
   { account_id: 'identity-1', credential_id: 'credential-1' },
@@ -185,15 +192,16 @@ test.each([
 })
 
 test.each([
-  [exhaustedFile, '03-exhausted-continue', true],
-  [refusalsFile, '06-continue-refusal', false],
+  [exhaustedFile, '03-exhausted-continue', true, false],
+  [refusalsFile, '06-continue-refusal', false, false],
+  [refusalsFile, '06-continue-refusal', false, true],
 ] as const)(
-  '%s: %s after a five-hour limit',
-  async (file, name, shouldRetry) => {
+  '%s: %s after a five-hour limit (retries: %p, sign-in refusal: %p)',
+  async (file, name, shouldRetry, signIn) => {
     const { replies, wire } = capture(file, name)
     const report = recordedReport(wire)
     const warn = mock((_message: string) => {})
-    const env = await replay(replies, {
+    const env = await replay(signIn ? [replies[0], signInRefusal] : replies, {
       report,
       log: { debug() {}, warn },
     })
@@ -229,7 +237,14 @@ test.each([
         expect(env.providerFetch).toHaveBeenCalledTimes(2)
         expect(env.authorized).toEqual(['vault:a', 'vault:b'])
       } else {
-        expect(warn).toHaveBeenCalledWith(VAULT_ROUTING_REFUSAL_MESSAGE)
+        // A continue refusal can only veto the host's retry; the message goes
+        // to the log.
+        expect(warn).toHaveBeenCalledWith(
+          signIn ? SIGN_IN_REQUIRED_MESSAGE : VAULT_ROUTING_REFUSAL_MESSAGE,
+        )
+        expect(warn).not.toHaveBeenCalledWith(
+          signIn ? VAULT_ROUTING_REFUSAL_MESSAGE : SIGN_IN_REQUIRED_MESSAGE,
+        )
         expect(env.providerFetch).toHaveBeenCalledTimes(1)
         expect(env.authorized).toEqual(['vault:a'])
       }
@@ -239,6 +254,21 @@ test.each([
     }
   },
 )
+
+test('a placement sign-in refusal stops with the sign-in text, without a send', async () => {
+  const env = await replay([signInRefusal])
+  try {
+    await expect(env.send()).rejects.toMatchObject({
+      kind: 'no-account',
+      message: SIGN_IN_REQUIRED_MESSAGE,
+    })
+    expect(env.accountFor).toHaveBeenCalledTimes(1)
+    expect(env.providerFetch).not.toHaveBeenCalled()
+    expect(env.authorized).toEqual([])
+  } finally {
+    await env.dispose()
+  }
+})
 
 test('05-transient-backoff: relay observation reply leaves the retry on A', async () => {
   const { replies, wire } = capture(

@@ -75,6 +75,7 @@ import {
   projectQuota,
 } from '@cortexkit/common-auth/quota'
 import type { RoutingRow, StickyPin } from '@cortexkit/common-auth/routing'
+import type { RoutingRefusal } from '@cortexkit/common-auth/routing-accessor'
 import type { PoolRow } from '@cortexkit/common-auth/store'
 import {
   type AccountStorage,
@@ -190,6 +191,19 @@ const CAPACITY_WAIT_WITHOUT_SIGNAL_MS = 600_000
  */
 export const SELECTION_WAIT_ENDED_MESSAGE =
   'No account is available yet. The wait for an account ended; send the message again to keep waiting.'
+/**
+ * Ends a request when routing answers that the account needs a new sign-in
+ * (routing code auth_required). It must equal common-auth's
+ * SIGN_IN_REQUIRED_MESSAGE from `@cortexkit/common-auth/routing-accessor`;
+ * import that instead once common-auth 0.63.0 is published.
+ */
+export const SIGN_IN_REQUIRED_MESSAGE =
+  'The account for this agent needs a new sign-in. Sign in again, then send the message again.'
+
+/** Routing's refusal saying the account must be signed in again. */
+function signInRequired(answer: RoutingRefusal | { holdMs: number }): boolean {
+  return 'refused' in answer && answer.refused.routingCode === 'auth_required'
+}
 const VAULT_HTTP_401 = 'vault_http_401'
 
 /**
@@ -1392,6 +1406,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             }
             if (typeof answer === 'string') account = answer
             else if (answer) {
+              if (signInRequired(answer))
+                throw routingRefusal(SIGN_IN_REQUIRED_MESSAGE)
               const delayMs = !retried
                 ? vaultRoutingPlacementRetryMs(answer)
                 : undefined
@@ -1597,7 +1613,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         else if (answer) {
           // The host has already read the provider response. A retry veto
           // prevents another send but cannot replace the host's error text.
-          log?.warn(VAULT_ROUTING_REFUSAL_MESSAGE)
+          log?.warn(
+            signInRequired(answer)
+              ? SIGN_IN_REQUIRED_MESSAGE
+              : VAULT_ROUTING_REFUSAL_MESSAGE,
+          )
           return { hostRetry: 'veto' }
         }
       }
