@@ -24,7 +24,7 @@
       "version": "0.0.0",
       "devDependencies": {
         "@cortexkit/claustrum-client": "^0.23.0",
-        "@cortexkit/common-auth": "^0.62.2",
+        "@cortexkit/common-auth": "^0.63.0",
       },
     },
     "packages/opencode": {
@@ -45,7 +45,7 @@
       },
       "devDependencies": {
         "@ai-sdk/openai": "3.0.88",
-        "@cortexkit/common-auth": "^0.62.2",
+        "@cortexkit/common-auth": "^0.63.0",
         "@cortexkit/openai-auth-core": "workspace:*",
         "@cortexkit/opencode-sidebar": "0.3.0",
         "@opencode/plugin": "2.4.2",
@@ -68,7 +68,7 @@
         "jsonc-parser": "^3.3.1",
       },
       "devDependencies": {
-        "@cortexkit/common-auth": "^0.62.2",
+        "@cortexkit/common-auth": "^0.63.0",
         "@cortexkit/openai-auth-core": "workspace:*",
       },
       "peerDependencies": {
@@ -227,7 +227,7 @@
 
     "@cortexkit/claustrum-client": ["@cortexkit/claustrum-client@0.23.0", "", { "dependencies": { "@cortexkit/store": "^0.2.3", "@cortexkit/subc-client": "^0.26.8" } }, "sha512-5AFR01QaFY+9Wdy44oGDtS2JmwUOX7SJo2Jh6Of+eK9sNRFM9ortGOATPK1+D2vzcQ2N3sXpTataMEm7j75oyg=="],
 
-    "@cortexkit/common-auth": ["@cortexkit/common-auth@0.62.2", "", { "dependencies": { "@cortexkit/private-files": "^0.2.2", "jsonc-parser": "^3.3.1" }, "peerDependencies": { "@cortexkit/claustrum-client": ">=0.6.2", "@cortexkit/opencode-sidebar": ">=0.1.0 <0.4.0", "@cortexkit/subc-client": "^0.16.0 || ^0.22.0 || ^0.24.0 || ^0.26.8", "@opencode/plugin": ">=2.0.21", "@opentui/core": ">=0.4.5", "@opentui/solid": ">=0.4.5", "solid-js": ">=1.9.12 <2" }, "optionalPeers": ["@cortexkit/claustrum-client", "@cortexkit/opencode-sidebar", "@cortexkit/subc-client", "@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"] }, "sha512-zlHO5xzD1NZpJ0oSre67PbDF7UVTW+sRBGk1hb2ZhLavRp1ewW4lkM1/fUfdHe5MuklY0dm376zAcfLG1oQXbQ=="],
+    "@cortexkit/common-auth": ["@cortexkit/common-auth@0.63.0", "", { "dependencies": { "@cortexkit/private-files": "^0.2.2", "jsonc-parser": "^3.3.1" }, "peerDependencies": { "@cortexkit/claustrum-client": ">=0.6.2", "@cortexkit/opencode-sidebar": ">=0.1.0 <0.4.0", "@cortexkit/subc-client": "^0.16.0 || ^0.22.0 || ^0.24.0 || ^0.26.8", "@opencode/plugin": ">=2.0.21", "@opentui/core": ">=0.4.5", "@opentui/solid": ">=0.4.5", "solid-js": ">=1.9.12 <2" }, "optionalPeers": ["@cortexkit/claustrum-client", "@cortexkit/opencode-sidebar", "@cortexkit/subc-client", "@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"] }, "sha512-gyT22fBYthjYtZrTp4V7ZLKnBHP7xvRgzTMo0HizitIHgJ0kqq4kVpPs8igNiqTF6THHVWl1EA8m4lfre77a0g=="],
 
     "@cortexkit/openai-auth-core": ["@cortexkit/openai-auth-core@workspace:packages/core"],
 

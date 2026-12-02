@@ -75,7 +75,11 @@ import {
   projectQuota,
 } from '@cortexkit/common-auth/quota'
 import type { RoutingRow, StickyPin } from '@cortexkit/common-auth/routing'
-import type { RoutingRefusal } from '@cortexkit/common-auth/routing-accessor'
+import {
+  type RoutingRefusal,
+  SELECTION_WAIT_ENDED_MESSAGE,
+  SIGN_IN_REQUIRED_MESSAGE,
+} from '@cortexkit/common-auth/routing-accessor'
 import type { PoolRow } from '@cortexkit/common-auth/store'
 import {
   type AccountStorage,
@@ -182,23 +186,11 @@ export const DEFAULT_LIMIT_MARK_MS = 60_000
 
 /** The WebSocket handshake supplies no request signal to cancel a capacity wait. */
 const CAPACITY_WAIT_WITHOUT_SIGNAL_MS = 600_000
-/**
- * Ends a turn whose wait for routing to select an account reached the cap
- * above. Thalamus recognises this exact text as an account wait, so the next
- * send tries again. It must equal common-auth's SELECTION_WAIT_ENDED_MESSAGE
- * from `@cortexkit/common-auth/routing-accessor`; import that instead once
- * common-auth 0.63.0 is published.
- */
-export const SELECTION_WAIT_ENDED_MESSAGE =
-  'No account is available yet. The wait for an account ended; send the message again to keep waiting.'
-/**
- * Ends a request when routing answers that the account needs a new sign-in
- * (routing code auth_required). It must equal common-auth's
- * SIGN_IN_REQUIRED_MESSAGE from `@cortexkit/common-auth/routing-accessor`;
- * import that instead once common-auth 0.63.0 is published.
- */
-export const SIGN_IN_REQUIRED_MESSAGE =
-  'The account for this agent needs a new sign-in. Sign in again, then send the message again.'
+
+// Thalamus recognises these exact texts: the first ends a turn whose wait for
+// routing to select an account reached the cap above, as an account wait; the
+// second ends a request whose account routing says must sign in again.
+export { SELECTION_WAIT_ENDED_MESSAGE, SIGN_IN_REQUIRED_MESSAGE }
 
 /** Routing's refusal saying the account must be signed in again. */
 function signInRequired(answer: RoutingRefusal | { holdMs: number }): boolean {
