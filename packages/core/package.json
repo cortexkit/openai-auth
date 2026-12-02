@@ -37,7 +37,7 @@
     "types": "tsc"
   },
   "devDependencies": {
-    "@cortexkit/claustrum-client": "^0.22.0",
+    "@cortexkit/claustrum-client": "^0.23.0",
     "@cortexkit/common-auth": "^0.62.2"
   }
 }
