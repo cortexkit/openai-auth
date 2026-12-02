@@ -104,15 +104,16 @@ test('session deletion arrives through a filtered subscription and forgets the s
     fetch: offline,
   })
   try {
-    // The installer takes deletion plus the run-end events that release held
-    // retries; setup's own loop takes only deletion.
+    // The installer takes deletion and, in a separate subscription so one
+    // refused stream can't stop the other, the run-end events that release
+    // held retries; setup's own loop takes only deletion.
     const requested = subscribe.mock.calls.map(
       ([options]) =>
         (options as { types?: readonly string[] } | undefined)?.types ?? [],
     )
     expect(requested).toEqual([
+      ['session.deleted'],
       [
-        'session.deleted',
         'session.execution.succeeded',
         'session.execution.failed',
         'session.execution.interrupted',

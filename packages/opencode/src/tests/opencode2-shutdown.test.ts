@@ -308,7 +308,9 @@ for (const failure of ['rejects', 'never settles'] as const) {
       const signals = fixture.events.mock.calls.map(
         ([options]) => options?.signal,
       )
+      // The installer's deletion and run-end subscriptions, then setup's own.
       expect(signals).toEqual([
+        expect.any(AbortSignal),
         expect.any(AbortSignal),
         expect.any(AbortSignal),
       ])
