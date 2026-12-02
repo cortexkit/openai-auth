@@ -77,7 +77,7 @@
     "@cortexkit/subc-client": "^0.26.8",
     "@opentui/core": ">=0.9.7",
     "@opentui/solid": ">=0.9.7",
-    "ai": "^7.0.179",
+    "ai": "^7.0.184",
     "jsonc-parser": "^3.3.1",
     "solid-js": "1.9.18"
   }
