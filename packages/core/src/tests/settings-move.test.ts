@@ -331,7 +331,7 @@ describe('settings move publication', () => {
     await f.unchanged()
   })
 
-  it('keeps aliases, absent windows, old shapes and every movable garbage fixture through the merge', async () => {
+  describe('keeps aliases, absent windows, old shapes and every movable garbage fixture through the merge', () => {
     const fixtures: Record<string, unknown>[] = [
       {},
       { routing: { maxSameAccountWait: 0 } },
@@ -381,15 +381,20 @@ describe('settings move publication', () => {
     ]
     for (const host of ['opencode', 'pi'] as const) {
       for (const store of fixtures) {
-        const f = await fixture(host === 'opencode' ? [store, {}] : [{}, store])
-        expectComplete(
-          await runSettingsMove({
-            install: f.install,
-            fence: () => true,
-            log: f.log,
-          }),
-        )
-        await f.unchanged()
+        const storeJson = JSON.stringify(store)
+        it(`${host}: ${storeJson}`, async () => {
+          const f = await fixture(
+            host === 'opencode' ? [storeJson, {}] : [{}, storeJson],
+          )
+          expectComplete(
+            await runSettingsMove({
+              install: f.install,
+              fence: () => true,
+              log: f.log,
+            }),
+          )
+          await f.unchanged()
+        })
       }
     }
   })
