@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from 'bun:test'
+import { expect, setDefaultTimeout, spyOn, test } from 'bun:test'
 import { spawn } from 'node:child_process'
 import {
   appendFileSync,
@@ -185,6 +185,13 @@ async function traceFirstOwnedLocks(clock: ReturnType<typeof firstOwnedClock>) {
     spy.mockRestore()
   })
 }
+
+// Each test here runs twice over: the parent spawns two child `bun test`
+// processes in turn, and each child runs the same test under Bun's default 5 s
+// limit. A cold child spends about 1.5 s on imports alone under load, so one
+// 5 s budget cannot hold both. The parent's budget is two children at their
+// limit plus 3 s each to start; a child keeps the default.
+if (!process.env.PI_FIRST_OWNED_CHILD) setDefaultTimeout(2 * (5_000 + 3_000))
 
 for (const mode of ['local', 'vault'] as const) {
   const name = `fresh-process Pi ${mode} first owned request and projection change acquire no registry`
