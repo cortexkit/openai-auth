@@ -207,10 +207,10 @@ describe('vault failure reports on OpenCode 2', () => {
 
 async function recoveryFixture({
   authority = 'vault',
-  blockDispatch = false,
+  beforeDispatch,
 }: {
   authority?: 'host' | 'vault'
-  blockDispatch?: boolean
+  beforeDispatch?: () => Promise<{ status: 'ready' | 'blocked' }>
 } = {}) {
   const requestScope = scope('session-401')
   const headerRequest = {
@@ -235,10 +235,7 @@ async function recoveryFixture({
   const registry = {}
   const limits = {
     activity: createSessionActivityStore(),
-    forRequest: async () =>
-      blockDispatch
-        ? { beforeDispatch: async () => ({ status: 'blocked' }) }
-        : undefined,
+    forRequest: async () => (beforeDispatch ? { beforeDispatch } : undefined),
     bindings: () => [binding],
     accountKey: (id: string) =>
       id === VAULT_ROUTE ? binding.account : undefined,
@@ -382,24 +379,48 @@ it('consumes the selected receipt and authorizes a second header request afresh'
   const env = await recoveryFixture()
   try {
     expect(await env.choose('request')).toBe(VAULT_ROUTE)
-    await env.accountHeaders()
-    env.setReceipt({ ...receipt(), recordVersion: 8 })
-    const { attempt } = await env.accountHeaders()
-    expect(attempt).toMatchObject({
-      kind: 'vault',
-      receipt: { recordVersion: 8 },
+    expect(env.authorize).toHaveBeenCalledTimes(1)
+
+    env.setReceipt({
+      ...receipt(),
+      recordVersion: 8,
+      accessToken: 'next-token',
     })
+    const first = await env.accountHeaders()
+    expect(first.headers.authorization).toBe('Bearer vault-token')
+    expect(env.authorize).toHaveBeenCalledTimes(1)
+
+    const second = await env.accountHeaders()
+    expect(second).toMatchObject({
+      headers: { authorization: 'Bearer next-token' },
+      attempt: { kind: 'vault', receipt: { recordVersion: 8 } },
+    })
+    expect(env.authorize).toHaveBeenCalledTimes(2)
   } finally {
     await env.dispose()
   }
 })
 
 it('records a vault retry choice as active only after preparing its headers', async () => {
-  const env = await recoveryFixture()
+  const entered = Promise.withResolvers<'admission'>()
+  const admission = Promise.withResolvers<{ status: 'ready' }>()
+  const env = await recoveryFixture({
+    beforeDispatch: () => {
+      entered.resolve('admission')
+      return admission.promise
+    },
+  })
   try {
     expect(await env.choose('retry')).toBe(VAULT_ROUTE)
     expect(env.activeAccount()).toBeUndefined()
-    await env.accountHeaders()
+    const headers = env.accountHeaders()
+    try {
+      expect(await Promise.race([entered.promise, headers])).toBe('admission')
+      expect(env.activeAccount()).toBeUndefined()
+    } finally {
+      admission.resolve({ status: 'ready' })
+      await headers
+    }
     expect(env.activeAccount()).toBe(VAULT_ROUTE)
   } finally {
     await env.dispose()
@@ -407,7 +428,9 @@ it('records a vault retry choice as active only after preparing its headers', as
 })
 
 it('refuses vault headers when dispatch admission is blocked', async () => {
-  const env = await recoveryFixture({ blockDispatch: true })
+  const env = await recoveryFixture({
+    beforeDispatch: async () => ({ status: 'blocked' }),
+  })
   try {
     const result = await env.accountHeaders().then(
       () => 'dispatched',
@@ -431,12 +454,9 @@ it('accepts a rotated receipt at header time when the host holds vault authority
     })
     await env.answer(first)
     expect(await env.retry(1)).toEqual({ retry: true, delay: 0 })
-    const sent = await env.send('host authority').then(
-      (request) => request.headers.get('chatgpt-account-id'),
-      (reason: unknown) =>
-        reason instanceof OpenCode2AuthError ? reason.kind : reason,
-    )
-    expect(sent).toBe('chatgpt-vault')
+    const sent = await env.send('host authority')
+    expect(sent.headers.get('chatgpt-account-id')).toBe('chatgpt-vault')
+    expect(sent.headers.get('authorization')).toBe('Bearer next-token')
     expect(env.authorize).toHaveBeenCalledTimes(2)
   } finally {
     await env.dispose()

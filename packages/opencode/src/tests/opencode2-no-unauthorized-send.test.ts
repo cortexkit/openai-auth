@@ -239,26 +239,36 @@ describe('OpenCode 2 never sends without the account credential', () => {
     })
   })
 
-  it('refuses pool headers if the token changes while dispatch admission is pending', async () => {
+  it('refuses pool headers if the token changes while forRequest() prepares admission', async () => {
     let token = 'first-token'
+    let rotate = false
     const openai = createOpenAIAdapter({
       source: stubSource([poolRow('main')], () => token),
       storage: async () => null,
       pins: new SessionPins(),
       limits: {
         forRequest: async () => {
-          token = 'next-token'
+          if (rotate) token = 'next-token'
           return undefined
         },
+        bindings: () => [],
+        accountKey: () => undefined,
+        owner: () => undefined,
       } as unknown as OpenCodeLimitSource,
     })
+    const request = {
+      ...scope(),
+      providerID: 'openai',
+      modelID: 'gpt-5.5',
+      accountId: 'main',
+    }
+    expect(await openai.adapter.accountHeaders(request)).toMatchObject({
+      headers: { authorization: 'Bearer first-token' },
+    })
+
+    rotate = true
     const result = await Promise.resolve(
-      openai.adapter.accountHeaders({
-        ...scope(),
-        providerID: 'openai',
-        modelID: 'gpt-5.5',
-        accountId: 'main',
-      }),
+      openai.adapter.accountHeaders(request),
     ).then(
       () => 'dispatched',
       (reason: unknown) =>
