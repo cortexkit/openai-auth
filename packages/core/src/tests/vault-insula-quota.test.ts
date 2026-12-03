@@ -111,6 +111,43 @@ function route(vault: OpenAiVault, identity = 'account-a') {
   return found.id
 }
 
+test('projects the vault account identity onto its credential route', async () => {
+  const { vault } = await setup()
+  const row = vault.routes().find(({ credentialId }) => credentialId === 'a')
+  expect(row?.identity).toBe('account-a')
+})
+
+test('forwards the send cancellation signal to vault authorization', async () => {
+  const { vault } = await setup()
+  const id = route(vault)
+  const receipt = await vault.authorize(id)
+  if (!receipt) throw new Error('vault refused receipt')
+  const authorize = spyOn(
+    ClaustrumConsumer.prototype,
+    'authorize',
+  ).mockResolvedValue(receipt)
+  try {
+    const controller = new AbortController()
+    await vault.authorize(id, { signal: controller.signal })
+    expect(authorize.mock.calls[0]?.[1]).toBe(controller.signal)
+  } finally {
+    authorize.mockRestore()
+  }
+})
+
+test('refreshes the roster after a 401 report changes the vault inventory', async () => {
+  const { daemon, vault } = await setup()
+  const id = route(vault)
+  const receipt = await vault.authorize(id)
+  if (!receipt) throw new Error('vault refused receipt')
+  daemon.onReport = () => {
+    delete daemon.credentials.a
+  }
+
+  await vault.reportFailure(receipt, 401)
+  expect(vault.owns(id)).toBe(false)
+})
+
 describe('vault reply usage reporting', () => {
   test('headers allowlist forwards only x-codex quota metadata', async () => {
     const env = await setup()

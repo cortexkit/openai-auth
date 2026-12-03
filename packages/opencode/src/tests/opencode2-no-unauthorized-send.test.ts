@@ -14,13 +14,21 @@ import {
   placeholderSecret,
 } from '@cortexkit/common-auth/opencode2'
 import type { PoolRow } from '@cortexkit/common-auth/store'
-import { createOpenAIAdapter, type PoolAccess } from '../v2/adapter'
+import { vaultModeRefusalText } from '@cortexkit/openai-auth-core/internal'
+import { chatgptAccessToken } from '../../../core/src/tests/fixtures/mock-claustrum'
+import type { OpenCodeLimitSource } from '../core/limit-source'
+import {
+  createOpenAIAdapter,
+  type PoolAccess,
+  type VaultAccess,
+} from '../v2/adapter'
 import { SessionPins } from '../v2/pins'
 import { fakeOpenCode2Host, quotaMap, scope } from './fixtures/opencode2-host'
 
 const PLACEHOLDER = placeholderSecret('openai')
 const REFUSAL = 'request refused: no account with a usable credential'
 const HOUR = 3600_000
+const VAULT_NAME = 'openai-auth-opencode'
 
 function poolRow(id: string): PoolRow {
   return {
@@ -92,6 +100,42 @@ async function expectRefusal(pending: Promise<unknown>) {
   // The message is the fixed refusal text, which names no account id,
   // provider or vault.
   expect((error as OpenCode2AuthError).message).toBe(REFUSAL)
+}
+
+async function vaultHeadersAtSend(
+  authorize: VaultAccess['authorize'],
+  signal?: AbortSignal,
+) {
+  const openai = createOpenAIAdapter({
+    source: stubSource([], () => undefined),
+    storage: async () => null,
+    pins: new SessionPins(),
+    vault: {
+      routes: () => [],
+      identities: () => new Set<string>(),
+      enrolled: () => true,
+      authority: async () => 'vault',
+      snapshot: () => undefined,
+      authorize,
+      reportFailure: async () => {},
+      reportUsage: () => {},
+      recordSnapshot: async () => {},
+      requestReading: () => {},
+      grantReach: () => undefined,
+      name: VAULT_NAME,
+    },
+  })
+  try {
+    return await openai.adapter.accountHeaders({
+      ...scope(),
+      providerID: 'openai',
+      modelID: 'gpt-5.5',
+      accountId: 'oauth:openai:vault',
+      ...(signal ? { signal } : {}),
+    })
+  } finally {
+    openai.dispose()
+  }
 }
 
 describe('OpenCode 2 never sends without the account credential', () => {
@@ -176,30 +220,84 @@ describe('OpenCode 2 never sends without the account credential', () => {
     expect(draft.headers.Authorization).toBe(`Bearer ${PLACEHOLDER}`)
   })
 
-  it('refuses locally when the vault will not serve the chosen vault account at header time', async () => {
+  it('uses the pool row identity before the token claim', async () => {
     const openai = createOpenAIAdapter({
-      source: stubSource([], () => undefined),
+      source: stubSource([poolRow('main')], () =>
+        chatgptAccessToken('chatgpt-claim'),
+      ),
       storage: async () => null,
       pins: new SessionPins(),
-      vault: {
-        routes: () => [],
-        identities: () => new Set<string>(),
-        enrolled: () => true,
-        authority: async () => 'vault',
-        snapshot: () => undefined,
-        authorize: async () => undefined,
-        reportFailure: async () => {},
-        recordSnapshot: async () => {},
-        requestReading: () => {},
-      } as never,
     })
-    await expectRefusal(
+    const result = await openai.adapter.accountHeaders({
+      ...scope(),
+      providerID: 'openai',
+      modelID: 'gpt-5.5',
+      accountId: 'main',
+    })
+    expect(result).toMatchObject({
+      headers: { 'chatgpt-account-id': 'chatgpt-main' },
+    })
+  })
+
+  it('refuses pool headers if the token changes while dispatch admission is pending', async () => {
+    let token = 'first-token'
+    const openai = createOpenAIAdapter({
+      source: stubSource([poolRow('main')], () => token),
+      storage: async () => null,
+      pins: new SessionPins(),
+      limits: {
+        forRequest: async () => {
+          token = 'next-token'
+          return undefined
+        },
+      } as unknown as OpenCodeLimitSource,
+    })
+    const result = await Promise.resolve(
       openai.adapter.accountHeaders({
         ...scope(),
         providerID: 'openai',
         modelID: 'gpt-5.5',
-        accountId: 'oauth:openai:vault',
-      }) as Promise<unknown>,
+        accountId: 'main',
+      }),
+    ).then(
+      () => 'dispatched',
+      (reason: unknown) =>
+        reason instanceof OpenCode2AuthError ? reason.kind : reason,
     )
+    expect(result).toBe('no-account')
+  })
+
+  it('refuses locally when the vault will not serve the chosen vault account at header time', async () => {
+    await expectRefusal(vaultHeadersAtSend(async () => undefined))
+  })
+
+  it('names the vault outage when authorization becomes unreachable at header time', async () => {
+    const failure = await vaultHeadersAtSend(async (_id, options) => {
+      options?.onUnreachable?.()
+      return undefined
+    }).then(
+      () => undefined,
+      (reason: unknown) => reason,
+    )
+    expect(failure).toBeInstanceOf(OpenCode2AuthError)
+    expect((failure as OpenCode2AuthError).message).toBe(
+      vaultModeRefusalText('vault-unreachable', VAULT_NAME),
+    )
+  })
+
+  it('preserves cancellation when vault authorization returns no receipt', async () => {
+    const controller = new AbortController()
+    const reason = new DOMException(
+      'cancelled during authorization',
+      'AbortError',
+    )
+    const failure = await vaultHeadersAtSend(async () => {
+      controller.abort(reason)
+      return undefined
+    }, controller.signal).then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    expect(failure).toBe(reason)
   })
 })

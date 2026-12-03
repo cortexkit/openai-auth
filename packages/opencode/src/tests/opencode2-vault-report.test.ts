@@ -18,7 +18,9 @@ import {
 } from '@cortexkit/common-auth/claustrum'
 import { createSessionActivityStore } from '@cortexkit/common-auth/limits'
 import {
+  type AccountHeadersResult,
   installOpenCode2Auth,
+  OpenCode2AuthError,
   placeholderSecret,
 } from '@cortexkit/common-auth/opencode2'
 import type { QuotaMap } from '@cortexkit/common-auth/quota'
@@ -27,9 +29,14 @@ import {
   type AccountStorage,
   OpenAiVault,
 } from '@cortexkit/openai-auth-core/internal'
+import { chatgptAccessToken } from '../../../core/src/tests/fixtures/mock-claustrum'
 import type { OpenCodeLimitSource } from '../core/limit-source'
 import type { PoolView } from '../core/pool-account-source'
-import { createOpenAIAdapter, type PoolAccess } from '../v2/adapter'
+import {
+  createOpenAIAdapter,
+  type OpenAIAttemptData,
+  type PoolAccess,
+} from '../v2/adapter'
 import { SessionPins } from '../v2/pins'
 import { installPoolHooks } from '../v2/setup'
 import { fakeOpenCode2Host, scope } from './fixtures/opencode2-host'
@@ -198,8 +205,20 @@ describe('vault failure reports on OpenCode 2', () => {
   })
 })
 
-async function recoveryFixture() {
+async function recoveryFixture({
+  authority = 'vault',
+  blockDispatch = false,
+}: {
+  authority?: 'host' | 'vault'
+  blockDispatch?: boolean
+} = {}) {
   const requestScope = scope('session-401')
+  const headerRequest = {
+    ...requestScope,
+    providerID: 'openai',
+    modelID: 'gpt-5.5',
+    accountId: VAULT_ROUTE,
+  }
   const report = mock((_payload: unknown) => {})
   Reflect.set(globalThis, routingKey, () => ({ report }))
   let current: ClaustrumScopedAttempt | undefined = receipt()
@@ -216,7 +235,10 @@ async function recoveryFixture() {
   const registry = {}
   const limits = {
     activity: createSessionActivityStore(),
-    forRequest: async () => undefined,
+    forRequest: async () =>
+      blockDispatch
+        ? { beforeDispatch: async () => ({ status: 'blocked' }) }
+        : undefined,
     bindings: () => [binding],
     accountKey: (id: string) =>
       id === VAULT_ROUTE ? binding.account : undefined,
@@ -251,7 +273,7 @@ async function recoveryFixture() {
       ],
       identities: () => new Set(['chatgpt-vault']),
       enrolled: () => true,
-      authority: async () => 'vault',
+      authority: async () => authority,
       snapshot: () => undefined,
       authorize,
       reportFailure,
@@ -276,6 +298,13 @@ async function recoveryFixture() {
     dropSignal,
     debug,
     dispatched,
+    activeAccount: () => openai.activeAccount(requestScope.sessionID),
+    accountHeaders: async () =>
+      (await openai.adapter.accountHeaders(
+        headerRequest,
+      )) as AccountHeadersResult<OpenAIAttemptData>,
+    choose: (phase: 'request' | 'retry') =>
+      openai.adapter.chooseAccount({ ...headerRequest, phase }),
     setReceipt(next: ClaustrumScopedAttempt | undefined) {
       current = next
     },
@@ -324,6 +353,95 @@ async function recoveryFixture() {
     },
   }
 }
+
+it('uses the account identity asserted by the receipt before the token claim', async () => {
+  const env = await recoveryFixture()
+  try {
+    env.setReceipt({
+      ...receipt(),
+      accessToken: chatgptAccessToken('chatgpt-claim'),
+    })
+    const { headers } = await env.accountHeaders()
+    expect(headers['chatgpt-account-id']).toBe('chatgpt-vault')
+  } finally {
+    await env.dispose()
+  }
+})
+
+it('returns the request session id with the vault account headers', async () => {
+  const env = await recoveryFixture()
+  try {
+    const { headers } = await env.accountHeaders()
+    expect(headers['session-id']).toBe('session-401')
+  } finally {
+    await env.dispose()
+  }
+})
+
+it('consumes the selected receipt and authorizes a second header request afresh', async () => {
+  const env = await recoveryFixture()
+  try {
+    expect(await env.choose('request')).toBe(VAULT_ROUTE)
+    await env.accountHeaders()
+    env.setReceipt({ ...receipt(), recordVersion: 8 })
+    const { attempt } = await env.accountHeaders()
+    expect(attempt).toMatchObject({
+      kind: 'vault',
+      receipt: { recordVersion: 8 },
+    })
+  } finally {
+    await env.dispose()
+  }
+})
+
+it('records a vault retry choice as active only after preparing its headers', async () => {
+  const env = await recoveryFixture()
+  try {
+    expect(await env.choose('retry')).toBe(VAULT_ROUTE)
+    expect(env.activeAccount()).toBeUndefined()
+    await env.accountHeaders()
+    expect(env.activeAccount()).toBe(VAULT_ROUTE)
+  } finally {
+    await env.dispose()
+  }
+})
+
+it('refuses vault headers when dispatch admission is blocked', async () => {
+  const env = await recoveryFixture({ blockDispatch: true })
+  try {
+    const result = await env.accountHeaders().then(
+      () => 'dispatched',
+      (reason: unknown) =>
+        reason instanceof OpenCode2AuthError ? reason.kind : reason,
+    )
+    expect(result).toBe('no-account')
+  } finally {
+    await env.dispose()
+  }
+})
+
+it('accepts a rotated receipt at header time when the host holds vault authority', async () => {
+  const env = await recoveryFixture({ authority: 'host' })
+  try {
+    const first = await env.send('host authority')
+    env.setReceipt({
+      ...receipt(),
+      recordVersion: 8,
+      accessToken: 'next-token',
+    })
+    await env.answer(first)
+    expect(await env.retry(1)).toEqual({ retry: true, delay: 0 })
+    const sent = await env.send('host authority').then(
+      (request) => request.headers.get('chatgpt-account-id'),
+      (reason: unknown) =>
+        reason instanceof OpenCode2AuthError ? reason.kind : reason,
+    )
+    expect(sent).toBe('chatgpt-vault')
+    expect(env.authorize).toHaveBeenCalledTimes(2)
+  } finally {
+    await env.dispose()
+  }
+})
 
 it('retries the attributable vault HTTP 401 once with a rotated receipt, even with another send in flight', async () => {
   const env = await recoveryFixture()
