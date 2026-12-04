@@ -50,9 +50,14 @@ describe('RawWebSocket Bun', () => {
       ws.addEventListener('message', (event) => {
         messages.push((event as { data: unknown }).data)
       })
-      await new Promise<void>((resolve) => {
-        ws.addEventListener('close', () => resolve())
-      })
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          ws.addEventListener('close', () => resolve())
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('timed out waiting for close')), 2_000),
+        ),
+      ])
       expect(messages).toEqual([text])
     } finally {
       ws.close()
