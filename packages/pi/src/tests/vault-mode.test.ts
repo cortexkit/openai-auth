@@ -688,6 +688,39 @@ describe('Pi in vault mode', () => {
     })
   }
 
+  test.each([
+    ['native login', NATIVE_ACCESS],
+    ['vault marker', VAULT_PLACEHOLDER_KEY],
+  ])(
+    'unreadable enrollment refuses a Pi request with the %s',
+    async (_label, apiKey) => {
+      await addExpiredLocalRow()
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+      writeFileSync(vaultPaths(stateDir, 'pi').tokenPath, '{invalid', {
+        mode: 0o600,
+      })
+      const target = vault()
+      const runtime = runtimeWith(target)
+      try {
+        expect(await runtime.readAuthority()).toBe('unreadable')
+        const events: AssistantMessageEvent[] = []
+        for await (const event of runtime.stream(MODEL, CONTEXT, {
+          transport: 'sse',
+          fetch: fakeFetch,
+          apiKey,
+        }))
+          events.push(event)
+        expect(codexTokens).toEqual([])
+        expect(refreshes).toBe(0)
+        expect(errorOf(events)).toBe(
+          "Request refused locally: the vault connection files for this host could not be read, so local accounts are not used. Check the plugin log, or move the plugin's files to a plain folder.",
+        )
+      } finally {
+        await runtime.dispose()
+      }
+    },
+  )
+
   test('approval during request storage read never polls the native login', async () => {
     const target = vault()
     const runtime = runtimeWith(target)

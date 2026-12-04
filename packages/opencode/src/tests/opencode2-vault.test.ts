@@ -318,6 +318,43 @@ function expectVaultRefusal(host: Host, cause: VaultModeRefusal) {
   )
 }
 
+it('unreadable enrollment refuses an OpenCode 2 plugin-owned request', async () => {
+  const files = poolFiles()
+  cleanups.push(() => rmSync(files.dir, { recursive: true, force: true }))
+  seedPool(files, 'main-first', [{ id: 'main' }])
+  const stateDir = join(files.dir, 'vault')
+  mkdirSync(stateDir, { mode: 0o700 })
+  writeFileSync(vaultPaths(stateDir, 'opencode').tokenPath, '{invalid', {
+    mode: 0o600,
+  })
+  const host = fakeOpenCode2Host()
+  const wire: string[] = []
+  const stop = await setupOpenAIAuth(host.ctx, {
+    paths: files.paths,
+    sidebarStateFile: join(files.dir, 'sidebar.json'),
+    slot: opencode1HostSlot(join(files.dir, 'auth.json')),
+    fence: async () => ({ open: true }),
+    heartbeat: false,
+    fetch: (async (input: unknown) => {
+      wire.push(String(input))
+      throw new Error('test network is disabled')
+    }) as unknown as typeof fetch,
+    vault: {
+      stateDir,
+      connectionFile: () => join(files.dir, 'no-daemon.json'),
+      pollIntervalMs: 0,
+    },
+  })
+  cleanups.push(async () => {
+    await stop?.()
+  })
+  await expectLocalRefusal(
+    host,
+    "Request refused locally: the vault connection files for this host could not be read, so local accounts are not used. Check the plugin log, or move the plugin's files to a plain folder.",
+  )
+  expect(wire).toEqual([])
+})
+
 /**
  * The receipts the vault authorized from here on, in order: the record
  * version each was served at and whether it was the token kept from an

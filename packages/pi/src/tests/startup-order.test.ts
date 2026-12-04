@@ -1,6 +1,7 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -9,12 +10,19 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as claustrum from '@cortexkit/common-auth/claustrum'
+import * as commandEngine from '@cortexkit/common-auth/commands'
+import { PrivateFileError } from '@cortexkit/common-auth/fs'
 import {
+  flushForTest,
   OpenAiVault,
+  vaultPaths,
   vaultStateDir,
 } from '@cortexkit/openai-auth-core/internal'
 import {
   createAgentSession,
+  type ExtensionAPI,
+  type ExtensionCommandContext,
   ModelRuntime,
   SessionManager,
 } from '@earendil-works/pi-coding-agent'
@@ -23,14 +31,201 @@ import {
   startMockDaemon,
   vaultLogin,
 } from '../../../core/src/tests/fixtures/mock-claustrum.ts'
+import extension from '../index.ts'
 import { PiOpenAIRuntime } from '../runtime.ts'
 import { VAULT_PLACEHOLDER_KEY } from '../vault-slot.ts'
 import { isolatePiAgentDir } from './test-isolation.ts'
 
-isolatePiAgentDir()
+const agentDir = isolatePiAgentDir()
 
 type Provider = NonNullable<ReturnType<ModelRuntime['getProvider']>>
 type ComposingRuntime = { composeProvider(id: string): Provider | undefined }
+
+const nativeAuth = `{
+  "openai-codex": {
+    "type": "oauth",
+    "access": "native-access",
+    "refresh": "native-refresh",
+    "expires": 1
+  },
+  "synthetic-provider": { "type": "api_key", "key": "other-key" }
+}\n`
+
+function prepareEnrollment(confirmed: boolean) {
+  const dir = agentDir()
+  const statePath = join(dir, 'openai-auth-state.json')
+  const env = {
+    PI_OPENAI_AUTH_FILE: join(dir, 'openai-auth.json'),
+    PI_OPENAI_AUTH_STATE_FILE: statePath,
+    PI_OPENAI_AUTH_SETTINGS_FILE: join(dir, 'openai-auth-settings.json'),
+    CLAUSTRUM_SUBC_CONNECTION: join(dir, 'no-daemon.json'),
+  }
+  const before = Object.keys(env).map((key) => [key, process.env[key]] as const)
+  const stateDir = vaultStateDir(statePath)
+  const { tokenPath } = vaultPaths(stateDir, 'pi')
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+  writeFileSync(
+    tokenPath,
+    confirmed
+      ? JSON.stringify({ token: 'ab'.repeat(32), token_generation: 1 })
+      : '{broken',
+    { mode: 0o600 },
+  )
+  Object.assign(process.env, env)
+  return {
+    stateDir,
+    restore() {
+      for (const [key, previous] of before) {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      }
+    },
+  }
+}
+
+function extensionHost() {
+  const handlers = new Map<string, () => Promise<void>>()
+  let command: Parameters<ExtensionAPI['registerCommand']>[1] | undefined
+  const registry = {
+    refresh() {},
+    async getApiKeyForProvider() {
+      throw new Error('test host must not resolve the native key')
+    },
+  }
+  const context = {
+    hasUI: false,
+    ui: { notify() {} },
+    sessionManager: { getSessionId: () => 'test-session' },
+    modelRegistry: registry,
+  } as unknown as ExtensionCommandContext
+  const pi = {
+    registerProvider() {},
+    registerCommand(_name: string, value: typeof command) {
+      command = value
+    },
+    on(
+      name: string,
+      run: (_event: unknown, ctx: ExtensionCommandContext) => Promise<void>,
+    ) {
+      handlers.set(name, () => run({}, context))
+    },
+  } as unknown as ExtensionAPI
+  return {
+    pi,
+    startSession: () => handlers.get('session_start')!(),
+    shutdown: () => handlers.get('session_shutdown')?.(),
+    command: () => command!.handler('', context),
+  }
+}
+
+test.each(['native login', 'absent file', 'confirmed vault'] as const)(
+  'Pi slot sync with %s touches auth.json only for confirmed vault',
+  async (scenario) => {
+    const confirmed = scenario === 'confirmed vault'
+    const absent = scenario === 'absent file'
+    const enrollment = prepareEnrollment(confirmed)
+    const authPath = join(agentDir(), 'auth.json')
+    const stashPath = join(enrollment.stateDir, 'pi-openai-codex-login.json')
+    if (!absent) writeFileSync(authPath, nativeAuth, { mode: 0o600 })
+    writeFileSync(stashPath, 'legacy-stash', { mode: 0o600 })
+    const host = extensionHost()
+    const locks = await import(
+      new URL(
+        './lock.js',
+        import.meta.resolve('@cortexkit/common-auth/pi-slot'),
+      ).href
+    )
+    const acquire = spyOn(locks, 'acquirePiLock')
+    const sync = PiOpenAIRuntime.prototype.syncVaultSlot
+    let runtime: PiOpenAIRuntime | undefined
+    const capture = spyOn(
+      PiOpenAIRuntime.prototype,
+      'syncVaultSlot',
+    ).mockImplementation(function (this: PiOpenAIRuntime, refresh, explicit) {
+      runtime = this
+      return sync.call(this, refresh, explicit)
+    })
+    const assertSlot = () => {
+      if (confirmed) {
+        expect(JSON.parse(readFileSync(authPath, 'utf8'))).toEqual({
+          'openai-codex': { type: 'api_key', key: VAULT_PLACEHOLDER_KEY },
+          'synthetic-provider': { type: 'api_key', key: 'other-key' },
+        })
+        expect(existsSync(stashPath)).toBe(false)
+      } else {
+        if (absent) expect(existsSync(authPath)).toBe(false)
+        else expect(readFileSync(authPath)).toEqual(Buffer.from(nativeAuth))
+        expect(readFileSync(stashPath, 'utf8')).toBe('legacy-stash')
+        expect(acquire.mock.calls.some((args) => args[0] === authPath)).toBe(
+          false,
+        )
+      }
+    }
+    try {
+      await extension(host.pi)
+      expect(await runtime!.readAuthority()).toBe(
+        confirmed ? 'vault' : 'unreadable',
+      )
+      assertSlot()
+      await host.startSession()
+      assertSlot()
+      await runtime!.syncVaultSlot(undefined, true)
+      assertSlot()
+      expect(capture).toHaveBeenCalledTimes(3)
+    } finally {
+      acquire.mockRestore()
+      capture.mockRestore()
+      await host.shutdown()
+      enrollment.restore()
+    }
+  },
+)
+
+test('registered /openai shows unreadable enrollment even if slot sync refuses the path', async () => {
+  const enrollment = prepareEnrollment(false)
+  const authPath = join(agentDir(), 'auth.json')
+  writeFileSync(authPath, nativeAuth, { mode: 0o600 })
+  const host = extensionHost()
+  const sync = spyOn(PiOpenAIRuntime.prototype, 'syncVaultSlot')
+  const readEnrollment = spyOn(claustrum, 'readClaustrumEnrollmentStatus')
+  let rendered: commandEngine.CommandDialogPayload | undefined
+  const render = spyOn(commandEngine, 'runPiCommandMenu').mockImplementation(
+    async (menu) => {
+      rendered = await menu.open({ notify() {} })
+    },
+  )
+  try {
+    await extension(host.pi)
+    const refusal = new PrivateFileError(agentDir(), 'safe-parent', {
+      code: 'ERR_PRIVATE_FILES_SECURITY',
+      reason: 'reparse-point',
+    })
+    sync.mockRejectedValueOnce(refusal)
+    readEnrollment.mockRejectedValue(refusal)
+    await host.command()
+    expect(sync).toHaveBeenCalledTimes(2)
+    const vault = rendered?.menu.sections.find(
+      (section) => section.id === 'vault',
+    )
+    expect(vault?.lines).toContain(
+      'Pi (openai-auth-pi): enrollment stopped (unreadable-state).',
+    )
+    expect(vault?.lines).toContain(`Last error: ${refusal.message}`)
+    expect(readFileSync(authPath)).toEqual(Buffer.from(nativeAuth))
+    await flushForTest()
+    const log = readFileSync(join(agentDir(), 'pi-openai-auth.log'), 'utf8')
+    expect(log).toContain(
+      '[commands] Pi could not sync the vault login slot before opening /openai',
+    )
+    expect(log).toContain('reparse-point')
+  } finally {
+    readEnrollment.mockRestore()
+    sync.mockRestore()
+    render.mockRestore()
+    await host.shutdown()
+    enrollment.restore()
+  }
+})
 
 // The SDK constructs its own ModelRuntime and loads the extension through Pi's
 // real loader. These observers delegate unchanged; they only record the order.

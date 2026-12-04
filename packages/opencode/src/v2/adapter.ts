@@ -1129,6 +1129,10 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     // Vault mode: only the vault's accounts serve this host.
     const vaultMode = modeAuthority !== undefined && modeAuthority !== 'local'
     const routingEnabled = vaultMode && hasVaultRoutingAccessor()
+    const unreachableCause =
+      modeAuthority === 'unreadable'
+        ? 'vault-enrollment-unreadable'
+        : 'vault-unreachable'
     const vaultRefusal = (
       cause: 'vault-refused' | 'vault-unreachable' = 'vault-refused',
     ) =>
@@ -1138,7 +1142,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         sessionID: input.sessionID,
         requestKind: input.kind,
         message: vaultModeRefusalText(
-          cause,
+          cause === 'vault-unreachable' ? unreachableCause : cause,
           vault?.name ?? 'openai-auth-opencode',
         ),
       })
@@ -2176,13 +2180,15 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         (!resetWake || vaultUnreachable) &&
         (targets.length === 0 || refused.size > 0)
       ) {
-        const cause = vaultUnreachable
-          ? 'vault-unreachable'
+        const routeCause = vaultUnreachable
+          ? unreachableCause
           : refused.size > 0
             ? 'vault-refused'
             : quotaMinimumBlocked
               ? 'quota-minimum'
               : vaultModeNoRouteCause(vault)
+        const cause =
+          routeCause === 'vault-unreachable' ? unreachableCause : routeCause
         log?.warn(
           'vault mode: no vault account can serve; refusing the request',
           {
@@ -2378,11 +2384,12 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         })
       }
       // In vault mode no pool row is sent with, so only the vault is asked.
-      const inVault = vault && (await vault.authority()) !== 'local'
+      const authority = await vault?.authority()
+      const inVault = authority !== undefined && authority !== 'local'
       signal?.throwIfAborted()
       if (authRetry) {
         const route = inVault
-          ? vault.routes().find(({ id }) => id === accountId)
+          ? vault?.routes().find(({ id }) => id === accountId)
           : undefined
         if (
           route?.kind !== 'oauth' ||
@@ -2420,7 +2427,12 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           )
           throw refuse(
             unreachable
-              ? vaultModeRefusalText('vault-unreachable', vault.name)
+              ? vaultModeRefusalText(
+                  authority === 'unreadable'
+                    ? 'vault-enrollment-unreadable'
+                    : 'vault-unreachable',
+                  vault.name,
+                )
               : undefined,
           )
         }

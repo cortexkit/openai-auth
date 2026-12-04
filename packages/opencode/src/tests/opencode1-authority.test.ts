@@ -309,9 +309,12 @@ test('OpenCode1 unreadable authority refuses without parsing a malformed local s
     method: 'POST',
     body: JSON.stringify({ model: 'gpt-5.4', input: [], stream: false }),
   })
-  expect(await response.text()).toContain('Request refused locally')
   expect(wire).toEqual([])
   expect(readFileSync(configPath)).toEqual(before)
+  expect(response.status).toBe(401)
+  expect(await response.text()).toBe(
+    "Request refused locally: the vault connection files for this host could not be read, so local accounts are not used. Check the plugin log, or move the plugin's files to a plain folder.",
+  )
 })
 
 test('OpenCode1 enrollment during request body await prevents physical local dispatch', async () => {

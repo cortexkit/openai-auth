@@ -73,6 +73,12 @@ Insula background quota includes its `credits` spend pool as well as usage windo
 
 Disconnecting OpenCode or Pi makes its local pool eligible again. Pi's previous sign-in is not restored; sign in to Pi again if needed. OpenCode may still need to transfer its old slot login into the pool, as described below.
 
+### When the vault connection files cannot be read
+
+On Windows, the plugin refuses to open private files through a link or junction anywhere in the path. If it cannot read the vault connection files, it stops using local accounts without assuming the host is connected. A request that cannot be served for this reason says the vault connection files could not be read. In Pi, this leaves `auth.json` and the existing sign-in alone, and `/openai` can still show the error in its Vault section.
+
+Replace the link or junction with a plain folder, or set `PI_OPENAI_AUTH_FILE` and `PI_OPENAI_AUTH_STATE_FILE` (in OpenCode, `OPENCODE_OPENAI_AUTH_FILE` and `OPENCODE_OPENAI_AUTH_STATE_FILE`) to files in a plain folder. See [Troubleshooting](troubleshooting.md#vault-connection-files-could-not-be-read) for the request message and where to find the refused path.
+
 ### OpenCode's login slot in vault mode
 
 In OpenCode's vault mode, real logins in OpenCode 1's `openai` slot stay unused. Neither the initial main login nor later replacements are transferred from that slot into the [account pool](accounts-and-routing.md#the-account-pool). After OpenCode disconnects, the slot login moves into the pool on the next request or a periodic check, within about a minute. Use the vault login method while connected; [OpenCode 2's browser and headless pool logins](opencode-2.md#signing-in) refuse to add local credentials until OpenCode disconnects.
@@ -83,7 +89,7 @@ Do not delete OpenCode 1's placeholder as a repair: OpenCode 1 installs the plug
 
 ### Pi in vault mode
 
-On Pi, use `openai-codex/<model>` in both local and vault mode. While Pi is connected to the vault, its own ChatGPT sign-in is replaced by a non-secret placeholder in Pi's `auth.json` before reloading auth. No copy is kept. If the vault lacks that sign-in, import it **before connecting** with `ck auth import --source pi`; the plugin cannot import it into the vault for you.
+On Pi, use `openai-codex/<model>` in both local and vault mode. When the plugin confirms enrollment, it replaces Pi's own ChatGPT sign-in with a non-secret placeholder in Pi's `auth.json` before reloading auth. No copy is kept. If the vault lacks that sign-in, import it **before connecting** with `ck auth import --source pi`; the plugin cannot import it into the vault for you.
 
 Disconnecting removes only the placeholder before removing Pi's vault token; the previous sign-in is not restored. Sign in to Pi again to use its own ChatGPT account. A legacy stash file under the vault state directory is deleted without being read; a symlink at that path is refused.
 

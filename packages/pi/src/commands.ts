@@ -29,6 +29,7 @@ import {
 } from '@cortexkit/openai-auth-core'
 import {
   beginAccountLogin,
+  createLogger,
   type OAuthQuotaSnapshot,
   type VaultWaitOptions,
 } from '@cortexkit/openai-auth-core/internal'
@@ -326,8 +327,15 @@ async function runOpenAiCommand(
     return
   }
   dependencies.onContext?.(ctx)
-  if (dependencies.afterApply) await dependencies.afterApply()
-  else await pool.syncVaultSlot?.(() => ctx.modelRegistry.refresh(), true)
+  try {
+    if (dependencies.afterApply) await dependencies.afterApply()
+    else await pool.syncVaultSlot?.(() => ctx.modelRegistry.refresh(), true)
+  } catch (error) {
+    createLogger('commands').warn(
+      'Pi could not sync the vault login slot before opening /openai',
+      { error },
+    )
+  }
   // Take the token Pi holds for its login now, as a request would, so the
   // menu knows which account Pi signs in with. Not in vault mode: asking Pi
   // for the key makes Pi refresh and store an expired login.

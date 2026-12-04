@@ -1,9 +1,10 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ClaustrumUnreachableError } from '@cortexkit/common-auth/claustrum'
+import * as claustrum from '@cortexkit/common-auth/claustrum'
+import { PrivateFileError } from '@cortexkit/common-auth/fs'
 
 import { flushForTest, initLogger, resetLoggerForTest } from '../logger'
 import { OpenAiVault } from '../vault'
@@ -54,6 +55,62 @@ test('authority is logged once when first read and again only when it changes', 
   expect(lines.join('\n')).not.toContain('ab'.repeat(32))
 })
 
+test('unreadable authority logs typed causes only on transitions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'openai-unreadable-log-'))
+  const vault = new OpenAiVault({ host: 'pi', stateDir: join(dir, 'vault') })
+  const logFile = join(dir, 'vault.log')
+  resetLoggerForTest()
+  initLogger({ file: logFile, level: 'info' })
+  cleanups.push(async () => {
+    resetLoggerForTest()
+    vault.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+  expect(await vault.authority()).toBe('local')
+  await mkdir(join(dir, 'vault'), { mode: 0o700, recursive: true })
+  // A malformed record must not leak its bytes into the log.
+  await writeFile(vault.paths.tokenPath, '{synthetic-secret', { mode: 0o600 })
+  expect(await vault.authority()).toBe('unreadable')
+  expect(await vault.authority()).toBe('unreadable')
+  await rm(vault.paths.tokenPath)
+  expect(await vault.authority()).toBe('local')
+  await writeFile(vault.paths.tokenPath, '{synthetic-secret', { mode: 0o600 })
+  const failingPath = join(dir, 'linked-parent')
+  const read = spyOn(
+    claustrum,
+    'readClaustrumEnrollmentStatus',
+  ).mockRejectedValue(
+    new PrivateFileError(failingPath, 'safe-parent', {
+      code: 'ERR_PRIVATE_FILES_SECURITY',
+      reason: 'reparse-point',
+    }),
+  )
+  try {
+    expect(await Promise.all([vault.authority(), vault.authority()])).toEqual([
+      'unreadable',
+      'unreadable',
+    ])
+  } finally {
+    read.mockRestore()
+  }
+  await flushForTest()
+  const text = readFileSync(logFile, 'utf8')
+  const unreadable = text
+    .split('\n')
+    .filter(
+      (line) =>
+        line.includes('vault authority') &&
+        line.includes('"authority":"unreadable"'),
+    )
+  expect(unreadable).toHaveLength(2)
+  expect(unreadable[0]).toContain('"reason":"invalid-state"')
+  expect(unreadable[1]).toContain('"code":"ERR_PRIVATE_FILES_SECURITY"')
+  expect(unreadable[1]).toContain('"stage":"safe-parent"')
+  expect(unreadable[1]).toContain('"reason":"reparse-point"')
+  expect(unreadable[1]).toContain(`"path":${JSON.stringify(failingPath)}`)
+  expect(text).not.toContain('synthetic-secret')
+})
+
 for (const reason of [
   'host-accessor-missing',
   'host-accessor-failed',
@@ -66,7 +123,7 @@ for (const reason of [
       stateDir: join(dir, 'vault'),
       pollIntervalMs: 0,
       connectScoped: async () => {
-        throw new ClaustrumUnreachableError(reason)
+        throw new claustrum.ClaustrumUnreachableError(reason)
       },
     })
     const logFile = join(dir, 'vault.log')

@@ -18,10 +18,18 @@ import {
   openAiLimitMessages,
   openAiTerminalFacts,
 } from '../quota-refusal'
+import { VAULT_MODE_REFUSALS } from '../vault'
 
 const now = 1800000000000
 const a = { namespace: 'terminal', accountId: 'a', incarnation: '1' }
 const b = { ...a, accountId: 'b' }
+
+test('the unreadable enrollment refusal does not trigger a retry', () => {
+  expect(
+    hasUnsafeWording(VAULT_MODE_REFUSALS['vault-enrollment-unreadable']),
+  ).toBe(false)
+})
+
 function body(result: BuiltRefusal): string {
   if (result.kind === 'throw') throw new Error('expected a wire refusal')
   return result.body

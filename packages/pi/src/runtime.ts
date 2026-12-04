@@ -88,6 +88,7 @@ import {
   startVaultRoutingWait,
   ttlForModel,
   uuidV7,
+  VAULT_MODE_REFUSALS,
   VAULT_REQUEST_ROSTER_WAIT_MS,
   VAULT_ROUTING_REFUSAL_MESSAGE,
   VaultBillingAttempt,
@@ -538,8 +539,8 @@ export class PiOpenAIRuntime {
    */
   syncVaultSlot(refresh?: () => unknown, explicit = false): Promise<void> {
     return this.withSlot(async () => {
-      await this.reconcileSlot(explicit)
-      if (!isVaultHosted() && this.slotNeedsRefresh && refresh) {
+      const diskMode = await this.reconcileSlot(explicit)
+      if (diskMode && !isVaultHosted() && this.slotNeedsRefresh && refresh) {
         await refresh()
         this.slotNeedsRefresh = false
       }
@@ -566,18 +567,26 @@ export class PiOpenAIRuntime {
     })
   }
 
-  private async reconcileSlot(explicit = false): Promise<void> {
+  private async reconcileSlot(explicit = false): Promise<boolean> {
     const authority = await this.readAuthority()
     // The hosted provider uses an in-memory key, never Pi's auth.json slot.
-    if (authority === 'host') return
-    const mode = authority !== 'local'
+    if (authority === 'host') return false
+    // Even inspecting the slot can change its permissions. Leave it alone
+    // until the enrollment files can be read again.
+    if (authority === 'unreadable') {
+      this.slotVaultMode = undefined
+      return false
+    }
     // Background ticks only read enrollment. An explicit sync or an unknown
     // slot state must reconcile under the helper's lock even in the same mode.
-    if (mode === this.slotVaultMode && !explicit) return
+    if ((authority === 'vault') === this.slotVaultMode && !explicit) return true
     const previousMode = this.slotVaultMode
     this.slotVaultMode = undefined
     const before = await this.vaultSlot().inspect()
-    if (isVaultHosted()) return
+    const inspectedAuthority = await this.readAuthority()
+    if (inspectedAuthority === 'host' || inspectedAuthority === 'unreadable')
+      return false
+    const mode = inspectedAuthority === 'vault'
     if (mode) await this.vaultSlot().enterVault()
     else await this.vaultSlot().exitVault()
     this.slotNeedsRefresh =
@@ -588,14 +597,16 @@ export class PiOpenAIRuntime {
     // Another process can change enrollment while the slot helper waits for
     // its auth.json lock. Reconcile that change after the locked update finishes.
     const currentAuthority = await this.readAuthority()
-    if (currentAuthority === 'host') return
-    const currentMode = currentAuthority !== 'local'
+    if (currentAuthority === 'host' || currentAuthority === 'unreadable')
+      return false
+    const currentMode = currentAuthority === 'vault'
     if (currentMode !== mode) {
       if (currentMode) await this.vaultSlot().enterVault()
       else await this.vaultSlot().exitVault()
       this.slotNeedsRefresh = true
     }
     this.slotVaultMode = currentMode
+    return true
   }
 
   /** Starts the first readings and keeps idle pool rows up to date. */
@@ -961,7 +972,14 @@ export class PiOpenAIRuntime {
             authority !== 'local' &&
             options?.apiKey !== VAULT_PLACEHOLDER_KEY
           ) {
-            outer.push(errorEvent(model, VAULT_SLOT_REFUSAL))
+            outer.push(
+              errorEvent(
+                model,
+                authority === 'unreadable'
+                  ? VAULT_MODE_REFUSALS['vault-enrollment-unreadable']
+                  : VAULT_SLOT_REFUSAL,
+              ),
+            )
             return
           }
           execution.canWait = !!setWorkingMessage && !waited
@@ -1115,6 +1133,12 @@ export class PiOpenAIRuntime {
     const authority = await this.readAuthority()
     const vaultMode = authority !== 'local'
     const vaultRetry = execution.vaultRetry
+    const unreadableRefusal = {
+      kind: 'blocked',
+      block: { reason: 'no-credential' },
+      refusal: 'vault-enrollment-unreadable',
+    } as const
+    if (vaultRetry && authority === 'unreadable') return unreadableRefusal
     if (
       vaultRetry &&
       ((authority !== 'host' && authority !== 'vault') ||
@@ -1138,6 +1162,7 @@ export class PiOpenAIRuntime {
     const mode: RoutingMode = settings?.routing?.mode ?? 'main-first'
     let vaultRefused = false
     let vaultUnreachable = false
+    let unreadableDuringRetry = false
     let candidates = 0
     let quotaFiltered = false
     const route: PiRouteContext<StreamAttempt> = {
@@ -1199,6 +1224,7 @@ export class PiOpenAIRuntime {
                 vaultRetry &&
                   (async (receipt) => {
                     const authority = await this.readAuthority()
+                    unreadableDuringRetry = authority === 'unreadable'
                     return (
                       (authority === 'host' || authority === 'vault') &&
                       !options?.signal?.aborted &&
@@ -1272,6 +1298,7 @@ export class PiOpenAIRuntime {
           // Vault mode admits subscription logins, not paid keys. Without a
           // routing answer Pi can still use its order for those logins.
           const currentAuthority = await this.readAuthority()
+          unreadableDuringRetry = currentAuthority === 'unreadable'
           if (currentAuthority !== 'host' && currentAuthority !== 'vault')
             return refused
           return undefined
@@ -1311,25 +1338,33 @@ export class PiOpenAIRuntime {
       },
     }
     const result = await routePiRequest(route, vaultRetry)
+    if (result.kind === 'vault-refused' && unreadableDuringRetry)
+      return unreadableRefusal
+    const unreachableRefusal =
+      authority === 'unreadable'
+        ? 'vault-enrollment-unreadable'
+        : 'vault-unreachable'
     if (result.kind === 'vault-refused' && vaultUnreachable)
       return {
         kind: 'blocked',
         block: { reason: 'no-credential' },
-        refusal: 'vault-unreachable',
+        refusal: unreachableRefusal,
       }
     if (result.kind === 'blocked') {
       // Vault mode never falls back to a local account: a request no vault
       // account could take is refused with a fixed text naming the cause.
       // An admission refusal on quota keeps its own message.
-      if (vaultMode && (candidates === 0 || vaultRefused))
+      if (vaultMode && (candidates === 0 || vaultRefused)) {
+        const cause = vaultUnreachable
+          ? 'vault-unreachable'
+          : vaultRefused
+            ? 'vault-refused'
+            : vaultModeNoRouteCause(this.vault)
         return {
           ...result,
-          refusal: vaultUnreachable
-            ? 'vault-unreachable'
-            : vaultRefused
-              ? 'vault-refused'
-              : vaultModeNoRouteCause(this.vault),
+          refusal: cause === 'vault-unreachable' ? unreachableRefusal : cause,
         }
+      }
       if (quotaFiltered && result.block.reason === 'no-credential')
         return { ...result, block: { reason: 'quota-minimum' } }
       if (vaultMode && result.block.reason === 'no-credential')

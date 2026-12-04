@@ -56,6 +56,7 @@ import {
   vaultAuthority,
 } from '@cortexkit/common-auth/claustrum'
 import { CommandError } from '@cortexkit/common-auth/commands'
+import { PrivateFileError } from '@cortexkit/common-auth/fs'
 import { projectQuota, type QuotaMap } from '@cortexkit/common-auth/quota'
 import {
   normalizeInsulaCodexQuota,
@@ -164,6 +165,7 @@ export const VAULT_REQUEST_ROSTER_WAIT_MS = 2_000
  */
 export type VaultModeRefusal =
   | 'vault-unreachable'
+  | 'vault-enrollment-unreadable'
   | 'vault-empty'
   | 'vault-no-grant'
   | 'vault-grant-unreached'
@@ -172,6 +174,7 @@ export type VaultModeRefusal =
 /** Every vault-mode refusal cause, for telling them from a host's own causes. */
 export const VAULT_MODE_REFUSAL_CAUSES: readonly VaultModeRefusal[] = [
   'vault-unreachable',
+  'vault-enrollment-unreadable',
   'vault-empty',
   'vault-no-grant',
   'vault-grant-unreached',
@@ -192,6 +195,8 @@ export const VAULT_MODE_REFUSALS: Record<
 > = {
   'vault-unreachable':
     'Request refused locally: this host is connected to the credential vault, which could not be reached, and local accounts are not used while it is connected. Start the vault and connect accounts in it, or disconnect this host from the vault.',
+  'vault-enrollment-unreadable':
+    "Request refused locally: the vault connection files for this host could not be read, so local accounts are not used. Check the plugin log, or move the plugin's files to a plain folder.",
   'vault-empty':
     'Request refused locally: this host is connected to the credential vault, which serves it no usable OpenAI account, and local accounts are not used while it is connected. Connect accounts in the vault, or disconnect this host from the vault.',
   'vault-grant-unreached': `Request refused locally: this host is connected to the credential vault, whose grant for it reaches no ChatGPT login, and local accounts are not used while it is connected. Logins without the openai-native category are not reached: run ${VAULT_RECLASSIFY_COMMAND} to fill empty category sets, then check the CATEGORIES column with ck auth status. Or disconnect this host from the vault.`,
@@ -461,22 +466,56 @@ export class OpenAiVault {
       .join('|')
   }
 
+  // Shared authority decides which records are trustworthy. Read the status
+  // for diagnostics only, without using the diagnostic read to change modes.
+  async #unreadableCause() {
+    try {
+      const status = await readClaustrumEnrollmentStatus(this.paths, this.name)
+      return {
+        reason:
+          'proposedName' in status && status.proposedName !== this.name
+            ? 'wrong-consumer'
+            : 'enrollment-status-changed',
+      }
+    } catch (error) {
+      if (error instanceof PrivateFileError)
+        return {
+          code: error.code,
+          stage: error.stage,
+          reason: error.reason,
+          path: error.path,
+        }
+      return {
+        reason:
+          error instanceof ClaustrumConsumerError
+            ? error.kind
+            : 'unreadable-state',
+      }
+    }
+  }
+
   /** Read authority before a request, menu action or background pass, including changes to the host marker. */
   async authority(): Promise<'host' | 'vault' | 'local' | 'unreadable'> {
     const key = this.#enrollmentKey()
     const mode = await vaultAuthority(this.paths, this.name)
-    if (key === this.#enrollmentKey()) {
-      // One line per process when authority is first read, then one per change
-      // (connect, disconnect, a host marker), so an operator can read from the
-      // log whether this process serves through Thalamus, the vault or local
-      // accounts. Requests call this every time; only a change is logged.
-      if (mode !== this.#authority)
-        log.info('vault authority', { host: this.host, authority: mode })
-      this.#authority = mode
-      this.#authorityKey = key
-      return mode
-    }
-    return 'unreadable'
+    const cause =
+      mode === 'unreadable' &&
+      this.#authority !== mode &&
+      key === this.#enrollmentKey()
+        ? await this.#unreadableCause()
+        : undefined
+    const stable = key === this.#enrollmentKey()
+    const authority = stable ? mode : 'unreadable'
+    // Requests read authority every time; log only the first value and each change.
+    if (authority !== this.#authority)
+      log.info('vault authority', {
+        host: this.host,
+        authority,
+        ...(stable ? cause : { reason: 'enrollment-files-changed' }),
+      })
+    this.#authority = authority
+    this.#authorityKey = stable ? key : undefined
+    return authority
   }
 
   /**

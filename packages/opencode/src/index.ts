@@ -2642,10 +2642,21 @@ export async function CodexAuthPlugin(
           // Credential resolution can yield to enrollment in another process.
           // A vault receipt identifies the credential served by the vault;
           // without one, this bearer came from the host login or local pool.
-          if (!vaultReceipt && (await vault.authority()) !== 'local') {
+          const sendAuthority = vaultReceipt
+            ? undefined
+            : await vault.authority()
+          if (sendAuthority !== undefined && sendAuthority !== 'local') {
             return Response.json(
               {
-                error: { message: LOCAL_CREDENTIAL_REFUSALS['vault-refused'] },
+                error: {
+                  message:
+                    sendAuthority === 'unreadable'
+                      ? vaultModeRefusalText(
+                          'vault-enrollment-unreadable',
+                          vault.name,
+                        )
+                      : LOCAL_CREDENTIAL_REFUSALS['vault-refused'],
+                },
               },
               { status: 400 },
             )
@@ -4084,6 +4095,7 @@ export async function CodexAuthPlugin(
           sessionId: string | undefined,
           parentSessionId: string | undefined,
           generation: number,
+          enrollmentUnreadable = false,
         ): Promise<Response> {
           const readinessDeadline =
             performance.now() + VAULT_FIRST_ROSTER_WAIT_MS
@@ -4230,6 +4242,8 @@ export async function CodexAuthPlugin(
             blocked: (block, quotas, cause) => {
               if (block.reason === 'no-credential') {
                 if (vaultUnreachable) cause = 'vault-unreachable'
+                if (enrollmentUnreadable && cause === 'vault-unreachable')
+                  cause = 'vault-enrollment-unreadable'
                 // Routing has already tried every row that could serve, so
                 // a missing main must not prevent a healthy fallback send.
                 if (loginRequired && !isVaultModeRefusal(cause))
@@ -4325,6 +4339,7 @@ export async function CodexAuthPlugin(
                 sidebarSessionId,
                 sidebarParentSessionId,
                 ++mainIdentityGeneration,
+                authority === 'unreadable',
               )
             }
 
@@ -4335,7 +4350,8 @@ export async function CodexAuthPlugin(
               refresh?: string
               expires?: number
             } = await getAuth()
-            if ((await vault.authority()) !== 'local') {
+            const currentAuthority = await vault.authority()
+            if (currentAuthority !== 'local') {
               init = await materializeRequestInit(requestInput, init)
               return servePooled(
                 requestInput,
@@ -4344,6 +4360,7 @@ export async function CodexAuthPlugin(
                 sidebarSessionId,
                 sidebarParentSessionId,
                 ++mainIdentityGeneration,
+                currentAuthority === 'unreadable',
               )
             }
             const myGeneration = ++mainIdentityGeneration

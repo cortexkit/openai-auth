@@ -40,6 +40,12 @@ If OpenCode refuses startup because old and runtime credentials conflict, follow
 
 The **Auth doctor** in the `opencode auth login` menu checks stored credentials and offers repairs; see [Commands](commands.md#from-a-terminal-without-a-tui-session). If it reports an [untagged pool placeholder](accounts-and-routing.md#the-account-pool) or [old vault tombstone](vault.md#leftovers-from-earlier-versions), a login has been replaced by a marker, not a usable token. Follow the linked migration or vault guidance to restore access.
 
+## Vault connection files could not be read
+
+> Request refused locally: the vault connection files for this host could not be read, so local accounts are not used. Check the plugin log, or move the plugin's files to a plain folder.
+
+Look for `vault authority` with `unreadable` in the plugin log. On Windows, the plugin refuses private files if any part of their path is a link or junction; the log identifies the path that failed the check. Replace the link or junction with a plain folder, or point `PI_OPENAI_AUTH_FILE` and `PI_OPENAI_AUTH_STATE_FILE` (in OpenCode, `OPENCODE_OPENAI_AUTH_FILE` and `OPENCODE_OPENAI_AUTH_STATE_FILE`) at files in a plain folder. The vault connection files are next to the account state file, under `openai-auth-vault`. Changing those overrides does not move Pi's own `auth.json` or make a linked Pi agent folder safe to write there.
+
 ## OpenCode 2 says `Model unavailable` or `OPENAI_API_KEY is not set` after upgrading from OpenCode 1
 
 If you used openai-auth on OpenCode 1, its `auth.json` holds the plugin's placeholder under `openai`. The first time OpenCode 2.3 or later starts with a new database, it imports that file and makes the placeholder your active OpenAI sign-in. The placeholder isn't a usable login, and openai-auth doesn't treat it as one of its own sign-ins, so OpenCode fails the request before it is sent:
