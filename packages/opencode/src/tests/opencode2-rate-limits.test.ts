@@ -170,6 +170,7 @@ describe('when every account is marked', () => {
   it('sends with the marked account instead of rejecting before the provider', async () => {
     const host = await location(store(['a']))
     const first = await send(host, 'first', usageLimit)
+    expect(first).toBe('Bearer a-token')
     const result = await send(host, 'next').then(
       (authorization) => ({ kind: 'sent', authorization }),
       () => ({ kind: 'refused' }),
