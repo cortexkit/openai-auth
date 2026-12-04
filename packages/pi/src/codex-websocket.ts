@@ -19,7 +19,13 @@ type WebSocketAttempt = {
   token: string
   owner: object
   session: PiCodexWireSession | undefined
-  onSend(headers: Headers, frame: string, url: string): void
+  onSend(
+    headers: Headers,
+    frame: string,
+    url: string,
+    body: Record<string, unknown> | undefined,
+    socket: symbol,
+  ): void
   onMessage(data: string): void
 }
 
@@ -70,6 +76,7 @@ let installCount = 0
 let originalWebSocket: unknown
 
 class PiRawCodexWebSocket extends RawWebSocket {
+  private readonly socketId = Symbol()
   private readonly binding: Pick<
     WebSocketAttempt,
     'endpoint' | 'token' | 'owner'
@@ -135,12 +142,14 @@ class PiRawCodexWebSocket extends RawWebSocket {
     if (!this.activeAttempt && this.cacheKey && this.readyState === 1)
       cachedSockets.set(this.cacheKey, this)
     this.activeAttempt = attempt
-    const frame = shapePiCodexWebSocketFrame(data, attempt.session)
+    const { frame, body } = shapePiCodexWebSocketFrame(data, attempt.session)
     super.send(frame)
     attempt.onSend(
       new Headers(this.upgradeHeaders),
       frame,
       this.binding.endpoint,
+      body,
+      this.socketId,
     )
   }
 }

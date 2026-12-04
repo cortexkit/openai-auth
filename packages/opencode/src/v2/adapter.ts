@@ -83,6 +83,7 @@ import {
 import type { PoolRow } from '@cortexkit/common-auth/store'
 import {
   type AccountStorage,
+  BILLING_NOT_CHAINED,
   buildOpenAiQuotaRefusal,
   CODEX_CLIENT_HEADERS,
   chooseVaultRouting,
@@ -121,6 +122,8 @@ import {
   ttlForModel,
   VAULT_ROUTING_REFUSAL_MESSAGE,
   VaultBillingAttempt,
+  type VaultBillingChain,
+  VaultBillingChainHistory,
   type VaultBillingWarming,
   type VaultRoutingFeedback,
   type VaultRoutingResponse,
@@ -641,6 +644,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     Pick<ClaustrumScopedAttempt, 'accountIdentity' | 'credentialId'>
   >()
   const billing = new WeakMap<Attempt<OpenAIAttemptData>, VaultBillingAttempt>()
+  const billingChains = new VaultBillingChainHistory(DEFAULT_MAX_RECORDS)
   let transformationLogs: WeakSet<Attempt<OpenAIAttemptData>> | undefined
   const chainedRequests = new WeakMap<Attempt<OpenAIAttemptData>, boolean>()
   const billingCounts = new Map<string, number>()
@@ -654,7 +658,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     )
       return undefined
     const receipt = attempt.data.receipt
-    return (model: string) => {
+    return (model: string, chain: VaultBillingChain) => {
       const key = `${attempt.sessionID}\u0000${attempt.kind}`
       const count = (billingCounts.get(key) ?? 0) + 1
       billingCounts.set(key, count)
@@ -662,18 +666,17 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         const oldest = billingCounts.keys().next().value
         if (oldest !== undefined) billingCounts.delete(oldest)
       }
-      billing.set(
-        attempt,
-        new VaultBillingAttempt(
-          attempt.sessionID,
-          receipt,
-          attempt.kind,
-          model,
-          count,
-          deps.cacheWarming,
-          attempt.data?.kind === 'vault' && attempt.data.freeQuota,
-        ),
+      const record = new VaultBillingAttempt(
+        attempt.sessionID,
+        receipt,
+        attempt.kind,
+        model,
+        count,
+        deps.cacheWarming,
+        attempt.data?.kind === 'vault' && attempt.data.freeQuota,
       )
+      record.sentWithChain(chain)
+      billing.set(attempt, record)
     }
   }
   const observeRequest = (
@@ -685,7 +688,19 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     return (body: Record<string, unknown>) => {
       chainedRequests.set(attempt, 'previous_response_id' in body)
       transformationLogs?.delete(attempt)
-      if (typeof body.model === 'string') bill?.(body.model)
+      const identity =
+        attempt.data?.kind === 'vault'
+          ? attempt.data.receipt.accountIdentity
+          : attempt.data?.identity
+      const chain = websocket
+        ? billingChains.observe(
+            attempt.sessionID,
+            attempt.kind,
+            identity ?? attempt.accountId,
+            body,
+          )
+        : BILLING_NOT_CHAINED
+      if (typeof body.model === 'string') bill?.(body.model, chain)
       if (websocket) recordAttemptSend(attempt)
     }
   }
@@ -3219,6 +3234,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       authRetries.clear()
       interrupted.clear()
       billingCounts.clear()
+      billingChains.clear()
     },
     attach(installation) {
       installation.on('quota', (event) =>
@@ -3238,6 +3254,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       })
     },
     forgetSession(sessionId) {
+      billingChains.forget(sessionId)
       unplacedTurns.delete(sessionId)
       clearTurn(sessionId)
       for (const [key, entry] of requestHandoffs) {

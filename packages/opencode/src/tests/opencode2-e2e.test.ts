@@ -2043,6 +2043,7 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
       expect(primary[0]!.cache).toEqual({
         implicit: true,
         warming: { on: false },
+        chain: { continued: false, reason: 'first' },
       })
       expect(samplesOn(result, 'ws')).toHaveLength(1)
       expect(Object.keys(primary[0]!.usage as object).length).toBeGreaterThan(1)

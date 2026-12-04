@@ -3,6 +3,7 @@ import { watchServerSentEvents } from '@cortexkit/common-auth/opencode2'
 import { isQuotaMap } from '@cortexkit/common-auth/quota'
 import {
   type AccountStorage,
+  BILLING_NOT_CHAINED,
   CACHE_KEEP_CAPS,
   cacheKeepSettings,
   createCacheKeepManager,
@@ -209,6 +210,7 @@ export class PiCacheKeep {
         tier?.kind === 'send' &&
         tier.tiers[route.id] === 'free',
     )
+    record.sentWithChain(BILLING_NOT_CHAINED)
     return {
       response: (response: Response) => observeWarmBilling(record, response),
       failed: () => record.end(false, false),

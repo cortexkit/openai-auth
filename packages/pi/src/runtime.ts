@@ -46,6 +46,7 @@ import {
   acquireBackgroundRefreshLock,
   applyMidConversationEffort,
   BackgroundQuotaRefresh,
+  BILLING_NOT_CHAINED,
   buildOpenAiQuotaRefusal,
   type CodexEffortState,
   chooseVaultRouting,
@@ -92,6 +93,8 @@ import {
   VAULT_REQUEST_ROSTER_WAIT_MS,
   VAULT_ROUTING_REFUSAL_MESSAGE,
   VaultBillingAttempt,
+  type VaultBillingChain,
+  VaultBillingChainHistory,
   type VaultModeRefusal,
   type VaultRoutingFeedback,
   vaultAccountName,
@@ -338,6 +341,9 @@ export class PiOpenAIRuntime {
   private readonly primaryRequests = new Map<string, object>()
   private readonly effortBySession = new Map<string, CodexEffortState>()
   private readonly frameTurns = new FrameTurnState()
+  private readonly billingChains = new VaultBillingChainHistory(
+    MAX_EFFORT_SESSIONS,
+  )
   private readonly installationID: string
   private readonly codexEndpoint: string
   private readonly dumpRequest: ReturnType<typeof createPiDumps>
@@ -649,6 +655,7 @@ export class PiOpenAIRuntime {
     this.bindQuotaStatus()
     this.resolveMainToken = undefined
     this.primaryRequests.clear()
+    this.billingChains.clear()
     this.cacheKeep.stop()
     await Promise.all([this.pool.dispose(), this.vault.dispose()])
   }
@@ -1443,6 +1450,7 @@ export class PiOpenAIRuntime {
         (sessionId) => this.cacheKeep.manager.warming(sessionId),
         freeQuota,
       )
+      if (kind !== 'primary') billing.sentWithChain(BILLING_NOT_CHAINED)
     }
     const account = this.accounts(
       this.settings(this.storageCache?.storage ?? null),
@@ -1461,8 +1469,9 @@ export class PiOpenAIRuntime {
       | (ReturnType<typeof shapePiCacheCapture> & { endpoint: string })
       | undefined
     const status = () => limit?.signal.status ?? httpStatus
-    const beginSend = () => {
+    const beginSend = (chain?: VaultBillingChain) => {
       // pi-ai can retry a send or switch transports without ending its stream.
+      billing?.sentWithChain(kind === 'primary' ? chain : BILLING_NOT_CHAINED)
       httpStatus = undefined
       httpBody = undefined
       headers = undefined
@@ -1603,9 +1612,9 @@ export class PiOpenAIRuntime {
         // Scrub before pi-ai parses errors into its shared partial message objects.
         fetch: Object.assign(
           async (input: RequestInfo | URL, init?: RequestInit) => {
-            beginSend()
+            const isCodexRequest = input === httpUrl
+            beginSend(isCodexRequest ? BILLING_NOT_CHAINED : undefined)
             try {
-              const isCodexRequest = input === httpUrl
               const shaped = isCodexRequest
                 ? shapePiCodexHttpRequest(init, wireSession, responsesLite)
                 : init
@@ -1722,8 +1731,20 @@ export class PiOpenAIRuntime {
               token,
               owner: this,
               session: wireSession,
-              onSend: (headers, frame, url) => {
-                beginSend()
+              onSend: (headers, frame, url, body, socket) => {
+                beginSend(
+                  sessionId && body && !this.disposed
+                    ? this.billingChains.observe(
+                        sessionId,
+                        kind,
+                        receipt?.accountIdentity ??
+                          piCodexAccountId(token) ??
+                          accountId,
+                        body,
+                        socket,
+                      )
+                    : undefined,
+                )
                 this.dumpRequest(
                   {
                     sessionID: sessionId,

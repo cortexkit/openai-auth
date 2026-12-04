@@ -1359,7 +1359,11 @@ test('OpenCode 2 reports a completed vault WebSocket response without waiting', 
       },
       {
         kind: 'billing',
-        cache: { implicit: true, warming: { on: false } },
+        cache: {
+          implicit: true,
+          warming: { on: false },
+          chain: { continued: false, reason: 'first' },
+        },
         attempt_id: expect.any(String),
         request_kind: 'primary',
         credential_id: 'credential-b',
@@ -2320,10 +2324,12 @@ async function billingFixture(
   vaultMode = true,
   accessor = true,
   mode: 'ordered' | 'sticky-balanced' = 'ordered',
+  accountFor?: () => Promise<{ account_id: string }>,
 ) {
   const reports: Record<string, unknown>[] = []
   if (accessor)
     Reflect.set(globalThis, key, () => ({
+      accountFor,
       report: (payload: Record<string, unknown>) => {
         if (payload.kind === 'billing') reports.push(payload)
         return new Promise(() => {})
@@ -2355,6 +2361,99 @@ async function billingFixture(
   return { ...env, host, installation, reports, send }
 }
 
+const fullBillingFrame = {
+  type: 'response.create',
+  model: 'gpt-6',
+  instructions: 'Be brief.',
+  tools: [{ type: 'function', name: 'read' }],
+  reasoning: { effort: 'low' },
+  input: [{ role: 'user', content: 'hello' }],
+}
+
+test.each([
+  ['continued', { previous_response_id: 'resp-billed' }, { continued: true }],
+  [
+    'account change takes precedence',
+    { model: 'gpt-6.1-sol' },
+    { continued: false, reason: 'account_changed' },
+  ],
+  [
+    'new model',
+    { model: 'gpt-6.1-sol' },
+    { continued: false, reason: 'request_changed' },
+  ],
+  [
+    'new instructions',
+    { instructions: 'Be thorough.' },
+    { continued: false, reason: 'request_changed' },
+  ],
+  [
+    'new tools',
+    { tools: [{ type: 'function', name: 'list' }] },
+    { continued: false, reason: 'request_changed' },
+  ],
+  [
+    'new effort',
+    { reasoning: { effort: 'high' } },
+    { continued: false, reason: 'request_changed' },
+  ],
+  [
+    'full resend with the same settings',
+    { input: [{ role: 'user', content: 'changed history' }] },
+    { continued: false, reason: 'host_resent' },
+  ],
+  ['forgotten session', {}, { continued: false, reason: 'first' }],
+  ['title', {}, { continued: false, reason: 'not_chained' }],
+  ['compaction', {}, { continued: false, reason: 'not_chained' }],
+] as const)(
+  'billing WebSocket cache chain: %s',
+  async (scenario, next, chain) => {
+    let account = 'account-a'
+    const env = await billingFixture(true, true, 'ordered', async () => ({
+      account_id: account,
+    }))
+    const send = async (
+      frame: Record<string, unknown>,
+      kind: 'primary' | 'title' | 'compaction' = 'primary',
+    ) => {
+      const request = scope(env.request.sessionID, kind)
+      await env.host.fire('experimental.ws.handshake', {
+        ...request,
+        url: 'wss://codex.test/responses',
+        headers: { authorization: `Bearer ${placeholderSecret('openai')}` },
+      })
+      await env.host.fire('experimental.ws.send', {
+        ...request,
+        frame: JSON.stringify(frame),
+      })
+      await env.host.fire('experimental.ws.receive', {
+        ...request,
+        frame: JSON.stringify(billingTerminal()),
+      })
+    }
+    try {
+      await send(fullBillingFrame)
+      if (scenario === 'account change takes precedence') {
+        account = 'account-b'
+        env.openai.beginTurn(env.request.sessionID)
+      }
+      if (scenario === 'forgotten session')
+        env.openai.forgetSession(env.request.sessionID)
+      await send(
+        { ...fullBillingFrame, ...next },
+        scenario === 'title' || scenario === 'compaction'
+          ? scenario
+          : 'primary',
+      )
+      expect(
+        env.reports.map(({ cache }) => (cache as { chain?: unknown }).chain),
+      ).toEqual([{ continued: false, reason: 'first' }, chain])
+    } finally {
+      await env.installation.dispose()
+    }
+  },
+)
+
 test.each(['response.completed', 'response.incomplete'])(
   'billing HTTP %s reports exact vault usage once after body end',
   async (type) => {
@@ -2370,7 +2469,11 @@ test.each(['response.completed', 'response.incomplete'])(
       expect(env.reports).toEqual([
         {
           kind: 'billing',
-          cache: { implicit: true, warming: { on: false } },
+          cache: {
+            implicit: true,
+            warming: { on: false },
+            chain: { continued: false, reason: 'not_chained' },
+          },
           attempt_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
           request_kind: 'primary',
           credential_id: 'credential-a',
@@ -2455,7 +2558,11 @@ test('billing HTTP 429 fails without usage', async () => {
     expect(env.reports).toEqual([
       {
         kind: 'billing',
-        cache: { implicit: true, warming: { on: false } },
+        cache: {
+          implicit: true,
+          warming: { on: false },
+          chain: { continued: false, reason: 'not_chained' },
+        },
         attempt_id: expect.any(String),
         request_kind: 'primary',
         credential_id: 'credential-a',

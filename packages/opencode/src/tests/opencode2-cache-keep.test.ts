@@ -2519,7 +2519,11 @@ test.each(['free', 'credits', 'unknown', 'last-path'] as const)(
       expect(reports).toEqual([
         {
           kind: 'billing',
-          cache: { implicit: true, warming: { on: true } },
+          cache: {
+            implicit: true,
+            warming: { on: true },
+            chain: { continued: false, reason: 'not_chained' },
+          },
           attempt_id: expect.any(String),
           request_kind: 'keep_warm',
           credential_id: 'credential-V',
@@ -2643,9 +2647,21 @@ test('billing cache facts follow tracked, count-cap and internal idle manager st
     })
     await idle()
     expect(reports.map((report) => report.cache)).toEqual([
-      { implicit: true, warming: { on: true } },
-      { implicit: true, warming: { on: false, stop_reason: 'count-cap' } },
-      { implicit: true, warming: { on: false } },
+      {
+        implicit: true,
+        warming: { on: true },
+        chain: { continued: false, reason: 'first' },
+      },
+      {
+        implicit: true,
+        warming: { on: false, stop_reason: 'count-cap' },
+        chain: { continued: false, reason: 'host_resent' },
+      },
+      {
+        implicit: true,
+        warming: { on: false },
+        chain: { continued: false, reason: 'host_resent' },
+      },
     ])
   } finally {
     openai.dispose()

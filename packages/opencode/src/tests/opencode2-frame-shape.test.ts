@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { placeholderSecret } from '@cortexkit/common-auth/opencode2'
+import { VaultBillingChainHistory } from '@cortexkit/openai-auth-core/internal'
 import { prepareCodexRequest } from '../codex-request'
 import {
   CodexHttpState,
@@ -226,6 +227,9 @@ describe('WebSocket frame shaping', () => {
   it("uses OpenCode 1's Codex metadata and field order while preserving the legacy host's prompt layout", () => {
     const { clock, runtime: rt } = runtime()
     const effort = codexState(rt)
+    const billing = new VaultBillingChainHistory(8)
+    const chain = (body: Record<string, unknown>) =>
+      billing.observe(SESSION.sessionID, 'primary', 'account', body)
     const compacted = [user('summary'), assistant('ok'), user('three')]
     // Frame, whether it completes, and the turn it belongs to.
     const steps: Array<[Record<string, unknown>, boolean, number]> = [
@@ -245,7 +249,12 @@ describe('WebSocket frame shaping', () => {
     for (const [frame, completes, turn] of steps) {
       clock.now += 1_000
       if (!starts.has(turn)) starts.set(turn, clock.now)
-      const sent = rewriteCodexFrame(JSON.stringify(frame), SESSION, effort)
+      const sent = rewriteCodexFrame(
+        JSON.stringify(frame),
+        SESSION,
+        effort,
+        chain,
+      )
       expect(JSON.parse(sent ?? 'null')).toMatchObject({
         instructions: 'be brief',
         input: frame.input,

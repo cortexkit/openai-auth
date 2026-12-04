@@ -2129,10 +2129,17 @@ test('Pi skips local warming after enrollment and bills vault HTTP warms', async
     expect(reports.filter(({ kind }) => kind === 'billing')).toEqual([
       expect.objectContaining({
         request_kind: 'primary',
-        cache: { implicit: true, warming: { on: true } },
+        cache: {
+          implicit: true,
+          warming: { on: true },
+          chain: { continued: false, reason: 'not_chained' },
+        },
       }),
       expect.objectContaining({
         request_kind: 'keep_warm',
+        cache: expect.objectContaining({
+          chain: { continued: false, reason: 'not_chained' },
+        }),
         outcome: 'completed',
         provider_response_id: 'r1',
         credential_id: 'oauth:openai:vault',

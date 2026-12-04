@@ -1,16 +1,145 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { QuotaReceipt } from '@cortexkit/common-auth/claustrum'
 import {
   type BillingRequestKind,
   type BillingUsage,
+  type CacheChainReason,
   isCacheWarmStopReason,
   reportRouting,
 } from '@cortexkit/common-auth/routing-accessor'
 import { isRecord } from './util/record'
+import { stableStringify } from './util/stable-json'
 
 export interface VaultBillingWarming {
   on: boolean
   stopReason?: string
+}
+
+export type VaultBillingChain = Readonly<
+  { continued: true } | { continued: false; reason: CacheChainReason }
+>
+
+export const BILLING_NOT_CHAINED: VaultBillingChain = {
+  continued: false,
+  reason: 'not_chained',
+}
+
+function chainDigest(value: unknown): string {
+  return createHash('sha256').update(stableStringify(value)).digest('hex')
+}
+
+function leadingInstructions(input: unknown): unknown {
+  if (!Array.isArray(input)) return undefined
+  const instructions: unknown[] = []
+  for (const item of input) {
+    if (isRecord(item) && item.type === 'additional_tools') continue
+    if (
+      !isRecord(item) ||
+      (item.role !== 'system' && item.role !== 'developer')
+    )
+      break
+    instructions.push([item.role, item.content])
+  }
+  return instructions.length > 0 ? instructions : undefined
+}
+
+function reasoningEffort(reasoning: unknown): string | undefined {
+  return isRecord(reasoning) && typeof reasoning.effort === 'string'
+    ? reasoning.effort
+    : undefined
+}
+
+type ChainFrame = {
+  sessionId: string
+  accountId: string
+  socket?: symbol
+  model: string | undefined
+  tools: string | undefined
+  instructions: string | undefined
+  effort: string | undefined
+  openingEffort: string | undefined
+}
+
+/** Remembers only the settings needed to compare two physical WebSocket sends. */
+export class VaultBillingChainHistory {
+  private readonly frames = new Map<string, ChainFrame>()
+
+  constructor(private readonly maxRecords: number) {}
+
+  observe(
+    sessionId: string,
+    kind: BillingRequestKind,
+    accountId: string,
+    body: Record<string, unknown>,
+    socket?: symbol,
+  ): VaultBillingChain {
+    if (kind !== 'primary') return BILLING_NOT_CHAINED
+    const key = `${sessionId}\u0000${kind}`
+    const previous = this.frames.get(key)
+    const continued = 'previous_response_id' in body
+    const base =
+      continued && previous?.accountId === accountId ? previous : undefined
+    const instructions = body.instructions ?? leadingInstructions(body.input)
+    const openingEffort = reasoningEffort(body.reasoning) ?? base?.openingEffort
+    const update = Array.isArray(body.input)
+      ? body.input.findLast(
+          (item: unknown) =>
+            isRecord(item) &&
+            item.type === 'configuration_update' &&
+            reasoningEffort(item.reasoning) !== undefined,
+        )
+      : undefined
+    const current: ChainFrame = {
+      sessionId,
+      accountId,
+      ...(socket !== undefined && { socket }),
+      model: typeof body.model === 'string' ? body.model : base?.model,
+      tools: body.tools === undefined ? base?.tools : chainDigest(body.tools),
+      instructions:
+        instructions === undefined
+          ? base?.instructions
+          : chainDigest(instructions),
+      openingEffort,
+      // A continuation need not repeat an effort update already in the chain.
+      effort:
+        (isRecord(update) ? reasoningEffort(update.reasoning) : undefined) ??
+        (base?.openingEffort === openingEffort ? base?.effort : undefined) ??
+        openingEffort,
+    }
+    this.frames.delete(key)
+    this.frames.set(key, current)
+    if (this.frames.size > this.maxRecords) {
+      const oldest = this.frames.keys().next().value
+      if (oldest !== undefined) this.frames.delete(oldest)
+    }
+    if (continued) return { continued: true }
+    if (!previous) return { continued: false, reason: 'first' }
+    if (previous.accountId !== accountId)
+      return { continued: false, reason: 'account_changed' }
+    if (
+      previous.model !== current.model ||
+      previous.instructions !== current.instructions ||
+      previous.tools !== current.tools ||
+      previous.effort !== current.effort
+    )
+      return { continued: false, reason: 'request_changed' }
+    // OpenCode's hooks see the resend but not whether the host opened a new socket.
+    if (previous.socket === undefined || socket === undefined)
+      return { continued: false, reason: 'host_resent' }
+    return {
+      continued: false,
+      reason: previous.socket !== socket ? 'new_connection' : 'history_changed',
+    }
+  }
+
+  forget(sessionId: string): void {
+    for (const [key, frame] of this.frames)
+      if (frame.sessionId === sessionId) this.frames.delete(key)
+  }
+
+  clear(): void {
+    this.frames.clear()
+  }
 }
 
 /** Codex input includes cache hits and measured cache writes; billing input does not. */
@@ -55,6 +184,7 @@ export class VaultBillingAttempt {
   private failed = false
   private responseId: string | undefined
   private usage: BillingUsage | undefined
+  private chain: VaultBillingChain | undefined
 
   constructor(
     private readonly sessionId: string,
@@ -65,6 +195,10 @@ export class VaultBillingAttempt {
     private readonly warming?: (sessionId: string) => VaultBillingWarming,
     private readonly freeQuota = false,
   ) {}
+
+  sentWithChain(chain: VaultBillingChain | undefined): void {
+    this.chain = chain
+  }
 
   event(event: unknown): void {
     if (!isRecord(event)) return
@@ -132,6 +266,7 @@ export class VaultBillingAttempt {
       attempt: this.attempt,
       cache: {
         implicit: true,
+        ...(this.chain && { chain: this.chain }),
         warming: warming?.on
           ? { on: true }
           : {

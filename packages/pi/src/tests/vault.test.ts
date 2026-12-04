@@ -1879,6 +1879,32 @@ describe('Pi and the Claustrum vault', () => {
         outcomes.filter((report) => report.kind === 'cache_touch'),
       ).toHaveLength(2)
       expect(codexTokens).toEqual([])
+
+      // Reusing the original history forces a full send on the same socket.
+      const replay = async () => {
+        const stream = runtime.stream(model, CONTEXT, options)
+        await Array.fromAsync(stream)
+        return (await stream.result()).responseId
+      }
+      expect(await replay()).toBe('r3')
+      expect(upgrades).toHaveLength(1)
+      closeOpenAICodexWebSocketSessions(sessionId)
+      expect(await replay()).toBe('r4')
+      expect(upgrades).toHaveLength(2)
+      expect(wireFrames).toEqual(rawFrames)
+      expect(
+        wireFrames.map((frame) => JSON.parse(frame).previous_response_id),
+      ).toEqual([undefined, 'r1', undefined, undefined])
+      expect(
+        reports.map(
+          ({ payload }) => (payload.cache as { chain?: unknown }).chain,
+        ),
+      ).toEqual([
+        { continued: false, reason: 'first' },
+        { continued: true },
+        { continued: false, reason: 'history_changed' },
+        { continued: false, reason: 'new_connection' },
+      ])
     } finally {
       usage.mockRestore()
       seam.mockRestore()

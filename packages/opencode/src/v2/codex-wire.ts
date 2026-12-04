@@ -614,13 +614,13 @@ export function rewriteCodexFrame(
     },
   })
   if (!sent) return undefined
-  onRequest?.(sent)
   const inputKept = frameInputKept(hostInput, sent.input, fullFrameModel)
   if (!inputKept) {
     if (hadInput) sent.input = hostInput
     else delete sent.input
   }
   const text = JSON.stringify(sent)
+  onRequest?.(sent)
   // The fallback can restore numbers that serialize to a different value.
   if (inputKept) {
     const observation = preparedFrames.getStore()

@@ -41,6 +41,7 @@ import { isQuotaMap } from '@cortexkit/common-auth/quota'
 import {
   type AccountPaths,
   type AccountStorage,
+  BILLING_NOT_CHAINED,
   CACHE_KEEP_CAPS,
   type CacheKeepWindow,
   cacheKeepSettings,
@@ -331,6 +332,7 @@ function createEntry(
           plan.kind === 'send' &&
           plan.tiers[route.id] === 'free',
       )
+      record.sentWithChain(BILLING_NOT_CHAINED)
       return {
         response: (response) => observeBillingResponse(record, response),
         failed: () => record.end(false, false),

@@ -150,11 +150,13 @@ function shapePiCodexBody(
 export function shapePiCodexWebSocketFrame(
   data: string,
   session: PiCodexWireSession | undefined,
-): string {
+): { frame: string; body?: Record<string, unknown> } {
   // pi-ai has already compared its logical input and chosen full or delta.
-  const frame: unknown = JSON.parse(data)
-  if (!isRecord(frame) || frame.type !== 'response.create') return data
-  return JSON.stringify(shapePiCodexBody(frame, new Headers(), session, true))
+  const parsed: unknown = JSON.parse(data)
+  if (!isRecord(parsed) || parsed.type !== 'response.create')
+    return { frame: data }
+  const body = shapePiCodexBody(parsed, new Headers(), session, true)
+  return { frame: JSON.stringify(body), body }
 }
 
 /** Rebuild from the full logical body, not pi-ai's possibly chained wire frame. */
