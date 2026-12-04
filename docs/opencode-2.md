@@ -8,7 +8,7 @@ OpenCode 2 loads the plugin from the package's `./server` entry. OpenCode 1 also
 
 ```json
 {
-  "plugins": ["@cortexkit/opencode-openai-auth@1.23.11"]
+  "plugins": ["@cortexkit/opencode-openai-auth@1.24.0"]
 }
 ```
 
