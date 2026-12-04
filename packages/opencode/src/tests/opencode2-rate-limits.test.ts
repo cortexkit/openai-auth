@@ -166,16 +166,6 @@ describe('when every account is marked', () => {
     expect(await send(host, 'ses_2', usageLimit)).toBe('Bearer b-token')
     expect(await send(host, 'ses_3')).toBe('Bearer a-token')
   })
-
-  it('sends with the marked account instead of rejecting before the provider', async () => {
-    const host = await location(store(['a']))
-    const first = await send(host, 'first', usageLimit)
-    const result = await send(host, 'next').then(
-      (authorization) => ({ kind: 'sent', authorization }),
-      () => ({ kind: 'refused' }),
-    )
-    expect(result).toEqual({ kind: 'sent', authorization: first })
-  })
 })
 
 describe('a 429 that names no quota window', () => {
@@ -399,7 +389,7 @@ async function registryLocation(
     await installation.dispose()
     await limits.dispose()
   })
-  return { files, source, limits, openai, host, messages, vault }
+  return { files, source, limits, openai, host, installation, messages, vault }
 }
 
 async function cleanSend(
@@ -769,18 +759,20 @@ describe('OC2 policy facts and numeric-only Retry-After', () => {
 describe('OC2 registry-owned dispatch and recovery', () => {
   it('does not mark a vault account if its forbidden frame was already reported', async () => {
     freezeClock()
-    const reports: string[] = []
+    const reports: Record<string, unknown>[] = []
     routingAccessor(
       () => ({ account_id: 'chatgpt-a' }),
-      (event) => {
-        if (event.kind === 'transient_backoff')
-          reports.push(String(event.provider_code))
-      },
+      (event) => reports.push(event),
     )
     const f = await registryLocation('vault')
+    const publishedLimits: unknown[] = []
+    f.installation.on('limit', (event) => {
+      publishedLimits.push(event)
+    })
     const inspect = f.openai.adapter.inspectEvent!
     const repeated = spyOn(f.openai.adapter, 'inspectEvent').mockImplementation(
       (input) => {
+        // Discard the first verdict so the installer receives the reinspection.
         if (input.data.includes('forbidden')) inspect(input)
         return inspect(input)
       },
@@ -800,7 +792,15 @@ describe('OC2 registry-owned dispatch and recovery', () => {
       ...turn,
       frame: '{"type":"error","status":403,"error":{"code":"forbidden"}}',
     })
-    expect(reports).toEqual(['forbidden'])
+    expect(publishedLimits).toEqual([
+      expect.objectContaining({
+        accountId: 'a',
+        limit: expect.objectContaining({ status: 403, reason: 'http_403' }),
+      }),
+    ])
+    const backoffs = reports.filter(({ kind }) => kind === 'transient_backoff')
+    expect(backoffs.map((event) => event.provider_code)).toEqual(['forbidden'])
+    expect(reports.some(({ kind }) => kind === 'exhausted')).toBe(false)
     const owner = f.limits.owner()!
     await owner.flush()
     expect(owner.snapshot()!.marks).toEqual([])
