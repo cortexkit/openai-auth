@@ -50,8 +50,11 @@ describe('RawWebSocket Bun', () => {
       ws.addEventListener('message', (event) => {
         messages.push((event as { data: unknown }).data)
       })
-      await new Promise<void>((resolve) => {
+      await new Promise<void>((resolve, reject) => {
         ws.addEventListener('close', () => resolve())
+        ws.addEventListener('error', (event) => {
+          reject(new Error((event as { message: string }).message))
+        })
       })
       expect(messages).toEqual([text])
     } finally {

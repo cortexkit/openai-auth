@@ -2624,6 +2624,7 @@ describe('createWebSocketFetch', () => {
         )
 
         expect(error).toBeInstanceOf(Error)
+        expect((error as Error).message).toBe(TERMINAL_AFTER_OUTPUT_MESSAGE)
         expect(error).not.toBeInstanceOf(ResponseStreamError)
         expect(APICallError.isInstance(error)).toBe(false)
         websocketFetch.close()
@@ -2856,13 +2857,23 @@ describe('createWebSocketFetch', () => {
     )
   })
 
-  test('a 1009 keeps the next turn of the same session on HTTP', async () => {
-    let socketSends = 0
+  test('a 1009 keeps only the affected session on HTTP', async () => {
+    const sends: string[] = []
     await withFakeWebSocket(
-      ({ close }) => ({
-        send() {
-          socketSends++
-          close(1009)
+      ({ close, message }) => ({
+        send(data) {
+          const { instructions } = JSON.parse(data)
+          sends.push(`ws: ${instructions}`)
+          if (instructions === 'first turn') {
+            close(1009)
+            return
+          }
+          message(
+            JSON.stringify({
+              type: 'response.completed',
+              response: { id: 'resp_control' },
+            }),
+          )
         },
       }),
       async () => {
@@ -2870,19 +2881,40 @@ describe('createWebSocketFetch', () => {
         const websocketFetch = createWebSocketFetch({
           url,
           firstEventGraceMs: 0,
-          httpFetch: Object.assign(async () => new Response('HTTP'), {
-            preconnect: () => {},
-          }),
+          httpFetch: Object.assign(
+            async (_input: RequestInfo | URL, init?: RequestInit) => {
+              const { instructions } = JSON.parse(String(init?.body))
+              sends.push(`http: ${instructions}`)
+              return new Response('HTTP')
+            },
+            { preconnect: () => {} },
+          ),
         })
         try {
-          for (const size of [20_000, 20_001]) {
-            const response = await websocketFetch(
-              url,
-              streamRequest({ input: [], instructions: 'x'.repeat(size) }),
-            )
-            expect(await response.text()).toBe('HTTP')
-          }
-          expect(socketSends).toBe(1)
+          const first = await websocketFetch(
+            url,
+            streamRequest({ input: [], instructions: 'first turn' }),
+          )
+          expect(await first.text()).toBe('HTTP')
+          expect(sends.splice(0)).toEqual([
+            'ws: first turn',
+            'http: first turn',
+          ])
+
+          const nextTurn = streamRequest({
+            input: [],
+            instructions: 'next turn',
+          })
+          const next = await websocketFetch(url, nextTurn)
+          expect(await next.text()).toBe('HTTP')
+          expect(sends.splice(0)).toEqual(['http: next turn'])
+
+          const control = await websocketFetch(url, {
+            ...nextTurn,
+            headers: { 'session-id': 'session-2' },
+          })
+          expect(await control.text()).toContain('resp_control')
+          expect(sends).toEqual(['ws: next turn'])
         } finally {
           websocketFetch.close()
         }

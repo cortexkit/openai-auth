@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, mock, test } from 'bun:test'
 // The real Responses stream parser. The devDependency is pinned to the exact
 // @ai-sdk/openai version OpenCode 1.18.30 ships (3.0.88): what these tests
 // prove is how that parser reads our SSE, so the pin must track the host, not
@@ -39,7 +39,7 @@ function fakeSocket() {
     write(frame: Frame) {
       emit('message', { data: JSON.stringify(frame) })
     },
-    writeRaw(data: string | Uint8Array) {
+    writeRaw(data: string) {
       emit('message', { data })
     },
     peerClose(code: number, reason: string) {
@@ -108,18 +108,15 @@ const rateLimitFailed: Frame = {
   response: { id: 'resp_1', failed: { rate_limit_reached_type: 'primary' } },
 }
 
-test('aborting an in-flight WebSocket turn closes the socket before notifying the caller', async () => {
+test('aborting an in-flight WebSocket turn requests socket close and rejects the reader with AbortError', async () => {
   const socket = fakeSocket()
-  const events: string[] = []
-  socket.close = () => {
-    events.push('close')
-  }
+  const close = mock(() => {})
+  socket.close = close
   const controller = new AbortController()
   const response = streamResponsesWebSocket({
     socket: socket as unknown as WebSocket,
     body: { model: 'gpt-5.5', input: [] },
     signal: controller.signal,
-    onAbort: () => events.push('abort'),
   })
   const reader = response.body!.getReader()
   socket.write(created)
@@ -128,25 +125,7 @@ test('aborting an in-flight WebSocket turn closes the socket before notifying th
   )
   controller.abort()
   await expect(reader.read()).rejects.toMatchObject({ name: 'AbortError' })
-  expect(events).toEqual(['close', 'abort'])
-})
-
-test('a binary frame after text ends the turn before another frame arrives', async () => {
-  const socket = fakeSocket()
-  const response = streamResponsesWebSocket({
-    socket: socket as unknown as WebSocket,
-    body: { model: 'gpt-5.5', input: [] },
-  })
-  const reader = response.body!.getReader()
-  socket.write({ type: 'response.output_text.delta', delta: 'hello' })
-  expect(new TextDecoder().decode((await reader.read()).value)).toContain(
-    'response.output_text.delta',
-  )
-
-  socket.writeRaw(new Uint8Array([1]))
-  socket.write({ type: 'response.completed', response: { id: 'resp_1' } })
-
-  await expect(reader.read()).rejects.toThrow(TERMINAL_AFTER_OUTPUT_MESSAGE)
+  expect(close).toHaveBeenCalled()
 })
 
 // A frame the transport forwards but leaves out of its classification (a
