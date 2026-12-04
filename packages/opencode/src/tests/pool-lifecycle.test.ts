@@ -308,6 +308,31 @@ describe('the migration in the background', () => {
     jittered.lifecycle.dispose()
   })
 
+  it('backs off after lease loss without logging another warning', async () => {
+    await seedLegacyInstall(h)
+    let runs = 0
+    const { lifecycle, timers, sink } = create({
+      migrate: async (deps) => {
+        if (++runs <= 2)
+          return { status: 'lease-lost', step: 'placeholder-write' }
+        return migrateToPool(deps)
+      },
+    })
+    lifecycle.start()
+    await lifecycle.idle()
+    expect(timers.delays()).toEqual([60_000])
+    timers.fire()
+    await lifecycle.idle()
+    expect(timers.delays()).toEqual([120_000])
+    expect(lifecycle.migrated()).toBe(false)
+    expect(sink.warn).toEqual([])
+
+    timers.fire()
+    await lifecycle.idle()
+    expect(lifecycle.migrated()).toBe(true)
+    expect(isPoolPlaceholder(await h.slotValue())).toBe(true)
+  })
+
   it('dispose stops the retry timer', async () => {
     await seedLegacyInstall(h)
     writeOlderHeartbeat()

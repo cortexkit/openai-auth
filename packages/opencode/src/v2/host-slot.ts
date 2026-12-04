@@ -109,7 +109,7 @@ export function opencode1HostSlot(
       seen.set(input.path.id, entryKey(value))
       return value
     },
-    async set(input) {
+    async set(input, beforeWrite) {
       const id = input.path.id
       const mode = await modeOf(path)
       const map = (await readAuthMap(path)) ?? {}
@@ -126,6 +126,7 @@ export function opencode1HostSlot(
         })
         // The process umask may have narrowed the mode given at creation.
         await chmod(temporary, mode ?? 0o600)
+        if (beforeWrite) await beforeWrite()
         await rename(temporary, path)
       } catch (error) {
         await rm(temporary, { force: true }).catch(() => {})

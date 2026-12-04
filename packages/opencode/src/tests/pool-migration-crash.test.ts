@@ -643,7 +643,12 @@ describe('two migrators at once', () => {
     expect(a.code).toBe(0)
     expect(b.code).toBe(0)
     const statuses = [a.outcome?.status, b.outcome?.status].sort()
-    expect(statuses).toEqual(['already-migrated', 'completed'])
+    // On a slow runner the 1 s fixture lease can expire. The stale run must
+    // stop, leaving the successor to complete the transfer.
+    expect([
+      ['already-migrated', 'completed'],
+      ['completed', 'lease-lost'],
+    ]).toContainEqual(statuses)
     expect(await h.placeholderWrites()).toBe(1)
     const rows = await h.rows()
     expect(rows.map((row) => row.id).sort()).toEqual(['fb1', 'key1', 'main'])

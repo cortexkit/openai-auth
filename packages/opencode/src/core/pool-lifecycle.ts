@@ -128,6 +128,7 @@ function marksMigrated(outcome: PoolTransferOutcome): boolean {
 function wantsRetry(outcome: PoolTransferOutcome): boolean {
   return (
     outcome.status === 'deferred' ||
+    outcome.status === 'lease-lost' ||
     outcome.status === 'retry' ||
     outcome.status === 'error'
   )
@@ -249,7 +250,7 @@ export function createPoolLifecycle(deps: PoolLifecycleDeps): PoolLifecycle {
       return
     }
     if (wantsRetry(outcome)) {
-      if (outcome.status !== 'deferred')
+      if (outcome.status !== 'deferred' && outcome.status !== 'lease-lost')
         log.warn('account pool migration will be tried again', { outcome })
       schedule(retryDelay())
     }
@@ -300,7 +301,8 @@ export function createPoolLifecycle(deps: PoolLifecycleDeps): PoolLifecycle {
         operation: outcome.operation,
       })
     if (wantsRetry(outcome)) {
-      log.warn('host login adoption will be tried again', { outcome })
+      if (outcome.status !== 'lease-lost')
+        log.warn('host login adoption will be tried again', { outcome })
       schedule(retryDelay())
       return
     }

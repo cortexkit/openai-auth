@@ -8,6 +8,7 @@ import {
   copyFile,
   readFile,
   rename,
+  rm,
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -88,10 +89,20 @@ async function readJson(path: string): Promise<Json | null> {
   return JSON.parse(await readFile(path, 'utf8'))
 }
 
-async function writeJson(path: string, value: unknown): Promise<void> {
+async function writeJson(
+  path: string,
+  value: unknown,
+  beforeRename?: () => Promise<void>,
+): Promise<void> {
   const temp = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}`
   await writeFile(temp, `${JSON.stringify(value, null, 2)}\n`)
-  await rename(temp, path)
+  try {
+    if (beforeRename) await beforeRename()
+    await rename(temp, path)
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => {})
+    throw error
+  }
 }
 
 /**
@@ -106,10 +117,10 @@ export function fileSlot(authPath: string): HostSlotAdapter {
       const map = (await readJson(authPath)) ?? {}
       return map[input.path.id]
     },
-    async set(input) {
+    async set(input, beforeWrite) {
       const map = (await readJson(authPath)) ?? {}
       map[input.path.id] = input.body
-      await writeJson(authPath, map)
+      await writeJson(authPath, map, beforeWrite)
       await appendFile(logPath, `${JSON.stringify(input.body)}\n`)
       return true
     },

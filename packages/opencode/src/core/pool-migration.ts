@@ -138,6 +138,8 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import {
   acquireRefreshFileLock,
+  LockOwnershipError,
+  type RefreshFileLock,
   writeJsonAtomic,
 } from '@cortexkit/common-auth/fs'
 import { type QuotaObservation, quotaCodec } from '@cortexkit/common-auth/quota'
@@ -227,8 +229,8 @@ export const POOL_MIGRATION_KEY = 'openaiAuthPool'
 export const LEGACY_MAIN_REFRESH_LOCK_TTL_MS = 2 * 60_000
 
 /**
- * The file lock (at the config path) one migration or adoption run holds from
- * start to end, so two plugin processes never interleave their transfers. It
+ * The file lock (at the config path) that serializes migrations and adoptions
+ * for this store. A run checks ownership again before writing. It
  * is always taken after the shared auth.json transfer lock and before row
  * locks; no refresh path ever waits for either transfer lock. Its lease is
  * the `main-refresh` lease (`LegacyLockOptions.mainRefreshTtlMs`): a crashed
@@ -254,7 +256,11 @@ export interface HostSlotAdapter {
   path?: string
   migrationDisabledReason?: () => string | undefined
   get(input: { path: { id: string } }): Promise<unknown>
-  set(input: { path: { id: string }; body: unknown }): Promise<unknown>
+  /** Run `beforeWrite` after the slot fence read, just before the actual write. */
+  set(
+    input: { path: { id: string }; body: unknown },
+    beforeWrite?: () => Promise<void>,
+  ): Promise<unknown>
   all(): Promise<Record<string, unknown>>
 }
 
@@ -343,8 +349,19 @@ export type SlotNothingKind =
   | 'slot-absent'
   | 'declined'
 
+type TransferWriteStep =
+  | 'pool-initialize'
+  | 'row-write'
+  | 'carry-over'
+  | 'record-write'
+  | 'record-clear'
+  | 'placeholder-write'
+  | 'write-finished'
+  | 'repair-shield'
+
 export type PoolTransferOutcome =
   | { status: 'slot-read-only'; reason: string }
+  | { status: 'lease-lost'; step: TransferWriteStep }
   /**
    * The adoption left the slot alone because the vault serves this host's
    * accounts. The built-in adopter (`adoptHostSlotLogin`) no longer returns
@@ -496,13 +513,12 @@ type Context = {
   newId: () => string
   log: PoolMigrationLogger
   locks: LegacyLockOptions
+  transferLocks: RefreshFileLock[]
   leaseWait: { timeoutMs: number; pollMs: number }
   store: PoolStore
   onStep: (step: PoolMigrationStep) => Promise<void>
   vaultServes?: () => boolean
 }
-
-type HeldLock = { release(): Promise<void>; assertOwned(): Promise<void> }
 
 class LegacyLockContention extends Error {
   constructor(name: string) {
@@ -511,12 +527,52 @@ class LegacyLockContention extends Error {
   }
 }
 
+class TransferLeaseLost extends Error {
+  constructor(
+    readonly step: TransferWriteStep,
+    cause?: unknown,
+  ) {
+    super(`account pool transfer lost a lease at ${step}`, { cause })
+  }
+}
+
+function transferLeaseLoss(error: unknown): TransferLeaseLost | undefined {
+  // The pool store wraps failures from its write fence in PoolOperationError.
+  const cause = error instanceof PoolOperationError ? error.cause : error
+  return cause instanceof TransferLeaseLost ? cause : undefined
+}
+
+async function assertTransferOwned(
+  locks: readonly RefreshFileLock[],
+  step: TransferWriteStep,
+): Promise<void> {
+  for (const lock of locks) {
+    try {
+      await lock.assertOwned()
+    } catch (error) {
+      if (error instanceof LockOwnershipError || lock.hasLost())
+        throw new TransferLeaseLost(step, error)
+      throw error
+    }
+  }
+  // Renewal can report loss of an earlier lease while the later leases are read.
+  assertNoRecordedLoss(locks, step)
+}
+
+function assertNoRecordedLoss(
+  locks: readonly RefreshFileLock[],
+  step: TransferWriteStep,
+): void {
+  if (locks.some((lock) => lock.hasLost())) throw new TransferLeaseLost(step)
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === 'object' && !Array.isArray(value)
 }
 
 function context(deps: PoolMigrationDeps): Context {
   const now = deps.now ?? Date.now
+  const transferLocks: RefreshFileLock[] = []
   return {
     paths: deps.paths,
     slot: deps.slot,
@@ -527,6 +583,7 @@ function context(deps: PoolMigrationDeps): Context {
     log: deps.log ?? createLogger('pool-migration'),
     ...(deps.vaultServes ? { vaultServes: deps.vaultServes } : {}),
     locks: { ...LEGACY_LOCK_DEFAULTS, ...deps.legacyLocks },
+    transferLocks,
     leaseWait: deps.leaseWait ?? { timeoutMs: 4_000, pollMs: 50 },
     store: openPoolStore({
       provider: PROVIDER,
@@ -535,6 +592,20 @@ function context(deps: PoolMigrationDeps): Context {
       quota: quotaCodec,
       now,
       ...deps.store,
+      onStep: async (step, info) => {
+        await deps.store?.onStep?.(step, info)
+        if (step === 'before-config-write' || step === 'before-state-write') {
+          // The store may have waited for its own locks since the call began.
+          // Fence each rename inside the store, including multi-file writes.
+          const writeStep =
+            info.operation === 'initialize'
+              ? 'pool-initialize'
+              : info.operation === 'pull'
+                ? 'carry-over'
+                : 'row-write'
+          await assertTransferOwned(transferLocks, writeStep)
+        }
+      },
     }),
     onStep: async (step) => {
       await deps.onStep?.(step)
@@ -573,7 +644,7 @@ async function acquireLock(
   path: string,
   ttlMs: number,
   signal?: AbortSignal,
-): Promise<HeldLock> {
+): Promise<RefreshFileLock> {
   const started = performance.now()
   for (;;) {
     if (signal?.aborted) throw new LegacyLockContention(name)
@@ -646,6 +717,7 @@ export async function withMainRefreshLock<T>(
 async function updateConfig(
   ctx: LockContext,
   mutate: (config: Record<string, unknown>) => boolean,
+  beforeRename?: () => Promise<void>,
 ): Promise<void> {
   const ttlMs = ctx.locks.saveTtlMs
   const configLock = await acquireLock(ctx, 'save', ctx.paths.configPath, ttlMs)
@@ -658,6 +730,7 @@ async function updateConfig(
         beforeRename: async () => {
           await configLock.assertOwned()
           await stateLock.assertOwned()
+          await beforeRename?.()
         },
       })
     } finally {
@@ -665,6 +738,22 @@ async function updateConfig(
     }
   } finally {
     await configLock.release().catch(() => {})
+  }
+}
+
+async function updateTransferConfig(
+  ctx: Context,
+  step: TransferWriteStep,
+  mutate: (config: Record<string, unknown>) => boolean,
+): Promise<void> {
+  const assertOwned = () => assertTransferOwned(ctx.transferLocks, step)
+  await assertOwned()
+  try {
+    await updateConfig(ctx, mutate, assertOwned)
+  } catch (error) {
+    if (error instanceof LockOwnershipError)
+      throw new TransferLeaseLost(step, error)
+    throw error
   }
 }
 
@@ -1230,11 +1319,13 @@ async function applyToRow(
     extraLocks: legacyRefreshLocks(ctx.paths, record.rowId, ctx.locks),
   }
   if (record.operation === 'add') {
+    await assertTransferOwned(ctx.transferLocks, 'row-write')
     await ctx.store.add(
       { id: record.rowId, credential: oauth, ...identity },
       locks,
     )
   } else if (record.operation === 'replace') {
+    await assertTransferOwned(ctx.transferLocks, 'row-write')
     await ctx.store.replace(record.rowId, oauth, identity, locks)
   } else {
     const load = await ctx.store.read()
@@ -1243,6 +1334,7 @@ async function applyToRow(
         ? load.rows.find((r) => r.id === record.rowId)
         : undefined
     // A rotate records an identity only where the row has none yet.
+    await assertTransferOwned(ctx.transferLocks, 'row-write')
     await ctx.store.rotate(
       record.rowId,
       oauth,
@@ -1354,9 +1446,12 @@ async function carryLegacyMainState(ctx: Context, row: PoolRow): Promise<void> {
       snapshot,
       legacy.quota?.mainQuotaCheckedAt,
     )) {
+      await assertTransferOwned(ctx.transferLocks, 'carry-over')
       try {
         await ctx.store.recordQuota(row.id, attribution, observation)
       } catch (error) {
+        const loss = transferLeaseLoss(error)
+        if (loss) throw loss
         ctx.log.warn('legacy main quota not carried to the pool row', {
           rowId: row.id,
           error: error instanceof Error ? error.message : String(error),
@@ -1380,9 +1475,15 @@ async function carryLegacyMainState(ctx: Context, row: PoolRow): Promise<void> {
       },
     ],
   }
+  await assertTransferOwned(ctx.transferLocks, 'carry-over')
   try {
-    await saveAccountState(next, ctx.paths, { accounts: [row.id] })
+    await saveAccountState(next, ctx.paths, { accounts: [row.id] }, () => {
+      // Saving can wait for the state lock; renewal may detect loss meanwhile.
+      assertNoRecordedLoss(ctx.transferLocks, 'carry-over')
+      return true
+    })
   } catch (error) {
+    if (error instanceof TransferLeaseLost) throw error
     ctx.log.warn('legacy main backoff not carried to the pool row', {
       rowId: row.id,
       error: error instanceof Error ? error.message : String(error),
@@ -1411,7 +1512,7 @@ async function writeFinished(
   mode: 'migrate' | 'adopt',
   extra: Pick<PoolMigrationBookkeeping, 'declinedSlotFingerprint'> = {},
 ): Promise<void> {
-  await updateConfig(ctx, (config) => {
+  await updateTransferConfig(ctx, 'write-finished', (config) => {
     const book = readPoolMigrationBookkeeping(config)
     delete config.mainAccountId
     if (
@@ -1467,7 +1568,7 @@ function pinLegacyRoutingDefault(config: Record<string, unknown>): void {
 }
 
 async function clearRecord(ctx: Context): Promise<void> {
-  await updateConfig(ctx, (config) => {
+  await updateTransferConfig(ctx, 'record-clear', (config) => {
     const book = readPoolMigrationBookkeeping(config)
     if (!book.pending) return false
     const { pending: _dropped, ...rest } = book
@@ -1487,7 +1588,7 @@ async function writeRecord(
   ctx: Context,
   record: PendingTransfer,
 ): Promise<void> {
-  await updateConfig(ctx, (config) => {
+  await updateTransferConfig(ctx, 'record-write', (config) => {
     const book = readPoolMigrationBookkeeping(config)
     if (record.identity) config.mainAccountId = record.identity
     writeBookkeeping(config, { ...book, pending: record })
@@ -1512,8 +1613,8 @@ async function writeRecord(
  * time between the adapter's last read and its rename. The read-back after
  * the write catches only a login written after the placeholder (it is still
  * there to see), not one the placeholder overwrote: no API returns the value
- * a write replaced. The plugin's own slot writers for this config root all
- * hold `main-refresh` and so cannot land in that window.
+ * a write replaced. The plugin's slot writers for this config root take
+ * `main-refresh`; they can enter that window only if the lease is lost.
  *
  * It runs under the legacy `main-refresh` lock, taken here on its own after
  * the row write. Lock order (the full list is at the top of this file): the
@@ -1537,9 +1638,11 @@ async function finishTransfer(
     ctx.paths.configPath,
     ctx.locks.mainRefreshTtlMs,
   )
+  ctx.transferLocks.push(mainLock)
   try {
     return await finishUnderMainLock(ctx, mode, record, operation)
   } finally {
+    ctx.transferLocks.pop()
     await mainLock.release().catch(() => {})
   }
 }
@@ -1623,10 +1726,9 @@ async function finishUnderMainLock(
   await ctx.onStep('before-placeholder-write')
   // The fence read above can take a while (a confirmed read may sleep
   // between two reads), so the slot is read once more immediately before
-  // the write. Every slot writer of this plugin holds `main-refresh`, which
-  // this run holds, so only the host's own login can land here. Any change
-  // ends the run retryably with the record kept: the next run's fence read
-  // sees the new value and leaves it in the slot.
+  // the write. While this run owns `main-refresh`, only the host's own login
+  // can land here. Any change ends the run retryably with the record kept:
+  // the next run's fence read sees the new value and leaves it in the slot.
   const last = await ctx.slot.get({ path: { id: PROVIDER } })
   const lastView =
     last === undefined || last === null ? undefined : viewOf(last)
@@ -1635,20 +1737,30 @@ async function finishUnderMainLock(
     lastView.fingerprint !== record.slotFingerprint
   )
     return { status: 'retry', reason: 'slot-changed' }
+  const assertBeforeWrite = () =>
+    assertTransferOwned(ctx.transferLocks, 'placeholder-write')
   try {
-    await ctx.slot.set({
-      path: { id: PROVIDER },
-      body: {
-        ...POOL_PLACEHOLDER,
-        accountId: placeholderOrigin(ctx),
+    await assertBeforeWrite()
+    // The adapter checks again after its own fence read, narrowing the
+    // remaining lease-loss window to the write call. It cannot close it:
+    // a write already issued can still land after the lease expires.
+    await ctx.slot.set(
+      {
+        path: { id: PROVIDER },
+        body: {
+          ...POOL_PLACEHOLDER,
+          accountId: placeholderOrigin(ctx),
+        },
       },
-    })
+      assertBeforeWrite,
+    )
   } catch (error) {
     if (error instanceof HostSlotChangedError)
       return { status: 'retry', reason: 'slot-changed' }
     throw error
   }
   await ctx.onStep('after-placeholder-write')
+  await assertTransferOwned(ctx.transferLocks, 'write-finished')
   const readback = await ctx.slot.get({ path: { id: PROVIDER } })
   // Whatever replaced the placeholder may be the token just copied into the
   // row (the host writing back its own earlier read of the file), and then
@@ -1731,6 +1843,7 @@ async function completeTransfer(
     // of the credential, so it is kept; another store may own the login, so
     // the row is disabled and is neither routed nor refreshed until someone
     // signs in again or re-enables it as the only store using this slot.
+    await assertTransferOwned(ctx.transferLocks, 'row-write')
     await ctx.store.disable(
       record.rowId,
       POOL_UNTAGGED_TRANSFER_DISABLED_REASON,
@@ -1770,6 +1883,7 @@ async function completeTransfer(
   // `main-refresh` by now; the removal takes the row lock first and
   // `main-refresh` after it, the order every lock holder follows (see the top
   // of this file), which holding `main-refresh` here would break.
+  await assertTransferOwned(ctx.transferLocks, 'row-write')
   await ctx.store.remove(record.rowId, {
     extraLocks: legacyRefreshLocks(ctx.paths, record.rowId, ctx.locks),
     protect: (_id, view) =>
@@ -1871,8 +1985,8 @@ async function run(
     }
   }
 
-  let runLock: HeldLock | undefined
-  let slotLock: HeldLock | undefined
+  let runLock: RefreshFileLock
+  let slotLock: RefreshFileLock | undefined
   try {
     // Locks are taken in this order: `pool-slot-transfer` at the shared
     // auth.json, then the run lock (`POOL_MIGRATION_LOCK_NAME`) at the config
@@ -1900,9 +2014,15 @@ async function run(
       return { status: 'retry', reason: 'lock-contention' }
     throw error
   }
+  ctx.transferLocks.push(slotLock, runLock)
   try {
     return await runLocked(ctx, mode)
   } catch (error) {
+    const loss = transferLeaseLoss(error)
+    if (loss) {
+      ctx.log.warn(loss.message, { step: loss.step })
+      return { status: 'lease-lost', step: loss.step }
+    }
     if (error instanceof LegacyLockContention)
       return { status: 'retry', reason: 'lock-contention' }
     if (error instanceof PoolOperationError)
@@ -1918,8 +2038,8 @@ async function run(
       }
     throw error
   } finally {
-    await runLock?.release().catch(() => {})
-    await slotLock?.release().catch(() => {})
+    await runLock.release().catch(() => {})
+    await slotLock.release().catch(() => {})
   }
 }
 
@@ -1999,6 +2119,7 @@ async function runLocked(
       // the roster row whose identity it names, which keeps them off the
       // `main` row while the slot still holds the same token. It is dropped
       // only after the placeholder has landed (see `finishTransfer`).
+      await assertTransferOwned(ctx.transferLocks, 'pool-initialize')
       await ctx.store.initialize()
       await ctx.onStep('after-pool-key-write')
       load = await ctx.store.read()
@@ -2081,12 +2202,15 @@ async function runLocked(
  * removes it again rather than let older builds skip the `main` row.
  */
 async function repairShield(ctx: Context): Promise<void> {
-  await updateConfig(ctx, (config) => {
+  const removeShield = (config: Record<string, unknown>) => {
     if (!('mainAccountId' in config)) return false
     if (readPoolMigrationBookkeeping(config).pending) return false
     delete config.mainAccountId
     return true
-  })
+  }
+  if (ctx.transferLocks.length > 0)
+    await updateTransferConfig(ctx, 'repair-shield', removeShield)
+  else await updateConfig(ctx, removeShield)
 }
 
 /** What the migration needs beyond an adoption run. */

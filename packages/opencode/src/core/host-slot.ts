@@ -318,6 +318,7 @@ export function opencode1ClientSlot(options: {
   set: OpencodeAuthSet
   path?: string
   env?: NodeJS.ProcessEnv
+  readBeforeWrite?: typeof readOpencodeAuthMap
 }): HostSlotAdapter {
   const env = options.env ?? process.env
   const path = options.path ?? opencodeAuthPath(env)
@@ -336,7 +337,7 @@ export function opencode1ClientSlot(options: {
     async all() {
       return readOpencodeAuthMap(path, env)
     },
-    async set(input) {
+    async set(input, beforeWrite) {
       if (opencodeAuthIsEnvBacked(env))
         throw new Error('OPENCODE_AUTH_CONTENT supplies a read-only login slot')
       // OpenCode's client has no compare-and-set write. Before writing the
@@ -344,13 +345,15 @@ export function opencode1ClientSlot(options: {
       // value `get` last returned, which the migration based the write on.
       // A login OpenCode's server writes between its own read and write of
       // the file can still be lost; nothing here can see that.
-      const current = (await readOpencodeAuthMap(path, env))[input.path.id]
+      const readBeforeWrite = options.readBeforeWrite ?? readOpencodeAuthMap
+      const current = (await readBeforeWrite(path, env))[input.path.id]
       if (
         isPoolPlaceholder(input.body) &&
         (!seen.has(input.path.id) ||
           seen.get(input.path.id) !== JSON.stringify(current))
       )
         throw new HostSlotChangedError()
+      if (beforeWrite) await beforeWrite()
       const result = await options.set(input)
       // The generated client reports a refused request in its result
       // (`{ error, response }`) instead of throwing; a write that did not
