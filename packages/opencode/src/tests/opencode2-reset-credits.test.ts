@@ -452,6 +452,18 @@ describe('OpenCode 2 reset quota re-check and quota view', () => {
     })
   }
 
+  it('preserves a reported zero applicable count when credits are available', async () => {
+    const { deps, server } = await polledPool()
+    server.reply = usageReply({ available: 5, applicable: 0 })
+    expect(await deps.refreshResetTargetQuota('alpha')).toEqual({
+      account: 'alpha',
+      ok: true,
+    })
+    expect(
+      deps.quotaManager.getFallback('alpha')?.quota.resetCreditsApplicable,
+    ).toBe(0)
+  })
+
   it('reports an unknown account and a vault-mode host without polling', async () => {
     const { pool, server, source, deps } = await polledPool()
     expect(await deps.refreshResetTargetQuota('ghost')).toEqual({

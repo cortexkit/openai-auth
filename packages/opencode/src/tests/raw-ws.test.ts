@@ -5,6 +5,62 @@ import { RawWebSocket } from '../raw-ws-bun'
 import { RawWebSocket as NodeRawWebSocket } from '../raw-ws-node'
 
 describe('RawWebSocket Bun', () => {
+  it('joins WebSocket text fragments before decoding UTF-8', async () => {
+    const text = JSON.stringify({
+      type: 'response.output_text.delta',
+      delta: 'é',
+    })
+    const bytes = Buffer.from(text)
+    const split = bytes.indexOf(0xc3) + 1
+    let peer: Socket | undefined
+    const server = createServer((socket) => {
+      peer = socket
+      let request = ''
+      socket.on('data', (chunk) => {
+        request += chunk.toString()
+        if (!request.endsWith('\r\n\r\n')) return
+        const key = /sec-websocket-key: (.+)\r\n/i.exec(request)?.[1]
+        const accept = createHash('sha1')
+          .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+          .digest('base64')
+        socket.end(
+          Buffer.concat([
+            Buffer.from(
+              'HTTP/1.1 101 Switching Protocols\r\n' +
+                'Upgrade: websocket\r\n' +
+                'Connection: Upgrade\r\n' +
+                `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+            ),
+            Buffer.from([0x01, split]),
+            bytes.subarray(0, split),
+            Buffer.from([0x80, bytes.length - split]),
+            bytes.subarray(split),
+          ]),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') {
+      throw new Error('test server did not expose a TCP port')
+    }
+    const ws = new RawWebSocket(`ws://127.0.0.1:${address.port}`, {})
+    try {
+      const messages: unknown[] = []
+      ws.addEventListener('message', (event) => {
+        messages.push((event as { data: unknown }).data)
+      })
+      await new Promise<void>((resolve) => {
+        ws.addEventListener('close', () => resolve())
+      })
+      expect(messages).toEqual([text])
+    } finally {
+      ws.close()
+      peer?.destroy()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
   it('queues handshake write and handles partial writes', async () => {
     const writtenChunks: Uint8Array[] = []
     let drainCallback: (() => void) | undefined

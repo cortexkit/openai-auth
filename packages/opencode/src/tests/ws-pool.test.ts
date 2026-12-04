@@ -2856,6 +2856,40 @@ describe('createWebSocketFetch', () => {
     )
   })
 
+  test('a 1009 keeps the next turn of the same session on HTTP', async () => {
+    let socketSends = 0
+    await withFakeWebSocket(
+      ({ close }) => ({
+        send() {
+          socketSends++
+          close(1009)
+        },
+      }),
+      async () => {
+        const url = 'https://example.test/backend-api/codex/responses'
+        const websocketFetch = createWebSocketFetch({
+          url,
+          firstEventGraceMs: 0,
+          httpFetch: Object.assign(async () => new Response('HTTP'), {
+            preconnect: () => {},
+          }),
+        })
+        try {
+          for (const size of [20_000, 20_001]) {
+            const response = await websocketFetch(
+              url,
+              streamRequest({ input: [], instructions: 'x'.repeat(size) }),
+            )
+            expect(await response.text()).toBe('HTTP')
+          }
+          expect(socketSends).toBe(1)
+        } finally {
+          websocketFetch.close()
+        }
+      },
+    )
+  })
+
   test('an ordinary mid-stream close stays retryable and carries no size', async () => {
     await withFakeWebSocket(
       ({ close }) => ({
