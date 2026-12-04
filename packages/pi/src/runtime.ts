@@ -133,6 +133,7 @@ import {
   withPiCodexWebSocketAttempt,
 } from './codex-websocket.ts'
 import {
+  applyPiHostedOutputCap,
   omitPiCodexDefaults,
   type PiCodexWireSession,
   piCodexAccountId,
@@ -1588,6 +1589,7 @@ export class PiOpenAIRuntime {
         // Effort updates belong in pi-ai's logical history; wire-only changes do not.
         onPayload: async (payload, payloadModel) => {
           const logical = omitPiCodexDefaults(payload, options)
+          applyPiHostedOutputCap(logical, sessionId)
           const replacement = await options?.onPayload?.(logical, payloadModel)
           let source = replacement === undefined ? logical : replacement
           if (effortSessionId && isRecord(source)) {

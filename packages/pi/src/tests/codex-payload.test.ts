@@ -32,7 +32,12 @@ import {
 } from '@earendil-works/pi-ai'
 import { closeOpenAICodexWebSocketSessions } from '@earendil-works/pi-ai/api/openai-codex-responses'
 import { streamSimple } from '@earendil-works/pi-ai/compat'
-import { chatgptAccessToken } from '../../../core/src/tests/fixtures/mock-claustrum.ts'
+import { installVaultRelay } from '../../../core/src/tests/fixtures/host-vault.ts'
+import {
+  chatgptAccessToken,
+  startMockDaemon,
+  vaultLogin,
+} from '../../../core/src/tests/fixtures/mock-claustrum.ts'
 import { shapePiCodexHttpRequest } from '../codex-wire.ts'
 import { createPiMenu } from '../commands.ts'
 import { installRawCodexWebSocket } from '../index.ts'
@@ -56,6 +61,7 @@ const model: Model<'openai-codex-responses'> = {
 const apiKey = chatgptAccessToken('payload-test-account')
 const systemPrompt = '  Answer tersely.\nPreserve punctuation: café.\n'
 const sessionId = 'pi-codex-payload-session'
+const routingKey = Symbol.for('cortexkit.routing')
 const systemId = 'msg_9e4fd0b8-1a27-5801-9e64-f9a84d591bcc'
 const wireNow = 1_800_000_000_000
 const installationID = '00000000-0000-4000-8000-000000000100'
@@ -179,6 +185,8 @@ let savedEnv: [string, string | undefined][]
 let snapshots: SettingsSnapshot[]
 let now: number
 let warmRequests: { url: string; headers: Headers; body: string }[]
+let restoreRouting: (() => void) | undefined
+let stopVault: (() => Promise<void>) | undefined
 
 beforeEach(() => {
   savedEnv = [endpointEnv, liteEnv].map((name) => [name, process.env[name]])
@@ -271,8 +279,52 @@ async function restartRuntime(settings: SettingsSnapshot) {
   runtime = makeRuntime(dir, settings)
 }
 
+async function useThalamusVault() {
+  const daemon = await startMockDaemon({
+    directory: dir,
+    credentials: {
+      'oauth:openai:payload': vaultLogin('payload-test-account', {
+        expires_at_ms: wireNow + 3_600_000,
+      }),
+    },
+  })
+  stopVault = () => daemon.stop()
+  const relay = await installVaultRelay(daemon.connectionFile)
+  stopVault = async () => {
+    try {
+      await relay.close()
+    } finally {
+      await daemon.stop()
+    }
+  }
+  expect(await runtime.readAuthority()).toBe('host')
+  await runtime['vault'].refresh()
+  await runtime['vault'].pollStale(0)
+}
+
+function setRoutingAccessor(accessor: unknown) {
+  if (!restoreRouting) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, routingKey)
+    restoreRouting = () => {
+      if (original) Object.defineProperty(globalThis, routingKey, original)
+      else Reflect.deleteProperty(globalThis, routingKey)
+    }
+  }
+  Reflect.set(globalThis, routingKey, accessor)
+}
+
+function setRunOutputCap(read: () => number) {
+  setRoutingAccessor((id: string) =>
+    id === sessionId ? { max_output_tokens: read } : undefined,
+  )
+}
+
 afterEach(async () => {
   await runtime.dispose()
+  restoreRouting?.()
+  restoreRouting = undefined
+  await stopVault?.()
+  stopVault = undefined
   for (const snapshot of snapshots) snapshot.dispose()
   for (const [name, value] of savedEnv) {
     if (value === undefined) delete process.env[name]
@@ -718,6 +770,52 @@ test('Pi HTTP strips the SDK output limit but preserves a caller-set limit', asy
     },
   })
   expect(explicit.max_output_tokens).toBe(19)
+})
+
+test('Pi HTTP sends the hosted run cap before the caller can override it', async () => {
+  await useThalamusVault()
+  setRunOutputCap(() => 300)
+  const body = await httpBody({ sessionId })
+  expect(body.max_output_tokens).toBe(300)
+  const overridden = await httpBody({
+    sessionId,
+    onPayload(raw) {
+      const body = raw as Record<string, unknown>
+      expect(body.max_output_tokens).toBe(300)
+      body.max_output_tokens = 19
+    },
+  })
+  expect(overridden.max_output_tokens).toBe(19)
+})
+
+test('Pi HTTP omits an output cap when the hosted run does not supply a valid one', async () => {
+  await useThalamusVault()
+  for (const accessor of [
+    undefined,
+    () => undefined,
+    () => ({}),
+    ...[undefined, 0, -1, 1.5, '300', Infinity].map((cap) => () => ({
+      max_output_tokens: () => cap,
+    })),
+    () => ({
+      max_output_tokens() {
+        throw new Error('Unavailable run cap')
+      },
+    }),
+  ]) {
+    setRoutingAccessor(accessor)
+    expect(await httpBody({ sessionId })).not.toHaveProperty(
+      'max_output_tokens',
+    )
+  }
+})
+
+test('Pi HTTP ignores the routing cap when not hosted by Thalamus', async () => {
+  const read = { cap: () => 300 }
+  const cap = spyOn(read, 'cap')
+  setRunOutputCap(cap)
+  expect(await httpBody({ sessionId })).not.toHaveProperty('max_output_tokens')
+  expect(cap).not.toHaveBeenCalled()
 })
 
 test('Pi pins gpt-6.2-sol HTTP effort and replays each update at its original user message', async () => {
@@ -1676,13 +1774,15 @@ test('Pi keeps Lite warm at the configured HTTP endpoint with a fresh same-accou
   )
 })
 
-test('Pi warms the full WebSocket prefix over standard HTTP without breaking chaining', async () => {
+test('Pi chains hosted WebSocket turns with the run cap but omits it from HTTP warming', async () => {
   await restartRuntime(
     await openPiSettings({
       cache_keep_enabled: { pi: true },
       responses_lite: { pi: true },
     }),
   )
+  await useThalamusVault()
+  setRunOutputCap(() => 300)
   const { frames, connections } = await captureWebSocketFrames(
     async (baseUrl) => {
       const socketModel = { ...model, baseUrl }
@@ -1705,6 +1805,7 @@ test('Pi warms the full WebSocket prefix over standard HTTP without breaking cha
       const body = JSON.parse(warm.body)
       expect(body).not.toHaveProperty('type')
       expect(body).not.toHaveProperty('previous_response_id')
+      expect(body).not.toHaveProperty('max_output_tokens')
       expect(Object.keys(body.client_metadata)).toEqual([
         'x-codex-installation-id',
         'x-codex-window-id',
@@ -1729,6 +1830,9 @@ test('Pi warms the full WebSocket prefix over standard HTTP without breaking cha
     },
   )
   expect(connections).toBe(1)
+  expect(frames.map((frame) => frame.max_output_tokens)).toEqual([
+    300, 300, 300,
+  ])
   expect(frames.map((frame) => frame.previous_response_id)).toEqual([
     undefined,
     'resp_1',

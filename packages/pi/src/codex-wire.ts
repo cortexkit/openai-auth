@@ -3,6 +3,7 @@ import {
   applyCodexClientHeaders,
   type FrameTurn,
   isRecord,
+  isVaultHosted,
   keepwarmReplayHeaders,
   parseJwtClaims,
   RESPONSES_LITE_HEADER,
@@ -56,8 +57,8 @@ export function omitPiCodexDefaults(
 ): unknown {
   if (!isRecord(payload)) return payload
   const body = { ...payload }
-  // A context-clamped limit changes between turns and would prevent pi-ai
-  // from chaining. Strip it before the caller's hook so they can opt back in.
+  // Pi's default cap can cut a reply short as the context fills. Only the host
+  // or caller may opt back in with an explicit cap.
   delete body.max_output_tokens
   // Writing even 'auto' or 'low' in the hook counts as explicit.
   // pi-ai's simple provider does not forward textVerbosity.
@@ -76,6 +77,26 @@ export function omitPiCodexDefaults(
     delete body.text
   }
   return body
+}
+
+export function applyPiHostedOutputCap(
+  payload: unknown,
+  sessionId: string | undefined,
+): void {
+  if (!sessionId || !isVaultHosted() || !isRecord(payload)) return
+  let cap: unknown
+  try {
+    const routing = Reflect.get(globalThis, Symbol.for('cortexkit.routing'))
+    const handle =
+      typeof routing === 'function' ? routing(sessionId) : undefined
+    if (typeof handle?.max_output_tokens === 'function')
+      cap = handle.max_output_tokens()
+  } catch {
+    // A missing or failing routing bridge must not stop the request.
+    return
+  }
+  if (typeof cap === 'number' && Number.isInteger(cap) && cap > 0)
+    payload.max_output_tokens = cap
 }
 
 function clearPiCodexSession(headers: Headers, body?: Record<string, unknown>) {
