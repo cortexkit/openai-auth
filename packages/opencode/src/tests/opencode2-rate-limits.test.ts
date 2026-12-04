@@ -166,6 +166,16 @@ describe('when every account is marked', () => {
     expect(await send(host, 'ses_2', usageLimit)).toBe('Bearer b-token')
     expect(await send(host, 'ses_3')).toBe('Bearer a-token')
   })
+
+  it('sends with the marked account instead of rejecting before the provider', async () => {
+    const host = await location(store(['a']))
+    const first = await send(host, 'first', usageLimit)
+    const result = await send(host, 'next').then(
+      (authorization) => ({ kind: 'sent', authorization }),
+      () => ({ kind: 'refused' }),
+    )
+    expect(result).toEqual({ kind: 'sent', authorization: first })
+  })
 })
 
 describe('a 429 that names no quota window', () => {
@@ -757,6 +767,45 @@ describe('OC2 policy facts and numeric-only Retry-After', () => {
 })
 
 describe('OC2 registry-owned dispatch and recovery', () => {
+  it('does not mark a vault account if its forbidden frame was already reported', async () => {
+    freezeClock()
+    const reports: string[] = []
+    routingAccessor(
+      () => ({ account_id: 'chatgpt-a' }),
+      (event) => {
+        if (event.kind === 'transient_backoff')
+          reports.push(String(event.provider_code))
+      },
+    )
+    const f = await registryLocation('vault')
+    const inspect = f.openai.adapter.inspectEvent!
+    const repeated = spyOn(f.openai.adapter, 'inspectEvent').mockImplementation(
+      (input) => {
+        if (input.data.includes('forbidden')) inspect(input)
+        return inspect(input)
+      },
+    )
+    cleanups.push(() => repeated.mockRestore())
+    const turn = scope('socket-forbidden')
+    await f.host.fire('experimental.ws.handshake', {
+      ...turn,
+      url: 'ws://codex.test/v1/responses',
+      headers: { authorization: `Bearer ${PLACEHOLDER}` },
+    })
+    await f.host.fire('experimental.ws.send', {
+      ...turn,
+      frame: '{"type":"response.create","model":"gpt-5.5","input":[]}',
+    })
+    await f.host.fire('experimental.ws.receive', {
+      ...turn,
+      frame: '{"type":"error","status":403,"error":{"code":"forbidden"}}',
+    })
+    expect(reports).toEqual(['forbidden'])
+    const owner = f.limits.owner()!
+    await owner.flush()
+    expect(owner.snapshot()!.marks).toEqual([])
+  })
+
   it('a frame sent after a clear on an older socket can hold the account', async () => {
     const time = freezeClock()
     const f = await registryLocation('pool')

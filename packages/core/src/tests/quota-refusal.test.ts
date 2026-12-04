@@ -7,7 +7,7 @@ import {
   type PolicyFacts,
   scanTerminalReset,
 } from '@cortexkit/common-auth/limits'
-import type { OAuthQuotaSnapshot } from '../accounts'
+import { type OAuthQuotaSnapshot, quotaSnapshotPassesPolicy } from '../accounts'
 import { QUOTA_STALENESS_MS } from '../limit-policy'
 import { LimitProvenanceStore } from '../limit-provenance'
 import {
@@ -52,6 +52,20 @@ function quota(
         }),
   }
 }
+test('fail-open quota admission ignores an exhausted reading at its reset', () => {
+  const reading = quota(0)
+  const storage = {
+    version: 1 as const,
+    accounts: [],
+    quota: {
+      failClosedOnUnknownQuota: false,
+      minimumRemaining: { primary: 10 },
+    },
+  }
+  expect(quotaSnapshotPassesPolicy(reading, storage, now - 1)).toBe(false)
+  expect(quotaSnapshotPassesPolicy(reading, storage, now)).toBe(true)
+})
+
 function facts(
   phase: 'pre-send' | 'after-limit' = 'pre-send',
   host: PolicyFacts['host'] = 'opencode1',
