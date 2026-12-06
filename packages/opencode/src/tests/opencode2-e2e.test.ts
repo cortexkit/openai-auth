@@ -45,6 +45,8 @@ import {
   openCodeHostLogTail,
 } from './fixtures/opencode2-control-plane'
 import {
+  ENCRYPTED_REFUSAL,
+  type EncryptedCase,
   MOCK_ACCOUNTS,
   type MockAccount,
   type MockCodex,
@@ -333,12 +335,14 @@ async function runScenario(input: {
    * then edit the live entry to load the current server code.
    */
   reload?: boolean
+  encrypted?: EncryptedCase
 }): Promise<ScenarioResult> {
   const root = mkdtempSync(join(tmpdir(), 'oai-oc2-e2e-'))
   const project = join(root, 'project')
   mkdirSync(project, { recursive: true })
   spawnSync('git', ['init', '-q'], { cwd: project })
   const mock: MockCodex = startMockCodex([PLACEHOLDER], {
+    encrypted: input.encrypted,
     ...(input.httpStream
       ? {
           httpStream: {
@@ -1532,6 +1536,89 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
       ).toHaveLength(1)
     })
   }, 120_000)
+
+  for (const [transport, encrypted] of [
+    ['http', 'full'],
+    ['websocket', 'full'],
+    ['websocket', 'chained'],
+    ['http', 'twice'],
+    ['websocket', 'twice'],
+    ['websocket', 'late'],
+  ] as const) {
+    test(`${transport}: encrypted reasoning refusal (${encrypted})`, async () => {
+      const result = await runScenario({
+        transport,
+        encrypted,
+        accounts: ['A', 'B'],
+        turns: [{}, {}],
+      })
+      verify(result, () => {
+        const firstError = `${ENCRYPTED_REFUSAL.code}: ${ENCRYPTED_REFUSAL.message}`
+        const logs = result.diagnostics
+          .split('\n')
+          .filter((line) =>
+            line.includes('opencode2 encrypted reasoning retry'),
+          )
+        const frames = result.samples.map(
+          (sample) =>
+            sample.body as {
+              input: Array<{ encrypted_content?: string }>
+              previous_response_id?: string
+            },
+        )
+        expect(primaries(result.wire).map(({ identity }) => identity)).toEqual(
+          encrypted === 'late' ? ['A', 'A'] : ['A', 'A', 'A'],
+        )
+        if (encrypted === 'late') {
+          expect(result.stdout[1]).toContain('DO-NOT-REPLAY')
+          expect(result.stdout[1]).toContain(firstError)
+          expect(logs).toHaveLength(0)
+          return
+        }
+        expect(logs).toHaveLength(1)
+        expect(logs[0]).toMatch(
+          /INFO.*"sessionID":"ses_.*"transport":"(?:http|ws)".*"itemsDropped":1/,
+        )
+        expect(logs[0]).not.toContain('fixture-from-previous-generation')
+        expect(logs[0]).not.toContain('Turn 2: say hello.')
+        expect(logs[0]).toContain(
+          encrypted === 'twice'
+            ? '"outcome":"failed"'
+            : '"outcome":"completed"',
+        )
+        expect(frames).toHaveLength(3)
+        expect(frames[2]?.previous_response_id).toBeUndefined()
+        expect(JSON.stringify(frames[2]?.input)).toContain('Turn 1: say hello.')
+        expect(JSON.stringify(frames[2]?.input)).toContain('Turn 2: say hello.')
+        if (encrypted === 'chained') {
+          expect(frames[1]?.previous_response_id).toBeDefined()
+          expect(
+            frames[2]?.input.every(
+              (item) => item.encrypted_content === undefined,
+            ),
+          ).toBe(true)
+        } else {
+          expect(frames[1]?.input.some((item) => item.encrypted_content)).toBe(
+            true,
+          )
+          expect(JSON.stringify(frames[2]?.input)).toBe(
+            JSON.stringify(
+              frames[1]?.input.filter((item) => !item.encrypted_content),
+            ),
+          )
+        }
+        if (encrypted === 'twice') {
+          expect(result.stdout[1]).toContain(ENCRYPTED_REFUSAL.message)
+          expect(result.stdout[1]).not.toContain(
+            'The fixture rejected the retry.',
+          )
+        } else {
+          expect(result.exits).toEqual([0, 0])
+          expect(result.stdout[1]).toMatch(/MOCK-(?:HTTP|WS)-REPLY-\d+-A/)
+        }
+      })
+    }, 120_000)
+  }
 
   test('http: a prepared API key bypasses a migrated pool without attribution', async () => {
     const key = 'sk-opencode2-user-key'

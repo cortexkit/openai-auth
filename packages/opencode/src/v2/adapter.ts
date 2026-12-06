@@ -171,6 +171,7 @@ import {
   rewriteCodexFrame,
   rewriteCodexHttpRequest,
 } from './codex-wire'
+import { encryptedReasoningRefusal } from './encrypted-retry'
 import type { PinReservation, SessionPins } from './pins'
 import { SessionAccounts } from './session-accounts'
 
@@ -547,6 +548,8 @@ function inspectParsedCodexEvent(
   const limit = limitOfEvent(event, now, reading)
   if (limit) return { limit }
   if (type === undefined || type === 'error') return undefined
+  if (type === 'response.failed' && encryptedReasoningRefusal(event))
+    return undefined
   return isNonEmittingFrame(type) ? undefined : { outputStarted: true }
 }
 

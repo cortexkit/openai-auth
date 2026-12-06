@@ -155,6 +155,51 @@ const USAGE_LIMIT = {
   resets_in_seconds: 1800,
 }
 
+const priorReasoning = {
+  type: 'reasoning',
+  id: 'rs_previous',
+  encrypted_content: 'fixture-from-previous-generation',
+  summary: [],
+}
+export const ENCRYPTED_REFUSAL = {
+  code: 'invalid_encrypted_content',
+  message: `The encrypted content for item ${priorReasoning.id} could not be verified. Reason: Encrypted content could not be decrypted or parsed.`,
+}
+const SECOND_REFUSAL = {
+  code: 'different_error',
+  message: 'The fixture rejected the retry.',
+}
+export type EncryptedCase = 'full' | 'chained' | 'late' | 'twice'
+
+function reasoningReply(text: string, id: string, chained: boolean) {
+  const [created, ...events] = responseEvents(text, id)
+  const completed = events.pop()
+  if (!created || !completed?.response)
+    throw new Error('Fixture is missing a response envelope')
+  return [
+    created,
+    {
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: priorReasoning,
+    },
+    {
+      type: 'response.output_item.done',
+      output_index: 0,
+      item: priorReasoning,
+    },
+    ...events.map((event) => ({ ...event, output_index: 1 })),
+    {
+      ...completed,
+      response: {
+        ...completed.response,
+        id: chained ? completed.response.id : undefined,
+        output: [priorReasoning, ...completed.response.output],
+      },
+    },
+  ]
+}
+
 const toSSE = (events: unknown[]) =>
   events
     .map(
@@ -217,6 +262,7 @@ export function startMockCodex(
     used?: Partial<Record<MockAccount, number>>
     /** Deliver each SSE event separately so the host can cancel after completion, before EOF. */
     httpStream?: { terminalDelayMs: number; holdBeforeTerminal?: boolean }
+    encrypted?: EncryptedCase
   } = {},
 ): MockCodex {
   const records: WireRecord[] = []
@@ -233,6 +279,21 @@ export function startMockCodex(
   const rejects: Array<{ account: MockAccount; mode: RejectMode }> = []
   let requests = 0
   let connections = 0
+  let seededReasoning = false
+  let refusedReasoning = false
+  const chained =
+    options.encrypted === 'chained' || options.encrypted === 'late'
+  const rejectReasoning = (body: string, previous?: unknown) => {
+    if (!options.encrypted || !seededReasoning) return undefined
+    if (options.encrypted === 'twice' && refusedReasoning) return SECOND_REFUSAL
+    if (
+      body.includes(priorReasoning.encrypted_content) ||
+      (chained && previous)
+    ) {
+      refusedReasoning = true
+      return ENCRYPTED_REFUSAL
+    }
+  }
   let cutAfterTool: (() => void) | undefined
   const terminateCuts: Array<() => void> = []
   const shortLimit = () => ({
@@ -408,6 +469,24 @@ export function startMockCodex(
           { status: 401 },
         )
       }
+      const encryptedError = kind === 'primary' && rejectReasoning(body)
+      if (encryptedError)
+        return Response.json({ error: encryptedError }, { status: 400 })
+      if (options.encrypted && kind === 'primary' && !seededReasoning) {
+        seededReasoning = true
+        return new Response(
+          toSSE(
+            reasoningReply(
+              `MOCK-HTTP-REPLY-${index}-${identity}`,
+              `r${index}`,
+              false,
+            ),
+          ),
+          {
+            headers: { 'content-type': 'text/event-stream' },
+          },
+        )
+      }
       if (rejected?.startsWith('failed-'))
         return new Response(toSSE(failedEvents(rejected, `r${index}`)), {
           headers: { 'content-type': 'text/event-stream' },
@@ -509,6 +588,41 @@ export function startMockCodex(
         })
         const send = (event: unknown) => socket.send(JSON.stringify(event))
         send(quotaFrame(identity))
+        if (options.encrypted && !prewarm) {
+          const id = `ws${connection}_${index}`
+          const previous = (body as { previous_response_id?: string } | null)
+            ?.previous_response_id
+          const error = rejectReasoning(String(message), previous)
+          if (error) {
+            if (options.encrypted === 'late') {
+              for (const event of responseEvents('DO-NOT-REPLAY', id).slice(
+                0,
+                -1,
+              ))
+                send(event)
+              send({
+                type: 'response.failed',
+                response: { id, error, status: 'failed' },
+              })
+            } else if (options.encrypted === 'full') {
+              send({
+                type: 'response.failed',
+                response: { id, error, status: 'failed' },
+              })
+            } else send({ type: 'error', status: 400, error })
+            return
+          }
+          if (!seededReasoning) {
+            seededReasoning = true
+            for (const event of reasoningReply(
+              `MOCK-WS-REPLY-${index}-${identity}`,
+              id,
+              chained,
+            ))
+              send(event)
+            return
+          }
+        }
         if (rejected === 'usage-limit' || rejected === 'short-limit') {
           send({
             type: 'error',

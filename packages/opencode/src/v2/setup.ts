@@ -135,6 +135,7 @@ import {
   takePreparedCacheKeepBody,
 } from './codex-wire'
 import { type ControlPlaneMenu, installControlPlane } from './control-plane'
+import { EncryptedReasoningRetry } from './encrypted-retry'
 import {
   acquireFrameMirror,
   type FrameMirror,
@@ -348,6 +349,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   onPrimarySend?: CacheKeepLease['beginPrimary'],
 ) {
   const dumps = new RequestDumps(log)
+  const encryptedRetry = new EncryptedReasoningRetry(log)
   const refusals = new WeakMap<
     Attempt<A>,
     { original: Response; credential?: string; redacted?: Promise<Response> }
@@ -355,11 +357,21 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   // installOpenCode2Auth supplies an Attempt to the rewrite callbacks before it
   // constructs the final Request. Async-local storage carries that handle to
   // this hook's final snapshot without sharing a latest attempt across requests.
+  type Socket = {
+    bearer: string
+    attempt: Attempt<A>
+    url: string
+    headers: Headers
+    pending: boolean
+    outputStarted: boolean
+    chained: boolean
+  }
   type HookObservation = {
     attempt?: Attempt<A>
     preparedBody?: CacheKeepBody
     preparedFrame?: PreparedMirrorFrame
     signal?: AbortSignal
+    receiving?: Socket
     transportSelection: boolean
   }
   const observing = new AsyncLocalStorage<HookObservation>()
@@ -408,19 +420,11 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   // Receive/retry hooks have no request object to identify the send they answer.
   // They answer the last handshake or send for this session, so remember its
   // bearer. A send using another integration's login is not ours to rewrite.
-  const sockets = new Map<
-    string,
-    {
-      bearer: string
-      attempt: Attempt<A>
-      url: string
-      headers: Headers
-      pending: boolean
-    }
-  >()
+  const sockets = new Map<string, Socket>()
   const latest = new Map<string, string>()
   const forget = (sessionID: string) => {
     latest.delete(sessionID)
+    encryptedRetry.finish(sessionID, 'cancelled')
     for (const key of sockets.keys())
       if (key.startsWith(`${sessionID}:`)) sockets.delete(key)
   }
@@ -448,6 +452,12 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               name === 'experimental.ws.send'
                 ? (draft as SessionHooks['experimental.ws.send'])
                 : undefined
+            const received =
+              name === 'experimental.ws.receive'
+                ? (draft as SessionHooks['experimental.ws.receive'])
+                : undefined
+            const receiving =
+              received && sockets.get(`${received.sessionID}:${received.kind}`)
             const observeFrame =
               mirror &&
               sent?.kind === 'primary' &&
@@ -465,6 +475,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
             const signal = request?.request.signal
             const observation: HookObservation = {
               signal,
+              receiving,
               transportSelection: Boolean(request || handshake),
             }
             if (handshake)
@@ -537,7 +548,23 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
             }
             if (sent) {
               const socket = sockets.get(`${sent.sessionID}:${sent.kind}`)
-              if (socket) socket.pending = true
+              if (socket) {
+                if (sent.kind === 'primary') {
+                  const retryFrame = encryptedRetry.wsSend(
+                    socket.attempt,
+                    sent.frame,
+                  )
+                  if (retryFrame !== sent.frame) {
+                    sent.frame = retryFrame
+                    preparedFrame = undefined
+                  }
+                  socket.outputStarted = false
+                  socket.chained = sent.frame.includes(
+                    '"previous_response_id":',
+                  )
+                }
+                socket.pending = true
+              }
               if (socket && sent.kind === 'primary')
                 mirror?.send(
                   sent.sessionID,
@@ -568,6 +595,8 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                     bearer,
                     attempt: observation.attempt,
                     pending: false,
+                    outputStarted: false,
+                    chained: false,
                     url: handshake.url,
                     headers: new Headers(
                       Object.entries(handshake.headers).filter(([name]) =>
@@ -589,11 +618,8 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                 const oldest = sockets.keys().next().value
                 if (oldest) sockets.delete(oldest)
               }
-            } else if (name === 'experimental.ws.receive') {
-              const received = draft as SessionHooks['experimental.ws.receive']
-              const socket = sockets.get(
-                `${received.sessionID}:${received.kind}`,
-              )
+            } else if (received) {
+              const socket = receiving
               if (socket) {
                 if (received.kind === 'primary') {
                   codex.frameReceived(received.sessionID, received.frame)
@@ -637,10 +663,16 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                   received.frame,
                   socket.bearer,
                 )
+                if (received.kind === 'primary')
+                  received.frame = encryptedRetry.wsReceive(
+                    socket.attempt,
+                    received.frame,
+                    socket.pending && !socket.outputStarted,
+                    socket.chained,
+                  )
                 if (
                   received.kind === 'primary' &&
                   socket.pending &&
-                  hasVaultRoutingAccessor() &&
                   (received.frame.includes('"response.completed"') ||
                     received.frame.includes('"response.failed"') ||
                     received.frame.includes('"response.incomplete"') ||
@@ -650,10 +682,11 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                     const event = JSON.parse(received.frame)
                     if (event.type === 'response.completed') {
                       socket.pending = false
-                      deferSessionCacheResponseTouch(
-                        received.sessionID,
-                        Date.now(),
-                      )
+                      if (hasVaultRoutingAccessor())
+                        deferSessionCacheResponseTouch(
+                          received.sessionID,
+                          Date.now(),
+                        )
                     } else if (
                       [
                         'response.failed',
@@ -670,6 +703,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               }
             } else if (name === 'retry') {
               const retry = draft as SessionHooks['retry']
+              encryptedRetry.afterDecision(retry)
               const token = latest.get(retry.sessionID)
               if (token)
                 Object.assign(retry.error, {
@@ -685,6 +719,12 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
         (async function* () {
           for await (const event of ctx.event.subscribe(options)) {
             if (event.type === 'session.deleted') forget(event.data.sessionID)
+            if (event.type === 'session.execution.succeeded')
+              encryptedRetry.finish(event.data.sessionID, 'completed')
+            if (event.type === 'session.execution.failed')
+              encryptedRetry.finish(event.data.sessionID, 'failed')
+            if (event.type === 'session.execution.interrupted')
+              encryptedRetry.finish(event.data.sessionID, 'cancelled')
             yield event
           }
         })(),
@@ -695,6 +735,30 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
     context,
     {
       ...adapter,
+      retrySameAccount(input) {
+        return (
+          encryptedRetry.approve(input) ?? adapter.retrySameAccount?.(input)
+        )
+      },
+      dropSameAccountRetry(input) {
+        encryptedRetry.release(input)
+        return adapter.dropSameAccountRetry?.(input)
+      },
+      inspectEvent(input) {
+        const verdict = adapter.inspectEvent?.(input)
+        const socket =
+          input.transport === 'ws' ? observing.getStore()?.receiving : undefined
+        if (socket?.attempt === input.attempt && verdict?.outputStarted)
+          socket.outputStarted = true
+        return encryptedRetry.isResend(input.attempt)
+          ? { ...verdict, hostRetry: 'veto' }
+          : verdict
+      },
+      responseRetry(input) {
+        return encryptedRetry.isResend(input.attempt)
+          ? 'veto'
+          : adapter.responseRetry?.(input)
+      },
       chooseAccount: (input) => {
         const choice = { ...input, requestSignal: observing.getStore()?.signal }
         return adapter.chooseAccount(choice)
@@ -761,11 +825,28 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
             rewritten instanceof Request
               ? takePreparedCacheKeepBody(rewritten)
               : undefined
+        const outbound = rewritten ?? input.request
+        const retryBody = await encryptedRetry.httpSend(
+          input.attempt,
+          outbound,
+          observation?.preparedBody?.bodyText,
+        )
+        if (retryBody !== undefined) {
+          const headers = new Headers(outbound.headers)
+          headers.delete('content-length')
+          if (observation?.preparedBody)
+            observation.preparedBody = {
+              ...observation.preparedBody,
+              bodyText: retryBody,
+            }
+          return new Request(outbound, { headers, body: retryBody })
+        }
         return rewritten
       },
       rewriteHandshakeURL: (input) => {
         const observation = observing.getStore()
         if (observation) observation.attempt = input.attempt
+        encryptedRetry.beforeHandshake(input.attempt)
         return adapter.rewriteHandshakeURL?.(input)
       },
       onAttemptEnd: async (attempt, outcome, context) => {
@@ -796,7 +877,11 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
             'event-stream',
           ))
         return reportSessionCacheResponse(
-          redacted,
+          await encryptedRetry.httpReceive(
+            input.attempt,
+            redacted,
+            input.request.signal,
+          ),
           input.kind === 'primary' ? input.sessionID : undefined,
         )
       },
@@ -824,6 +909,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
     dispose: async () => {
       latest.clear()
       sockets.clear()
+      encryptedRetry.dispose()
       provisionalHttp = new WeakMap()
       await dispose()
       await dumps.settle()
