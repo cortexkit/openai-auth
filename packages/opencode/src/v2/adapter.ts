@@ -115,6 +115,7 @@ import {
   quotaSnapshotPassesPolicy,
   type RoutingMode,
   recordSessionCompletion,
+  redactCredentialText,
   reportVaultRouting,
   reportVaultRoutingLimit,
   type SessionDispatch,
@@ -172,7 +173,11 @@ import {
   rewriteCodexHttpRequest,
 } from './codex-wire'
 import type { PinReservation, SessionPins } from './pins'
-import { SessionAccounts } from './session-accounts'
+import {
+  forgetSessionSends,
+  observeSessionSend,
+  SessionAccounts,
+} from './session-accounts'
 
 /** The provider (and integration) OpenCode 2 serves ChatGPT logins under. */
 export const OPENAI_PROVIDER_ID = 'openai'
@@ -628,6 +633,8 @@ export function quotaFromCodexHeaders(
   }
 }
 
+const INVALID_ENCRYPTED_CONTENT = 'invalid_encrypted_content'
+
 export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
   const routingResponses = new WeakMap<
     Attempt<OpenAIAttemptData>,
@@ -646,7 +653,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
   const billing = new WeakMap<Attempt<OpenAIAttemptData>, VaultBillingAttempt>()
   const billingChains = new VaultBillingChainHistory(DEFAULT_MAX_RECORDS)
   let transformationLogs: WeakSet<Attempt<OpenAIAttemptData>> | undefined
-  const chainedRequests = new WeakMap<Attempt<OpenAIAttemptData>, boolean>()
+  const sentRequests = new WeakMap<
+    Attempt<OpenAIAttemptData>,
+    { chained: boolean; model: string; previousAccountId?: string }
+  >()
+  const loggedEncryptedRefusals = new WeakSet<Attempt<OpenAIAttemptData>>()
   const billingCounts = new Map<string, number>()
   const observeBillingModel = (
     attempt: Attempt<OpenAIAttemptData> | undefined,
@@ -686,7 +697,17 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     if (!attempt) return undefined
     const bill = observeBillingModel(attempt)
     return (body: Record<string, unknown>) => {
-      chainedRequests.set(attempt, 'previous_response_id' in body)
+      sentRequests.set(attempt, {
+        chained: 'previous_response_id' in body,
+        model: typeof body.model === 'string' ? body.model : attempt.modelID,
+        previousAccountId: observeSessionSend(
+          sessionAccounts,
+          attempt.sessionID,
+          attempt.accountId,
+          attempt.kind === 'primary',
+        ),
+      })
+      loggedEncryptedRefusals.delete(attempt)
       transformationLogs?.delete(attempt)
       const identity =
         attempt.data?.kind === 'vault'
@@ -707,6 +728,55 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
   const { source, pins } = deps
   const now = deps.now ?? Date.now
   const log = deps.log
+  const warnEncryptedRefusal = (
+    attempt: Attempt<OpenAIAttemptData>,
+    transport: 'http' | 'ws',
+    envelope: unknown,
+  ) => {
+    if (!log || !isRecord(envelope)) return
+    const error = isRecord(envelope.error) ? envelope.error : envelope
+    if (
+      error.code !== INVALID_ENCRYPTED_CONTENT ||
+      loggedEncryptedRefusals.has(attempt)
+    )
+      return
+    loggedEncryptedRefusals.add(attempt)
+    const credential =
+      attempt.data?.kind === 'vault'
+        ? attempt.data.receipt.accessToken
+        : attempt.data?.token
+    const message =
+      typeof error.message === 'string'
+        ? redactCredentialText(error.message, credential)
+        : ''
+    const itemId = /\bitem\s+[<"'`]?\s*(rs_[\w-]+)/.exec(message)?.[1]
+    const reasonAt = message.indexOf('Reason:')
+    const request = sentRequests.get(attempt)
+    const previousAccountId = request?.previousAccountId
+    log.warn('Codex refused invalid_encrypted_content', {
+      sessionID: attempt.sessionID,
+      kind: attempt.kind,
+      transport,
+      chained: request?.chained ?? 'unknown',
+      accountId: attempt.accountId,
+      previousAccountId,
+      accountChanged:
+        previousAccountId === undefined
+          ? 'unknown'
+          : previousAccountId !== attempt.accountId,
+      itemId: itemId?.slice(0, 12),
+      // Some refusal messages echo the encrypted blob. Never log the full message.
+      reason:
+        reasonAt < 0
+          ? undefined
+          : message
+              .slice(reasonAt + 'Reason:'.length)
+              .trim()
+              .replace(/\bgAAAA[\w+/-]*={0,2}/g, '[encrypted content]')
+              .slice(0, 200),
+      model: request?.model ?? attempt.modelID,
+    })
+  }
   const vault = deps.vault
   const limits = deps.limits
   const producerId = randomUUID()
@@ -2720,7 +2790,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         (status === 429 || status === 403)
           ? now()
           : undefined
-      const parsed = parseJson(await body().catch(() => ''))
+      const text = await body().catch(() => '')
+      const encryptedRefusal =
+        status === 400 && text.includes(INVALID_ENCRYPTED_CONTENT)
+      const parsed = parseJson(text)
+      if (encryptedRefusal) warnEncryptedRefusal(attempt, 'http', parsed)
       const at = now()
       const signal = parseRateLimitSignal(
         {
@@ -2779,6 +2853,12 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       const completed = type === 'response.completed'
       const failed = type === 'response.failed' || type === 'error'
       const incomplete = type === 'response.incomplete'
+      if (failed && isRecord(event) && data.includes(INVALID_ENCRYPTED_CONTENT))
+        warnEncryptedRefusal(
+          attempt,
+          transport,
+          type === 'response.failed' ? event.response : event,
+        )
       if (completed || failed || incomplete)
         attemptsWithTerminalFrame.add(attempt)
       let billingDone = false
@@ -2792,7 +2872,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             event.response,
             transport === 'ws' ? 'websocket' : 'http',
             'opencode2',
-            { warm: false, chained: chainedRequests.get(attempt) },
+            { warm: false, chained: sentRequests.get(attempt)?.chained },
           )
         ) {
           transformationLogs ??= new WeakSet()
@@ -3267,6 +3347,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       }
       pins.forget(sessionId)
       sessionAccounts.forget(sessionId)
+      forgetSessionSends(sessionAccounts, sessionId)
       effort.forget(sessionId)
     },
     activeAccount: (sessionId) => sessionAccounts.activeAccount(sessionId),

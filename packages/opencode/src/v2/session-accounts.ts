@@ -61,11 +61,46 @@ export class SessionAccounts implements ActiveAccounts {
 const registryKey = Symbol.for(
   '@cortexkit/openai-auth/opencode2-session-accounts',
 )
+const primarySendsKey = Symbol.for(
+  '@cortexkit/openai-auth/opencode2-primary-sends',
+)
 const processState = globalThis as typeof globalThis & {
   [registryKey]?: Map<string, SessionAccounts>
+  [primarySendsKey]?: WeakMap<SessionAccounts, SessionAccounts>
 }
 const entries = processState[registryKey] ?? new Map<string, SessionAccounts>()
 processState[registryKey] = entries
+// Keep send history independent of routing selections, including when a reload
+// reuses a routing registry created by an older plugin bundle.
+const primarySends =
+  processState[primarySendsKey] ??
+  new WeakMap<SessionAccounts, SessionAccounts>()
+processState[primarySendsKey] = primarySends
+
+export function observeSessionSend(
+  accounts: SessionAccounts,
+  sessionId: string,
+  accountId: string,
+  primary: boolean,
+): string | undefined {
+  let sends = primarySends.get(accounts)
+  const previous = sends?.activeAccount(sessionId)
+  if (primary) {
+    if (!sends) {
+      sends = new SessionAccounts()
+      primarySends.set(accounts, sends)
+    }
+    sends.record(sessionId, accountId)
+  }
+  return previous
+}
+
+export function forgetSessionSends(
+  accounts: SessionAccounts,
+  sessionId: string,
+) {
+  primarySends.get(accounts)?.forget(sessionId)
+}
 
 /**
  * The process's one session-account registry for this account store. Never
