@@ -679,10 +679,15 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                     received.frame.includes('"error"'))
                 ) {
                   try {
-                    const event = JSON.parse(received.frame)
-                    if (event.type === 'response.completed') {
+                    const routed = hasVaultRoutingAccessor()
+                    const type = routed
+                      ? JSON.parse(received.frame).type
+                      : (/^\s*\{\s*"type"\s*:\s*"([^"\\]+)"/.exec(
+                          received.frame,
+                        )?.[1] ?? JSON.parse(received.frame).type)
+                    if (type === 'response.completed') {
                       socket.pending = false
-                      if (hasVaultRoutingAccessor())
+                      if (routed)
                         deferSessionCacheResponseTouch(
                           received.sessionID,
                           Date.now(),
@@ -692,7 +697,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                         'response.failed',
                         'response.incomplete',
                         'error',
-                      ].includes(event.type)
+                      ].includes(type)
                     ) {
                       socket.pending = false
                     }
