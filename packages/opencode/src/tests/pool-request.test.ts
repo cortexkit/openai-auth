@@ -1351,11 +1351,12 @@ describe('exhaustion and the credit budget on a migrated install', () => {
     })
 
     it(`${mode}: when every account is exhausted the request still reaches the provider`, async () => {
-      // Both windows at 100%: admission refuses both rows, and the request
+      // Both prepaid accounts are at 100%: admission refuses them, and the request
       // still goes out on the last path rather than being denied unasked.
+      const exhausted = quotaMap(100, { budget: { reached: false } })
       seedPool(mode, [
-        { id: 'main', quota: quotaMap(100) },
-        { id: 'fallback-1', quota: quotaMap(100) },
+        { id: 'main', quota: exhausted },
+        { id: 'fallback-1', quota: exhausted },
       ])
       const wire = installWire({
         // Keep the exhausted seed from being healed by a background quota poll.

@@ -140,7 +140,11 @@ import type { OpenCodeLimitSource } from '../core/limit-source'
 import type { PoolAccountSource } from '../core/pool-account-source'
 import { VAULT_FIRST_ROSTER_WAIT_MS } from '../core/pool-account-source'
 import { POOL_LOGIN_REQUIRED_MESSAGE } from '../core/pool-main'
-import { resetCreditsOfQuota, windowsFromQuotaMap } from '../core/pool-quota'
+import {
+  limitReadingFromQuotaMap,
+  resetCreditsOfQuota,
+  windowsFromQuotaMap,
+} from '../core/pool-quota'
 
 export { resetCreditsOfQuota } from '../core/pool-quota'
 
@@ -1708,7 +1712,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     const readLimitCandidate = (target: Target): LimitCandidate[] => {
       const account = limits?.accountKey(target.id)
       if (!account) return []
-      const reading = windowsFromQuotaMap(target.quota)
+      const reading = limitReadingFromQuotaMap(target.quota)
       const confirmedBlockers = openAiConfirmedBlockers(
         signal && target.id === previousId
           ? {
@@ -1812,7 +1816,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           return [
             {
               account: candidate.account,
-              reading: windowsFromQuotaMap(target.quota),
+              reading: limitReadingFromQuotaMap(target.quota),
               usable: !target.row || !!source.usableToken(target.row),
               confirmedBlockers: candidate.confirmedBlockers,
               floors: isKillswitchEnabled(storage)

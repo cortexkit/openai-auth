@@ -25,6 +25,9 @@ function quota(
   secondary?: number,
 ) {
   return {
+    ...(used >= 100 && {
+      budget: { kind: 'reading' as const, reached: false, checkedAt },
+    }),
     limits: [
       {
         scope: 'all',
@@ -511,6 +514,9 @@ describe('OC1 all-blockers hold bounds', () => {
             new Response(PROVIDER_BODY, {
               status: 429,
               headers: {
+                'x-codex-credits-has-credits': 'true',
+                'x-codex-credits-unlimited': 'false',
+                'x-codex-credits-balance': '0',
                 'x-codex-primary-used-percent': value,
                 'x-codex-primary-reset-at': String((T0 + 60_000) / 1000),
                 'x-codex-primary-window-minutes': '300',

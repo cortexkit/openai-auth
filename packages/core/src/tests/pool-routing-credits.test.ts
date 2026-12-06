@@ -7,12 +7,16 @@
 // uses (`pool-routing.ts`).
 import { describe, expect, test } from 'bun:test'
 import type { QuotaMap } from '@cortexkit/common-auth/quota'
-import type { RoutingRow } from '@cortexkit/common-auth/routing'
+import type {
+  AdmissionRefusal,
+  RoutingRow,
+} from '@cortexkit/common-auth/routing'
 import type { AccountStorage } from '../accounts'
 import {
   CreditsServing,
   creditsFallbackIds,
   creditsUsable,
+  isOrderedLastPathRefusal,
   orderedPlacement,
   type PoolRoutingInput,
   planOrdered,
@@ -68,7 +72,10 @@ function quota(
 }
 
 const free = () => quota(20)
-const spent = () => quota(100)
+const capped = () => ({
+  ...quota(100),
+  budget: { kind: 'reading' as const, checkedAt: NOW, reached: false },
+})
 const onCredits = (credits: Credits = usable) => quota(100, { credits })
 
 function row(id: string, map: QuotaMap): RoutingRow {
@@ -101,6 +108,74 @@ function place(routing: PoolRoutingInput, exclude: string[] = []) {
 }
 
 describe('prepaid credits as a fallback tier', () => {
+  test('the ordered last path does not classify an advisory full reading as exhaustion', () => {
+    const window = { scope: 'all', label: 'primary' }
+    const exhausted: AdmissionRefusal = {
+      id: 'a',
+      stage: 1,
+      gate: 5,
+      reason: 'exhausted',
+      window,
+      resetsAt: new Date(NOW + HOUR).toISOString(),
+      resetAtMs: NOW + HOUR,
+    }
+    expect(isOrderedLastPathRefusal(exhausted, quota(100))).toBe(false)
+    expect(
+      isOrderedLastPathRefusal(
+        exhausted,
+        quota(100, {
+          credits: { hasCredits: false, unlimited: false, checkedAt: NOW },
+        }),
+      ),
+    ).toBe(false)
+    expect(isOrderedLastPathRefusal(exhausted, capped())).toBe(true)
+    expect(isOrderedLastPathRefusal(exhausted, onCredits())).toBe(true)
+    expect(
+      isOrderedLastPathRefusal(
+        {
+          id: 'a',
+          stage: 1,
+          gate: 4,
+          reason: 'unknown-reset',
+          window,
+          pullRequested: true,
+        },
+        capped(),
+      ),
+    ).toBe(false)
+  })
+
+  test('marks detour without moving a pin, and floors and unknown resets still block', () => {
+    const marked = {
+      ...input([row('main', quota(100)), row('b', free())]),
+      rateLimitMarks: new Map([['main', NOW + HOUR]]),
+    }
+    expect(routePinnedRow(marked, sticky, 'main')).toEqual({ kind: 'detour' })
+    expect(planOrdered({ ...marked, placement: 'main-first' })).toMatchObject({
+      order: ['b'],
+    })
+    for (const reset of [undefined, new Date(NOW).toISOString()]) {
+      const full = quota(100)
+      const limit = full.limits[0]
+      if (limit?.kind !== 'reading') throw new Error('expected quota reading')
+      if (reset) limit.resetsAt = reset
+      else delete limit.resetsAt
+      const result = planOrdered({
+        ...input([row('main', full)]),
+        placement: 'main-first',
+      })
+      expect(result).toEqual({
+        kind: 'block',
+        block: { reason: 'quota-unknown' },
+      })
+    }
+    const killed = input([row('main', quota(100))], new Map([['main', false]]))
+    expect(planOrdered({ ...killed, placement: 'main-first' })).toEqual({
+      kind: 'block',
+      block: { reason: 'killswitch' },
+    })
+  })
+
   test('free quota on another account serves before an exhausted account with credits, in every routing mode', () => {
     // The credits account is first in the roster and is `main`, so every
     // mode would try it first if credits counted as free quota.
@@ -125,15 +200,14 @@ describe('prepaid credits as a fallback tier', () => {
     }
   })
 
-  test('with every window spent, an account with credits serves before one without, whatever the configured order', () => {
-    // `main` holds no credits and is tried first or last by mode; `a` holds
-    // credits and sits first or second in the roster.
+  test('an exhausted account with credits serves before a capped one, whatever the configured order', () => {
+    // `main` has a cap but no credits; `a` can still serve on credits.
     for (const order of [
       ['main', 'a'],
       ['a', 'main'],
     ]) {
       const rows = order.map((id) =>
-        row(id, id === 'a' ? onCredits() : spent()),
+        row(id, id === 'a' ? onCredits() : capped()),
       )
       for (const mode of MODES)
         expect(
@@ -149,7 +223,7 @@ describe('prepaid credits as a fallback tier', () => {
     // A request that cannot be replayed and has no main goes to credits too.
     expect(
       planOrdered({
-        ...input([row('x', spent()), row('a', onCredits())]),
+        ...input([row('x', capped()), row('a', onCredits())]),
         placement: 'roster',
         replayable: false,
       }),
@@ -193,7 +267,7 @@ describe('prepaid credits as a fallback tier', () => {
     // An account whose credits are not usable is not a credits fallback: with
     // every window spent, routing keeps today's last path in placement order.
     for (const credits of [stale, overage, zero]) {
-      const rows = [row('main', spent()), row('a', onCredits(credits))]
+      const rows = [row('main', capped()), row('a', onCredits(credits))]
       expect(creditsFallbackIds(input(rows))).toEqual([])
       expect(planOrdered({ ...input(rows), placement: 'main-first' })).toEqual({
         kind: 'send',
@@ -203,7 +277,7 @@ describe('prepaid credits as a fallback tier', () => {
       })
       expect(place(input(rows))).toBeUndefined()
     }
-    const unrecorded = [row('main', spent()), row('a', spent())]
+    const unrecorded = [row('main', capped()), row('a', capped())]
     expect(
       planOrdered({ ...input(unrecorded), placement: 'main-first' }),
     ).toEqual({
@@ -236,23 +310,23 @@ describe('prepaid credits as a fallback tier', () => {
     expect(place(killed)).toBeUndefined()
 
     // The spending cap: `a` holds credits, but its workspace budget is spent.
-    const capped = input([
-      row('main', spent()),
+    const blockedByCap = input([
+      row('main', capped()),
       row('a', quota(100, { credits: usable, budgetReached: true })),
     ])
-    expect(creditsFallbackIds(capped)).toEqual([])
-    expect(planOrdered({ ...capped, placement: 'main-first' })).toEqual({
+    expect(creditsFallbackIds(blockedByCap)).toEqual([])
+    expect(planOrdered({ ...blockedByCap, placement: 'main-first' })).toEqual({
       kind: 'send',
       order: ['main', 'a'],
       lastPath: true,
       tiers: { main: 'last-path', a: 'last-path' },
     })
-    expect(place(capped)).toBeUndefined()
+    expect(place(blockedByCap)).toBeUndefined()
   })
 
   test('an exhausted pin moves to free quota when an account has it, otherwise to credits', () => {
     const withFree = input([
-      row('p', spent()),
+      row('p', capped()),
       row('c', onCredits()),
       row('f', free()),
     ])
@@ -262,7 +336,7 @@ describe('prepaid credits as a fallback tier', () => {
     })
     expect(place(withFree, ['p'])).toBe('f')
 
-    const creditsOnly = input([row('p', spent()), row('c', onCredits())])
+    const creditsOnly = input([row('p', capped()), row('c', onCredits())])
     expect(routePinnedRow(creditsOnly, sticky, 'p')).toEqual({
       kind: 'move',
       reason: 'exhausted',
@@ -273,7 +347,7 @@ describe('prepaid credits as a fallback tier', () => {
   test('a credits pin serves while no account has free quota, and moves back to free quota at the next check', () => {
     expect(
       routePinnedRow(
-        input([row('p', spent()), row('c', onCredits())]),
+        input([row('p', capped()), row('c', onCredits())]),
         sticky,
         'c',
       ),
@@ -304,7 +378,7 @@ describe('prepaid credits as a fallback tier', () => {
         lines.push({ message, ...(data ? { data } : {}) }),
     }
     const serving = new CreditsServing()
-    const noFree = input([row('main', spent()), row('a', onCredits())])
+    const noFree = input([row('main', capped()), row('a', onCredits())])
     serving.served(noFree, 'a', log)
     serving.served(noFree, 'a', log)
     expect(serving.has('a')).toBe(true)
@@ -322,7 +396,7 @@ describe('prepaid credits as a fallback tier', () => {
     serving.served(noFree, 'a', log)
     expect(lines).toHaveLength(2)
     // A last-path send is not a credits send.
-    serving.served(input([row('main', spent())]), 'main', log)
+    serving.served(input([row('main', capped())]), 'main', log)
     expect(lines).toHaveLength(2)
     expect(serving.has('a')).toBe(false)
   })

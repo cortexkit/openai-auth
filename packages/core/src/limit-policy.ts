@@ -52,9 +52,45 @@ export function freshQuotaEvidence(checkedAt: number, now: number): boolean {
 }
 
 export function quotaResetAt(value: string | undefined): number | undefined {
-  if (!value) return undefined
+  if (typeof value !== 'string' || !value) return undefined
   const reset = Date.parse(value)
   return Number.isFinite(reset) ? reset : undefined
+}
+
+// Mirrors common-auth's hasPrepaidBilling. Use its export when the dependency includes it.
+export function hasPrepaidBilling(
+  quota:
+    | {
+        budget?: unknown
+        credits?: { hasCredits: boolean; unlimited: boolean }
+      }
+    | null
+    | undefined,
+): boolean {
+  return (
+    quota?.budget != null ||
+    quota?.credits?.hasCredits === true ||
+    quota?.credits?.unlimited === true
+  )
+}
+
+/** A full window with a future reset is advisory unless the account can bill prepaid. */
+export function readingConfirmsWindowExhaustion(
+  reading:
+    | Pick<OAuthQuotaSnapshot, 'spendControl' | 'credits'>
+    | null
+    | undefined,
+  resetAt: number | undefined,
+  now: number,
+): boolean {
+  return (
+    resetAt === undefined ||
+    resetAt <= now ||
+    hasPrepaidBilling({
+      budget: reading?.spendControl,
+      credits: reading?.credits,
+    })
+  )
 }
 
 export function confirmedQuotaWindows(
@@ -70,12 +106,14 @@ export function confirmedQuotaWindows(
       !(window.usedPercent >= 100)
     )
       return []
+    const resetAt = quotaResetAt(window.resetsAt)
+    if (!readingConfirmsWindowExhaustion(reading, resetAt, now)) return []
     return [
       {
         window: name,
         confirmed: true,
         confirmedByReading: true,
-        resetAt: quotaResetAt(window.resetsAt),
+        resetAt,
         observedAt: window.checkedAt,
         provenance: 'reading',
       },

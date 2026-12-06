@@ -139,6 +139,9 @@ async function fixture(
           headers:
             hold && failed
               ? {
+                  'x-codex-credits-has-credits': 'true',
+                  'x-codex-credits-unlimited': 'false',
+                  'x-codex-credits-balance': '0',
                   'x-codex-primary-used-percent': '100',
                   'x-codex-primary-window-minutes': '300',
                   'x-codex-primary-reset-at': String((NOW + 60_000) / 1000),

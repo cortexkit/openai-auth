@@ -2586,7 +2586,7 @@ for (const mode of ['ordered', 'sticky-balanced'] as const) {
     async (tier) => {
       const env = await billingFixture(true, true, mode)
       for (const route of env.routes) {
-        route.quota = quotaMap(tier === 'free' ? 10 : 100)
+        route.quota = quotaMap(tier === 'credits' ? 100 : 10)
         const limit = route.quota.limits[0]
         if (limit?.kind === 'reading')
           limit.resetsAt = new Date(Date.now() + 3600_000).toISOString()
@@ -2596,6 +2596,13 @@ for (const mode of ['ordered', 'sticky-balanced'] as const) {
             unlimited: false,
             balance: 50,
             checkedAt: Date.now(),
+          }
+        if (tier === 'last-path')
+          route.quota.budget = {
+            kind: 'reading',
+            reached: true,
+            checkedAt: Date.now(),
+            resetsAt: new Date(Date.now() + 3600_000).toISOString(),
           }
       }
       try {

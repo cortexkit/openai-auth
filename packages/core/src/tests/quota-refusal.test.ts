@@ -39,6 +39,7 @@ function quota(
   secondary?: number,
 ): OAuthQuotaSnapshot {
   return {
+    spendControl: { reached: false },
     primary: {
       usedPercent: 100,
       remainingPercent: 0,
@@ -117,6 +118,46 @@ function deliver(
   const decision = decideOpenAiTerminal(facts(phase), metadata)
   return buildOpenAiQuotaRefusal({ decision, now, maxSameAccountWait: setting })
 }
+
+test('a full no-credit window alone supplies neither a terminal wait nor a quota cause', () => {
+  const reading = { ...quota(60000), spendControl: undefined }
+  const row = { account: a, reading }
+  const waitForReset = { jitterMs: 0 }
+  const metadata = terminal([row], 15, { waitForReset })
+  expect(metadata.scan?.candidates[0]?.windows).toEqual([])
+  expect(scanTerminalReset(metadata.scan!, now)).toBeUndefined()
+  expect(metadata.messageKey).toBe('timed-mark')
+
+  const marked = terminal([
+    {
+      ...row,
+      marks: [{ until: now + 90000, evidenceAt: now }],
+    },
+  ])
+  expect(marked.scan?.candidates[0]?.windows).toEqual([
+    { window: 'account', scope: { kind: 'pool' }, blockedBy: 'exhausted' },
+  ])
+  expect(marked.messageKey).toBe('timed-mark')
+  expect(terminal([{ ...row, floors: { primary: 1 } }]).messageKey).toBe(
+    'killswitch',
+  )
+
+  for (const billing of [
+    { credits: { hasCredits: true, unlimited: false } },
+    { spendControl: { reached: false } },
+  ]) {
+    const prepaid = terminal([{ ...row, reading: { ...reading, ...billing } }])
+    expect(prepaid.messageKey).toBe('quota')
+    expect(scanTerminalReset(prepaid.scan!, now)?.resetAt).toBe(now + 60000)
+  }
+  for (const reset of [undefined, 0]) {
+    const blocked = terminal([
+      { account: a, reading: { ...quota(reset), spendControl: undefined } },
+    ])
+    expect(blocked.scan?.candidates[0]?.windows[0]?.blockedBy).toBe('exhausted')
+    expect(scanTerminalReset(blocked.scan!, now)).toBeUndefined()
+  }
+})
 
 test('terminal scan takes latest per account, earliest across usable accounts', () => {
   const metadata = terminal([

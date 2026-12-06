@@ -121,7 +121,7 @@ Hosted mode follows `vaultAuthority` from common-auth. When the environment has 
 
 `packages/core/src/pool-routing.ts` holds the routing both hosts use, over common-auth's routing library. The library judges admission and order, places and moves sticky sessions, and decides when a pinned session must leave its account. openai-auth adds what the library has no input for:
 
-- **The last path:** when admission leaves no account, the request still goes to one whose quota reads exhausted, because the reading may be stale and the provider has the final say. An account refused for unknown quota never takes this path; unknown quota blocks.
+- **The last path:** when admission leaves no account, the request can still go to a prepaid account refused for a full window or spent credit budget. An account refused for unknown quota never takes this path; unknown quota blocks. A full quota window with a future reset does not confirm exhaustion without prepaid billing (a recorded budget, available or unlimited credits). Its percent remains unchanged for floors and weights. The installed common-auth admission gate still refuses a full window with a future reset for any pool row; openai-auth does not override that decision.
 - **No-replay gate:** a request that can't be sent twice goes to one account and is never retried on another.
 - **Prepaid credits:** an account whose free quota is used up but whose workspace credits are usable serves only when no account has free quota left.
 
@@ -140,7 +140,7 @@ On OpenCode 2 in vault mode, when Thalamus's routing accessor (`globalThis[Symbo
 
 The shared limit policy (`@cortexkit/common-auth/limits`, adopted in `packages/core/src/limit-*.ts` and `packages/opencode/src/core/limit-source.ts`) records limit marks per account and per login, and decides after a limit whether to wait on the same account or switch.
 
-- **Proof of exhaustion:** only a named failed frame or a `usage_limit_reached` error proves an account is exhausted. A bare 429 is a short cooldown, not exhaustion.
+- **Provider proof of exhaustion:** a `response.failed` frame naming the primary or secondary window, or a `usage_limit_reached` error, confirms a provider limit. A bare 429 is a short cooldown, not exhaustion. A full reading with a future reset can only supply confirmed reading-based limit evidence for a prepaid account.
 - **Wait or switch:** an ordinary same-account hold needs a confirmed reset before the session's prompt cache would expire. Switching accounts loses the cache. **Longest wait on the same account** caps the hold: `max_same_account_wait` in shared settings takes `"off"`, `"15m"` (default), or `"cache"`. The legacy field `routing.maxSameAccountWait` takes `0`, `15`, or `"max"`. The cache lifetime is 30 minutes for GPT-5.6 and later and 5 minutes for older models (`ttlForModel` in `packages/core/src/session-cache-activity.ts`). A session waits at most once per user turn. The separate [`wait_for_reset` setting](docs/configuration.md#routing-wait-and-log-level) can allow a wait when all accounts are blocked even if ordinary same-account waits are off.
 - **Per host:**
   - OpenCode 1 doesn't wait inside the plugin; it returns a 429 with `Retry-After`, and OpenCode's retry goes to the same account.
@@ -198,7 +198,7 @@ The logger (`packages/core/src/logger.ts`, file set by `packages/opencode/src/lo
 ## Failure handling
 
 - **Vault unreachable:** an account can serve with a retained token only while more than one minute remains before expiry. Without a usable token, the request is refused with a fixed message.
-- **No account can serve:** the last path tries an exhausted account. With none, the request is refused locally; on OpenCode 1 the refusal is a 429 whose `Retry-After` comes from the blocking reset.
+- **No account can serve:** the last path can try an exhausted prepaid account. With none, the request is refused locally; on OpenCode 1 the refusal is a 429 whose `Retry-After` comes from the blocking reset.
 - **Store lock contention:** request-path reads stay lock-free and fall back to the last snapshot; background writes log at warn. When a due refresh needs a lock, an OpenCode request waits if the access token or expiry is missing, or at most one minute of validity remains. Refresh backoff still applies.
 - **Limits state unreadable:** requests are served with tracking off and a warning logged once.
 - **WebSocket failure:** before output, retried or moved to HTTP; after output, ended with the fixed message (OpenCode 1).

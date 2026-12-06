@@ -132,6 +132,7 @@ function requestFixture(cache: boolean, secondaryDelay?: number) {
     recordQuota: () => {
       if (secondaryDelay !== undefined)
         rows[0]!.quota = {
+          budget: { kind: 'reading', reached: false, checkedAt: NOW },
           limits: [
             {
               scope: 'all',

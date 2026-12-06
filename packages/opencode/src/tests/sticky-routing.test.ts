@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   decideStickyBreak,
   MIN_RESET_HOURS,
+  nativeAdmissionExhaustedResetAt,
   QUOTA_STALENESS_MS,
   type StickySelectionCandidate,
   selectStickyCandidate,
@@ -11,6 +12,8 @@ import {
 import { type AccountQuota, isQuotaExhausted } from '../sidebar-state.ts'
 
 const now = Date.UTC(2026, 7, 10, 12, 0, 0)
+const reset = '2026-08-10T13:00:00.000Z'
+const credits = { hasCredits: true, unlimited: false }
 
 function quota(
   remainingPercent: number,
@@ -147,9 +150,9 @@ describe('decideStickyBreak', () => {
       want: { action: 'retain', reason: 'stale' },
     },
     {
-      name: 'migrates an exhausted fresh window with diagnostic reset metadata',
+      name: 'migrates an exhausted prepaid window with diagnostic reset metadata',
       input: {
-        quota: quota(0, now, '2026-08-10T13:00:00.000Z'),
+        quota: { ...quota(0, now, reset), credits },
         status: 400,
         now,
       },
@@ -157,7 +160,7 @@ describe('decideStickyBreak', () => {
         action: 'migrate',
         reason: 'exhausted',
         windowKey: 'primary',
-        resetsAt: '2026-08-10T13:00:00.000Z',
+        resetsAt: reset,
       },
     },
     {
@@ -200,7 +203,7 @@ describe('decideStickyBreak', () => {
   })
 
   test('skips healthy windows when a longer window is exhausted', () => {
-    const accountQuota = quota(50)
+    const accountQuota = { ...quota(50), credits }
     accountQuota.primary = {
       usedPercent: 50,
       remainingPercent: 50,
@@ -226,7 +229,7 @@ describe('decideStickyBreak', () => {
   })
 
   test('reports the longest exhausted window when every window is exhausted', () => {
-    const accountQuota = quota(0, now, '2026-08-10T13:00:00.000Z')
+    const accountQuota = { ...quota(0, now, reset), credits }
     accountQuota.primary = {
       usedPercent: 100,
       remainingPercent: 0,
@@ -409,7 +412,7 @@ describe('decideStickyBreak credit budget', () => {
     },
   )
 
-  test('decides a no-spend-control account exactly as today', () => {
+  test('retains a no-credit pin at 100% with a future reset and still applies the floor', () => {
     expect(decideStickyBreak({ quota: quota(50), status: 400, now })).toEqual({
       action: 'retain',
       reason: 'healthy',
@@ -417,15 +420,43 @@ describe('decideStickyBreak credit budget', () => {
     expect(
       decideStickyBreak({
         quota: quota(0, now, creditReset),
-        status: 400,
+        status: 429,
+        now,
+      }),
+    ).toEqual({ action: 'retain', reason: 'transient' })
+    expect(
+      decideStickyBreak({
+        quota: quota(0, now, creditReset),
+        now,
+        killswitchPasses: false,
+      }),
+    ).toEqual({ action: 'migrate', reason: 'killswitch' })
+  })
+
+  test('a recorded cap still confirms a full window even before the cap is reached', () => {
+    expect(
+      decideStickyBreak({
+        quota: withSpendControl(quota(0, now, reset), { reached: false }),
         now,
       }),
     ).toEqual({
       action: 'migrate',
       reason: 'exhausted',
       windowKey: 'primary',
-      resetsAt: creditReset,
+      resetsAt: reset,
     })
+  })
+
+  test('a missing or passed reset does not clear a full no-credit window for native pin breaks', () => {
+    for (const resetsAt of [undefined, new Date(now).toISOString()]) {
+      expect(
+        decideStickyBreak({ quota: quota(0, now, resetsAt), now }),
+      ).toMatchObject({
+        action: 'migrate',
+        reason: 'exhausted',
+        windowKey: 'primary',
+      })
+    }
   })
 
   test('trusts the reached boolean over a spent-looking percentage', () => {
@@ -444,13 +475,33 @@ describe('decideStickyBreak credit budget', () => {
 
   test('admission and migration agree on a spent credit budget', () => {
     const spent = withSpendControl(quota(50))
-    expect(isQuotaExhausted(spent, now)).toBe(true)
+    expect(nativeAdmissionExhaustedResetAt(spent, now)?.resetsAt).toBe(
+      creditReset,
+    )
     expect(decideStickyBreak({ quota: spent, status: 400, now })).toEqual({
       action: 'migrate',
       reason: 'exhausted',
       resetsAt: creditReset,
     })
   })
+})
+
+test('native admission skips full prepaid windows, but the sidebar shows all full windows', () => {
+  const full = quota(0, now, reset)
+  expect(isQuotaExhausted(full, now)).toBe(true)
+  expect(nativeAdmissionExhaustedResetAt(full, now)).toBeUndefined()
+  for (const billing of [
+    { credits },
+    { credits: { hasCredits: false, unlimited: true } },
+    { spendControl: { reached: false } },
+  ]) {
+    expect(
+      nativeAdmissionExhaustedResetAt({ ...full, ...billing }, now),
+    ).toEqual({
+      resetsAt: reset,
+      resetAtMs: Date.parse(reset),
+    })
+  }
 })
 
 describe('selectStickyCandidate', () => {

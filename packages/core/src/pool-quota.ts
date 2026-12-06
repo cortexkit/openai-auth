@@ -15,6 +15,7 @@ import {
   type ObservedBudget,
   type ObservedPair,
   type ObservedReading,
+  type ProjectedQuota,
   projectQuota,
   type QuotaCredits,
   type QuotaObservation,
@@ -184,7 +185,29 @@ export function windowsFromQuotaMap(
   map: unknown,
 ): OAuthQuotaSnapshot | undefined {
   if (!isQuotaMap(map)) return undefined
+  return projectedWindows(projectQuota(map))
+}
+
+/** Pooled limit evidence needs billing as well as the window readings. */
+export function limitReadingFromQuotaMap(
+  map: unknown,
+): OAuthQuotaSnapshot | undefined {
+  if (!isQuotaMap(map)) return undefined
   const projection = projectQuota(map)
+  const windows = projectedWindows(projection)
+  const cap = map.budget?.kind === 'reading' ? map.budget : undefined
+  if (!windows && !cap && !projection.credits) return undefined
+  const { kind: _kind, checkedAt: _checkedAt, ...spendControl } = cap ?? {}
+  return {
+    ...windows,
+    ...(cap && { spendControl: { ...spendControl, reached: cap.reached } }),
+    ...(projection.credits && { credits: projection.credits }),
+  }
+}
+
+function projectedWindows(
+  projection: ProjectedQuota,
+): OAuthQuotaSnapshot | undefined {
   const out: OAuthQuotaSnapshot = {}
   for (const label of POOL_QUOTA_LABELS) {
     const limit = projection.limits.find(

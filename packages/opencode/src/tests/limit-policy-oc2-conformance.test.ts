@@ -48,6 +48,9 @@ async function httpLimit(
     identity: 'chatgpt-a',
     credential: { type: 'oauth', access: 'a-token', refresh: 'a-refresh' },
     quota: {
+      ...(options.secondaryReset !== undefined && {
+        budget: { kind: 'reading', reached: false, checkedAt: NOW },
+      }),
       limits: [
         {
           scope: 'all',

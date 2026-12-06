@@ -3692,6 +3692,7 @@ describe('integration: active fallback routing', () => {
     checkedAt: number,
   ): NonNullable<OAuthAccount['quota']> {
     return {
+      credits: { hasCredits: true, unlimited: false, balance: 0, checkedAt },
       primary: {
         usedPercent,
         remainingPercent: 100 - usedPercent,
@@ -4502,7 +4503,10 @@ describe('integration: active fallback routing', () => {
       )
       await drainSidebarWrites()
       const changed = JSON.parse(readFileSync(sidebarFile, 'utf8'))
-      changed.fallbacks[1].quota = stickyQuota(0, Date.now() + 1_000)
+      changed.fallbacks[1].quota = {
+        ...stickyQuota(0, Date.now() + 1_000),
+        spendControl: { reached: false },
+      }
       writeFileSync(sidebarFile, JSON.stringify(changed))
 
       await loaded.fetchOverride(
@@ -4527,7 +4531,7 @@ describe('integration: active fallback routing', () => {
     }
   })
 
-  it('sticky-balanced retries a 429 only after its fresh quota headers confirm exhaustion', async () => {
+  it('sticky-balanced retries a 429 when fresh prepaid quota headers confirm exhaustion', async () => {
     seedStickyBalancedAccounts()
     const seenAuth: string[] = []
     const originalFetch = globalThis.fetch
@@ -4544,6 +4548,8 @@ describe('integration: active fallback routing', () => {
         return new Response('{}', {
           status: 429,
           headers: {
+            'x-codex-credits-has-credits': 'true',
+            'x-codex-credits-unlimited': 'false',
             'x-codex-primary-used-percent': '100',
             'x-codex-primary-window-minutes': '300',
             'x-codex-primary-reset-at': String(
@@ -4595,6 +4601,8 @@ describe('integration: active fallback routing', () => {
         return new Response('served', {
           status: 200,
           headers: {
+            'x-codex-credits-has-credits': 'true',
+            'x-codex-credits-unlimited': 'false',
             'x-codex-primary-used-percent': '100',
             'x-codex-primary-window-minutes': '300',
             'x-codex-primary-reset-at': String(
@@ -6573,6 +6581,7 @@ describe('integration: active fallback routing', () => {
         fallbackQuotas: {
           // No primary window; the secondary window alone is exhausted.
           'work-alt': {
+            spendControl: { reached: false },
             secondary: {
               usedPercent: 100,
               remainingPercent: 0,

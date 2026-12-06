@@ -98,6 +98,9 @@ const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (url.endsWith('/wham/usage'))
     return Response.json({
+      ...(used >= 100 && {
+        credits: { has_credits: true, unlimited: false, balance: 0 },
+      }),
       rate_limit: {
         primary_window: {
           used_percent: used,
@@ -225,6 +228,9 @@ function limit() {
       {
         status: 429,
         headers: {
+          'x-codex-credits-has-credits': 'true',
+          'x-codex-credits-unlimited': 'false',
+          'x-codex-credits-balance': '0',
           'x-codex-primary-used-percent': '100',
           'x-codex-primary-window-minutes': '300',
           ...(reset === undefined

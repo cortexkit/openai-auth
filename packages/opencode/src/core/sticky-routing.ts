@@ -1,5 +1,11 @@
 import {
+  hasPrepaidBilling,
+  quotaResetAt,
+  readingConfirmsWindowExhaustion,
+} from '@cortexkit/openai-auth-core/internal'
+import {
   type AccountQuota,
+  exhaustedQuotaResetAt,
   getPresentQuotaWindows,
   type QuotaWindow,
   type QuotaWindowKey,
@@ -9,6 +15,18 @@ import {
 export const QUOTA_STALENESS_MS = 15 * 60_000
 export const MIN_RESET_HOURS = 1 / 60
 export const MIN_WEIGHT = 1e-6
+
+/** Native admission observes billing; the sidebar still shows full windows. */
+export function nativeAdmissionExhaustedResetAt(
+  quota: AccountQuota | null | undefined,
+  now: number,
+): ReturnType<typeof exhaustedQuotaResetAt> {
+  if (
+    !hasPrepaidBilling({ budget: quota?.spendControl, credits: quota?.credits })
+  )
+    return undefined
+  return exhaustedQuotaResetAt(quota, now)
+}
 
 export function snapshotCheckedAt(
   quota: AccountQuota | null | undefined,
@@ -78,7 +96,12 @@ export function decideStickyBreak(input: {
   for (const { key, window } of windows) {
     if (
       Number.isFinite(window.remainingPercent) &&
-      window.remainingPercent <= 0
+      window.remainingPercent <= 0 &&
+      readingConfirmsWindowExhaustion(
+        input.quota,
+        quotaResetAt(window.resetsAt),
+        input.now,
+      )
     ) {
       return {
         action: 'migrate',

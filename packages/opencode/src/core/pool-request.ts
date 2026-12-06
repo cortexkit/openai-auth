@@ -79,7 +79,7 @@ import { getSettingsDecision } from '@cortexkit/openai-auth-core/settings-decisi
 import { getConfigPath, getResolvedSettingsView } from '../config'
 import { oc1HttpLimitFeedback } from './oc1-http-outcome'
 import type { PoolAccountSource } from './pool-account-source'
-import { windowsFromQuotaMap } from './pool-quota'
+import { limitReadingFromQuotaMap, windowsFromQuotaMap } from './pool-quota'
 import {
   admitSticky,
   type CreditsServing,
@@ -321,7 +321,9 @@ function policyCandidates(
     const account = ctx.limitPolicy?.accountKey(row.id)
     if (!account) return []
     const reading =
-      latest?.id === row.id ? latest.reading : windowsFromQuotaMap(row.quota)
+      latest?.id === row.id
+        ? latest.reading
+        : limitReadingFromQuotaMap(row.quota)
     const confirmedBlockers = openAiConfirmedBlockers(
       signal && sameAccount(signal.account, account) ? signal : undefined,
       reading,
@@ -429,7 +431,7 @@ async function afterLimit(
   // Vault quota publication is detached. Judge the response's own headers now,
   // without waiting for its roster write or losing a still-present sibling window.
   const reading = {
-    ...windowsFromQuotaMap(current?.quota),
+    ...limitReadingFromQuotaMap(current?.quota ?? row.quota),
     ...normalizeQuotaHeaders(response.headers),
   }
   const feedback = oc1HttpLimitFeedback(response)
@@ -629,7 +631,7 @@ function terminalResponse(
     return [
       {
         account,
-        reading: windowsFromQuotaMap(row.quota),
+        reading: limitReadingFromQuotaMap(row.quota),
         floors: isKillswitchEnabled(ctx.storage)
           ? getKillswitchThresholdsForAccount(
               ctx.storage,

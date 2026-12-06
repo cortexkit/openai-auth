@@ -62,6 +62,9 @@ function expectWait(
 
 function quotaMap(usedPercent: number, checkedAt = T0) {
   return {
+    ...(usedPercent >= 100 && {
+      budget: { kind: 'reading' as const, reached: false, checkedAt },
+    }),
     limits: [
       {
         scope: 'all',
@@ -581,6 +584,7 @@ describe('OpenCode 2 shared limit policy', () => {
       ),
     ).toBe('a')
     f.rows[0]!.quota = {
+      ...quotaMap(100),
       limits: [
         ...quotaMap(10).limits,
         {

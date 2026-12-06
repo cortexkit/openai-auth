@@ -18,6 +18,7 @@ import {
   QUOTA_STALENESS_MS,
 } from '../limit-policy'
 import { LimitProvenanceStore } from '../limit-provenance'
+import { limitReadingFromQuotaMap } from '../pool-quota'
 import { normalizeQuotaHeaders } from '../quota-normalize'
 
 const now = 1_800_000_000_000
@@ -26,6 +27,7 @@ const b = { ...a, accountId: 'b' }
 const iso = (delay: number) => new Date(now + delay).toISOString()
 function reading(primary = 60000, secondary?: number): OAuthQuotaSnapshot {
   return {
+    credits: { hasCredits: true, unlimited: false },
     primary: {
       checkedAt: now,
       usedPercent: 100,
@@ -108,15 +110,75 @@ test('expanded axes leave windowRouter unchanged and preserve untimed unknown po
 })
 
 describe('evidence-table confirmation', () => {
+  test('a future full window without prepaid billing needs a provider refusal', () => {
+    const quota = { ...reading(60000, 120000), credits: undefined }
+    expect(confirmedQuotaWindows(quota, now)).toEqual([])
+    const signal = classifyOpenAiLimitBody({
+      account: a,
+      body: { error: { type: 'usage_limit_reached', resets_in_seconds: 30 } },
+      reading: quota,
+      now,
+    })
+    expect(openAiConfirmedBlockers(signal, quota, now)).toMatchObject([
+      { window: 'usage', confirmedByReading: false, resetAt: now + 30000 },
+    ])
+  })
+
+  test('pooled limit readings preserve a recorded cap and both credits flags', () => {
+    const map = {
+      limits: [
+        {
+          scope: 'all',
+          label: 'primary',
+          kind: 'reading',
+          checkedAt: now,
+          usedPercent: 100,
+          resetsAt: iso(60000),
+        },
+      ],
+    }
+    const cleared = { kind: 'cleared', checkedAt: now }
+    expect(
+      confirmedQuotaWindows(
+        limitReadingFromQuotaMap({ ...map, budget: cleared }),
+        now,
+      ),
+    ).toEqual([])
+    for (const billing of [
+      { credits: { hasCredits: true, unlimited: false, checkedAt: now } },
+      { credits: { hasCredits: false, unlimited: true, checkedAt: now } },
+      { budget: { kind: 'reading', reached: false, checkedAt: now } },
+    ]) {
+      expect(
+        confirmedQuotaWindows(
+          limitReadingFromQuotaMap({ ...map, ...billing }),
+          now,
+        ),
+      ).toMatchObject([
+        { window: 'primary', confirmedByReading: true, resetAt: now + 60000 },
+      ])
+    }
+  })
+
+  test('a missing or passed reset does not clear a full no-credit window', () => {
+    const quota = { ...reading(0), credits: undefined }
+    expect(confirmedQuotaWindows(quota, now)).toMatchObject([{ resetAt: now }])
+    quota.primary!.resetsAt = undefined
+    expect(confirmedQuotaWindows(quota, now)).toMatchObject([
+      { resetAt: undefined },
+    ])
+    expect(confirmedQuotaWindows(undefined, now)).toEqual([])
+  })
+
   test.each(['100', '100.0', '99.999'])(
     'raw header %s is normalized without rounding before confirmation',
     (value) => {
       const reading = normalizeQuotaHeaders(
         new Headers({ 'x-codex-primary-used-percent': value }),
       )
-      expect(confirmedQuotaWindows(reading, Date.now())).toHaveLength(
-        value === '99.999' ? 0 : 1,
-      )
+      expect(
+        confirmedQuotaWindows(reading, reading.primary!.checkedAt),
+      ).toHaveLength(value === '99.999' ? 0 : 1)
     },
   )
   test.each([100, Number('100.0'), 99.999])(

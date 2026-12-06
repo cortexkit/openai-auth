@@ -12,16 +12,14 @@
 // verdicts, per-account reserve percentages (the killswitch thresholds),
 // reset credits and the session pin ledger.
 //
-// Two openai-auth rules sit on top of the library's result here, because the
+// Three openai-auth rules sit on top of the library's result here, because the
 // library has no input that expresses them:
 //
 // - The last path. When admission leaves no row, openai-auth still sends to
-//   an account it knows is exhausted (a window at 100% or a spent credit
-//   budget) rather than deny the request without asking the provider: the
-//   reading may be stale and the provider has the final say. The library
-//   keeps that rule only for spent credit budgets, and only while some row
-//   survives its first stage. Rows refused for UNKNOWN quota never take the
-//   last path: unknown quota blocks.
+//   a prepaid account refused for a full window or spent credit budget, to
+//   let the provider have the final say. A full window alone is not exhaustion
+//   for accounts without prepaid billing. Rows refused for unknown quota
+//   never take the last path.
 // - The no-replay gate. A request that cannot be sent twice goes to one
 //   account only (main when present), and is never retried on another: a second send
 //   could repeat work the provider already did. The host decides what is
@@ -67,6 +65,7 @@ import {
   isKillswitchEnabled,
   killswitchPassesPolicy,
 } from './accounts'
+import { hasPrepaidBilling } from './limit-policy'
 import { windowsFromQuotaMap } from './pool-quota'
 
 /**
@@ -251,6 +250,16 @@ export type OrderedPlan =
 
 function isConfirmedExhaustion(refusal: AdmissionRefusal): boolean {
   return refusal.reason === 'exhausted' || refusal.reason === 'budget-spent'
+}
+
+export function isOrderedLastPathRefusal(
+  refusal: AdmissionRefusal,
+  quota: RoutingRow['quota'],
+): boolean {
+  return (
+    refusal.reason === 'budget-spent' ||
+    (refusal.reason === 'exhausted' && hasPrepaidBilling(projectQuota(quota)))
+  )
 }
 
 /**
@@ -459,11 +468,12 @@ export function planOrdered(
     placement,
     mainId,
   )
+  const byId = new Map(input.rows.map((row) => [row.id, row]))
   const confirmed = new Set(
     route.admission.refused
       .filter(
         (refusal) =>
-          isConfirmedExhaustion(refusal) &&
+          isOrderedLastPathRefusal(refusal, byId.get(refusal.id)?.quota) &&
           input.killswitch.get(refusal.id) !== false,
       )
       .map((refusal) => refusal.id),

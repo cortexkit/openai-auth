@@ -64,6 +64,7 @@ import {
 } from '@cortexkit/openai-auth-core/internal'
 
 import {
+  limitReadingFromQuotaMap,
   resetCreditsOfQuota,
   windowsFromQuotaMap,
 } from '@cortexkit/openai-auth-core/pool-quota'
@@ -263,7 +264,7 @@ function policyCandidates<A extends RouteAttempt>(
     if (!account.accountKey) return []
     const ownsAttempt = key && sameAccount(account.accountKey, key)
     const reading = {
-      ...windowsFromQuotaMap(account.quota),
+      ...limitReadingFromQuotaMap(account.quota),
       ...(ownsAttempt ? attempt?.reading : undefined),
     }
     const confirmedBlockers = openAiConfirmedBlockers(
@@ -318,7 +319,7 @@ function terminalFacts<A extends RouteAttempt>(
           account: account.accountKey,
           usable: sendable(account),
           reading: {
-            ...windowsFromQuotaMap(account.quota),
+            ...limitReadingFromQuotaMap(account.quota),
             ...(ownsAttempt ? attempt?.reading : undefined),
           },
           confirmedBlockers: candidates.find((value) =>

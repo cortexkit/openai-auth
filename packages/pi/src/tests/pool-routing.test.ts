@@ -337,6 +337,9 @@ describe('Pi pre-publication policy evidence', () => {
                   'x-codex-primary-reset-at': String(reset),
                   ...(blocker === 'secondary'
                     ? {
+                        'x-codex-credits-has-credits': 'true',
+                        'x-codex-credits-unlimited': 'false',
+                        'x-codex-credits-balance': '0',
                         'x-codex-secondary-used-percent': '100',
                         'x-codex-secondary-reset-at': String(
                           reset + 4 * 86_400,

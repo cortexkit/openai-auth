@@ -24,6 +24,7 @@ import {
   freshQuotaEvidence,
   QUOTA_STALENESS_MS,
   quotaResetAt,
+  readingConfirmsWindowExhaustion,
 } from './limit-policy'
 import type { LimitProvenanceStore } from './limit-provenance'
 import { hasVaultRoutingAccessor } from './vault-routing'
@@ -125,17 +126,19 @@ export function openAiTerminalFacts(input: {
         const window = row.reading?.[name]
         if (!window) continue
         const fresh = freshQuotaEvidence(window.checkedAt, input.now)
+        const at = fresh ? quotaResetAt(window.resetsAt) : undefined
         const floor = row.floors?.[name]
         const blockedBy =
           floor !== undefined && window.remainingPercent < floor
             ? 'killswitch-floor'
-            : fresh && window.usedPercent >= 100
+            : fresh &&
+                window.usedPercent >= 100 &&
+                readingConfirmsWindowExhaustion(row.reading, at, input.now)
               ? 'exhausted'
               : undefined
         if (!blockedBy) continue
         if (blockedBy === 'killswitch-floor') killswitch = true
         else quota = true
-        const at = fresh ? quotaResetAt(window.resetsAt) : undefined
         windows.push({
           window: name,
           scope: { kind: 'pool' },

@@ -190,6 +190,7 @@ import { prepareSettingsStartup } from './core/settings-startup'
 import { acquireOpenCodeVault } from './core/shared-vault'
 import {
   decideStickyBreak,
+  nativeAdmissionExhaustedResetAt,
   type StickyBreakDecision,
   selectStickyCandidate,
 } from './core/sticky-routing'
@@ -231,12 +232,10 @@ import {
   clearSidebarStickyAssignment,
   createSidebarBookkeepingQueue,
   createSidebarStateCache,
-  exhaustedQuotaResetAt,
   getSidebarState,
   getSidebarStateFile,
   HOT_PATH_READ_BUDGET_MS,
   hashSidebarSessionId,
-  isQuotaExhausted,
   persistSidebarStickyAssignment,
   planSidebarStickyAssignmentFromSnapshot,
   rememberStickyPin,
@@ -3119,8 +3118,8 @@ export async function CodexAuthPlugin(
         // -----------------------------------------------------------------
         // Admission quota consultation: before probing an account, check the
         // shared sidebar file (written by every plugin process on the machine)
-        // against the in-process cache, so a fresh process never spends a
-        // doomed request on an account already known to be at 100%.
+        // against the in-process cache, so a fresh process knows when a
+        // prepaid account's window or spending cap has been reached.
         // -----------------------------------------------------------------
         type AdmissionQuotaDecision =
           | { exhausted: false }
@@ -3210,10 +3209,7 @@ export async function CodexAuthPlugin(
             currentAccountId,
           )
           const source = freshest.source
-          const quota = freshest.quota
-          if (!isQuotaExhausted(quota, now)) return { exhausted: false }
-
-          const reset = exhaustedQuotaResetAt(quota, now)
+          const reset = nativeAdmissionExhaustedResetAt(freshest.quota, now)
           if (!reset) return { exhausted: false }
           return { exhausted: true, source, ...reset }
         }
