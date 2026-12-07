@@ -2502,6 +2502,16 @@ test.each(['free', 'credits', 'unknown', 'last-path'] as const)(
                         },
                       }
                     : {}),
+                  ...(tier === 'last-path'
+                    ? {
+                        budget: {
+                          kind: 'reading',
+                          reached: false,
+                          remainingPercent: 50,
+                          checkedAt: START,
+                        },
+                      }
+                    : {}),
                 },
               }),
         },

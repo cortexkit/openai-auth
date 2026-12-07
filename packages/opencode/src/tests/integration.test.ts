@@ -3957,7 +3957,11 @@ describe('integration: active fallback routing', () => {
       await drainSidebarWrites()
       seedStickyBalancedAccounts()
       const preSendState = JSON.parse(readFileSync(sidebarFile, 'utf8'))
-      preSendState.fallbacks[1].quota = stickyQuota(0, Date.now())
+      const checkedAt = Date.now()
+      preSendState.fallbacks[1].quota = {
+        ...stickyQuota(0, checkedAt),
+        credits: { hasCredits: true, unlimited: false, balance: 0, checkedAt },
+      }
       preSendState.stickyAssignments = {
         [hashSidebarSessionId(sessionId)]: {
           accountId: 'fallback-2',

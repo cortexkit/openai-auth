@@ -1317,11 +1317,12 @@ describe('exhaustion and the credit budget on a migrated install', () => {
       // fallback-first puts main last; exhaust the account its mode tries first.
       const first = mode === 'fallback-first' ? 'fallback-1' : 'main'
       const other = first === 'main' ? 'fallback-1' : 'main'
+      const exhausted = quotaMap(100, { budget: { reached: false } })
       seedPool(mode, [
-        { id: 'main', quota: first === 'main' ? quotaMap(100) : healthy() },
+        { id: 'main', quota: first === 'main' ? exhausted : healthy() },
         {
           id: 'fallback-1',
-          quota: first === 'fallback-1' ? quotaMap(100) : healthy(),
+          quota: first === 'fallback-1' ? exhausted : healthy(),
         },
       ])
       const wire = installWire({ usage: failedPolls })
@@ -1398,6 +1399,7 @@ describe('prepaid credits on a migrated install', () => {
       // fallback-first tries main last; every other mode tries it first. The
       // credits sit on the account the mode would try last.
       const withCredits = mode === 'fallback-first' ? 'main' : 'fallback-1'
+      const withoutCredits = withCredits === 'main' ? 'fallback-1' : 'main'
       seedPool(mode, [
         {
           id: 'main',
@@ -1414,6 +1416,30 @@ describe('prepaid credits on a migrated install', () => {
       ])
       const wire = installWire({ usage: failedPolls })
       const fetchOverride = await loadFetch()
+
+      // The provider already refused this account. Its full reading alone
+      // would not keep an account without prepaid billing from serving.
+      const { owner, source } = await otherLimitsOwner()
+      const binding = source
+        .limitsBindings()
+        .find(({ account }) => account.accountId === withoutCredits)
+      const probe = binding && owner.observe(binding)
+      if (!binding || !probe) throw new Error('expected a limit mark binding')
+      const now = Date.now()
+      owner.enqueue({
+        type: 'mark',
+        binding,
+        baseRevision: probe.baseRevision,
+        producerId: 'test',
+        operationId: 'seed-prepaid-alternate-mark',
+        scope: { kind: 'pool' },
+        window: 'account',
+        cause: 'rate-limit',
+        until: now + HOUR,
+        evidenceAt: now,
+        mergeLaw: 'max-until',
+      })
+      await owner.flush()
 
       const response = await fetchOverride(URL_RESPONSES, request('s-credits'))
 
@@ -1611,7 +1637,15 @@ describe('sticky-balanced on a migrated install', () => {
     const wire = installWire({
       respond: (b) =>
         b === bearer('main') && exhaustMain
-          ? new Response('{}', { status: 429, headers: quotaHeaders(100) })
+          ? new Response('{}', {
+              status: 429,
+              headers: {
+                ...quotaHeaders(100),
+                'x-codex-credits-has-credits': 'true',
+                'x-codex-credits-unlimited': 'false',
+                'x-codex-credits-balance': '0',
+              },
+            })
           : new Response('{}', { status: 200, headers: quotaHeaders(42) }),
     })
     const fetchOverride = await loadFetch()
@@ -1716,7 +1750,10 @@ describe('sticky-balanced on a migrated install', () => {
   it('moves a pin off a row confirmed exhausted before sending, to a row that can serve', async () => {
     seedPool('sticky-balanced', [
       { id: 'main', quota: healthy() },
-      { id: 'fallback-1', quota: quotaMap(100) },
+      {
+        id: 'fallback-1',
+        quota: quotaMap(100, { budget: { reached: false } }),
+      },
     ])
     presetPin('s-exhausted-pin', 'fallback-1')
     const wire = installWire({

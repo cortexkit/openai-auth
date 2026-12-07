@@ -15,6 +15,7 @@ import {
   type ClaustrumScopedAttempt,
   drainVaultQuota,
 } from '@cortexkit/common-auth/claustrum'
+import { createSessionActivityStore } from '@cortexkit/common-auth/limits'
 import {
   installOpenCode2Auth,
   placeholderSecret,
@@ -35,6 +36,7 @@ import {
   startMockDaemon,
   vaultLogin,
 } from '../../../core/src/tests/fixtures/mock-claustrum'
+import type { OpenCodeLimitSource } from '../core/limit-source'
 import { observationFromSnapshot } from '../core/pool-quota'
 import {
   buildPoolSidebarMachineState,
@@ -402,9 +404,8 @@ function pushWindow() {
 }
 
 // OpenCode 2: the adapter behind the real installer on a fake OpenCode 2
-// host, over a stand-in pool source and vault. Every account's windows are
-// spent; the account holding usable credits serves, ahead of an account the
-// mode would otherwise try first, and the switch is logged once.
+// host, over a stand-in pool source and vault. The account without credits
+// has a live limit mark: a full reading alone would still let it serve.
 const PLACEHOLDER = placeholderSecret('openai')
 
 function spentQuota(credits?: QuotaMap['credits']): QuotaMap {
@@ -466,6 +467,19 @@ function stubPool(rows: PoolRow[]): PoolAccess {
   } as unknown as PoolAccess
 }
 
+function limitsWithMark(id: string): OpenCodeLimitSource {
+  const until = Date.now() + HOUR
+  return {
+    activity: createSessionActivityStore(),
+    accountKey: () => undefined,
+    bindings: () => [],
+    forRequest: async () => undefined,
+    marks: () => new Map([[id, until]]),
+    owner: () => undefined,
+    ownershipBindings: () => [],
+  } as unknown as OpenCodeLimitSource
+}
+
 function stubVaultRoutes(
   routes: Array<{ id: string; quota: QuotaMap }>,
 ): VaultAccess {
@@ -520,6 +534,7 @@ describe('OpenCode 2 routing with prepaid credits', () => {
         creditsPoolRow('a', spentQuota()),
         creditsPoolRow('b', spentQuota(usableCredits())),
       ]),
+      limits: limitsWithMark('a'),
       storage: async (): Promise<AccountStorage> => ({
         version: 1,
         accounts: [],
@@ -545,6 +560,7 @@ describe('OpenCode 2 routing with prepaid credits', () => {
   test('vault mode, sticky-balanced: with every window spent, the vault account with credits takes the session', async () => {
     const openai = createOpenAIAdapter({
       source: stubPool([]),
+      limits: limitsWithMark('oauth:openai:one'),
       storage: async (): Promise<AccountStorage> => ({
         version: 1,
         accounts: [],
