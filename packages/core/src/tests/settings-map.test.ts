@@ -679,38 +679,46 @@ async function move(stores: (Record<string, unknown> | string | undefined)[]) {
   return { result, target, sources }
 }
 
+// One case per host and row: each case runs a full settings move, so a single
+// test over every row would add up to many moves under one time limit.
+const publicationCases = (['opencode', 'pi'] as const).flatMap((host) =>
+  [...rows, ...coerced]
+    .filter((row) => !row.only || row.only === host)
+    .map(
+      (row, index) => [`${host} #${index} ${row.setting}`, host, row] as const,
+    ),
+)
+
 describe('settings map common-auth merge', () => {
-  it('keeps every supported table row and garbage normalization through publication', async () => {
-    for (const host of ['opencode', 'pi'] as const) {
-      for (const row of [...rows, ...coerced]) {
-        if (row.only && row.only !== host) continue
-        const stores = host === 'opencode' ? [row.store, {}] : [{}, row.store]
-        const { result, target, sources } = await move(stores)
-        expect(result.outcome).toBe('moved')
-        expect(result.differing).toEqual([])
-        expect(
-          result.unmapped.some(
-            (entry) =>
-              entry.reason === 'unknown-setting' ||
-              entry.reason === 'invalid-value',
-          ),
-        ).toBe(false)
-        const handle = openSettings(openaiSettings, {
-          file: target,
-          separateInstall: false,
-          log: { warn() {}, info() {} },
-        })
-        expect<unknown>(await handle.get(row.setting, { host })).toEqual(
-          row.expected,
+  it.each(publicationCases)(
+    'keeps a supported table row or garbage normalization through publication: %s',
+    async (_name, host, row) => {
+      const stores = host === 'opencode' ? [row.store, {}] : [{}, row.store]
+      const { result, target, sources } = await move(stores)
+      expect(result.outcome).toBe('moved')
+      expect(result.differing).toEqual([])
+      expect(
+        result.unmapped.some(
+          (entry) =>
+            entry.reason === 'unknown-setting' ||
+            entry.reason === 'invalid-value',
+        ),
+      ).toBe(false)
+      const handle = openSettings(openaiSettings, {
+        file: target,
+        separateInstall: false,
+        log: { warn() {}, info() {} },
+      })
+      expect<unknown>(await handle.get(row.setting, { host })).toEqual(
+        row.expected,
+      )
+      expect(handle.report()).toEqual([])
+      for (let index = 0; index < stores.length; index++)
+        expect(await readFile(sources[index]!.path, 'utf8')).toBe(
+          JSON.stringify(stores[index]),
         )
-        expect(handle.report()).toEqual([])
-        for (let index = 0; index < stores.length; index++)
-          expect(await readFile(sources[index]!.path, 'utf8')).toBe(
-            JSON.stringify(stores[index]),
-          )
-      }
-    }
-  })
+    },
+  )
 
   it('writes default and pi for unequal modes, never an opencode override', async () => {
     for (const modes of [
