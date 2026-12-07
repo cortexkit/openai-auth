@@ -366,7 +366,20 @@ describe('vault insula quota', () => {
     env.daemon.insula = {
       reply: {
         result: [
-          entry('account-a'),
+          {
+            ...entry('account-a'),
+            spend: [
+              {
+                id: 'individual_limit',
+                label: 'Individual limit',
+                funding: 'unknown',
+                basis: 'reported',
+                spendable: true,
+                total: { minor: 100, exponent: 0, unit: 'credit' },
+                remaining: { minor: 50, exponent: 0, unit: 'credit' },
+              },
+            ],
+          },
           {
             ...entry('account-b'),
             spend: [

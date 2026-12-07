@@ -1011,6 +1011,9 @@ describe('Pi and the Claustrum vault', () => {
       codexTokens = []
       codexStatus = () => 429
       const reset = Math.floor(now / 1000) + 60
+      codexErrorBody = JSON.stringify({
+        error: { type: 'usage_limit_reached', resets_at: reset },
+      })
       codexReplyHeaders = {
         'x-codex-primary-used-percent': '100',
         'x-codex-primary-reset-at': String(reset),

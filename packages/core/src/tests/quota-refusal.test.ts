@@ -150,12 +150,19 @@ test('a full no-credit window alone supplies neither a terminal wait nor a quota
     expect(prepaid.messageKey).toBe('quota')
     expect(scanTerminalReset(prepaid.scan!, now)?.resetAt).toBe(now + 60000)
   }
-  for (const reset of [undefined, 0]) {
-    const blocked = terminal([
-      { account: a, reading: { ...quota(reset), spendControl: undefined } },
+  for (const reset of [undefined, -1, 0]) {
+    const prepaidReading = quota(reset)
+    const advisory = terminal([
+      { account: a, reading: { ...prepaidReading, spendControl: undefined } },
     ])
-    expect(blocked.scan?.candidates[0]?.windows[0]?.blockedBy).toBe('exhausted')
-    expect(scanTerminalReset(blocked.scan!, now)).toBeUndefined()
+    expect(advisory.scan?.candidates[0]?.windows).toEqual([])
+    expect(advisory.messageKey).toBe('timed-mark')
+    expect(scanTerminalReset(advisory.scan!, now)).toBeUndefined()
+
+    const prepaid = terminal([{ account: a, reading: prepaidReading }])
+    expect(prepaid.scan?.candidates[0]?.windows[0]?.blockedBy).toBe('exhausted')
+    expect(prepaid.messageKey).toBe('quota')
+    expect(scanTerminalReset(prepaid.scan!, now)).toBeUndefined()
   }
 })
 

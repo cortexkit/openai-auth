@@ -1,6 +1,5 @@
 import {
   hasPrepaidBilling,
-  quotaResetAt,
   readingConfirmsWindowExhaustion,
 } from '@cortexkit/openai-auth-core/internal'
 import {
@@ -97,11 +96,7 @@ export function decideStickyBreak(input: {
     if (
       Number.isFinite(window.remainingPercent) &&
       window.remainingPercent <= 0 &&
-      readingConfirmsWindowExhaustion(
-        input.quota,
-        quotaResetAt(window.resetsAt),
-        input.now,
-      )
+      readingConfirmsWindowExhaustion(input.quota)
     ) {
       return {
         action: 'migrate',

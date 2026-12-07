@@ -75,29 +75,24 @@ export function hasPrepaidBilling(
   )
 }
 
-/** A full window with a future reset is advisory unless the account can bill prepaid. */
+/** A full reading only confirms exhaustion with prepaid billing. Admission may still refuse unknown quota. */
 export function readingConfirmsWindowExhaustion(
   reading:
     | Pick<OAuthQuotaSnapshot, 'spendControl' | 'credits'>
     | null
     | undefined,
-  resetAt: number | undefined,
-  now: number,
 ): boolean {
-  return (
-    resetAt === undefined ||
-    resetAt <= now ||
-    hasPrepaidBilling({
-      budget: reading?.spendControl,
-      credits: reading?.credits,
-    })
-  )
+  return hasPrepaidBilling({
+    budget: reading?.spendControl,
+    credits: reading?.credits,
+  })
 }
 
 export function confirmedQuotaWindows(
   reading: OAuthQuotaSnapshot | undefined,
   now: number,
 ): LimitWindow[] {
+  if (!readingConfirmsWindowExhaustion(reading)) return []
   return (['primary', 'secondary'] as const).flatMap((name) => {
     const window = reading?.[name]
     if (
@@ -107,14 +102,12 @@ export function confirmedQuotaWindows(
       !(window.usedPercent >= 100)
     )
       return []
-    const resetAt = quotaResetAt(window.resetsAt)
-    if (!readingConfirmsWindowExhaustion(reading, resetAt, now)) return []
     return [
       {
         window: name,
         confirmed: true,
         confirmedByReading: true,
-        resetAt,
+        resetAt: quotaResetAt(window.resetsAt),
         observedAt: window.checkedAt,
         provenance: 'reading',
       },
@@ -226,7 +219,7 @@ export function classifyOpenAiLimitBody(input: {
           relative > 0
         ? input.now + relative * 1000
         : undefined
-  const confirms = failed || type === 'usage_limit_reached'
+  const confirms = failed || reason === 'usage_limit_reached'
   const windows = confirms
     ? openAiSignalWindows(
         {

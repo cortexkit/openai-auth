@@ -468,8 +468,12 @@ test('a cancelled continuation discards a late routing choice', async () => {
 
 test('a continue asks with the held route but does not offer confirmed exhausted alternatives', async () => {
   const request = input()
-  request.routing.rows[1]!.quota.limits[0]!.usedPercent = 100
-  Object.assign(request.routing.rows[1]!.quota.limits[0]!, {
+  const alternate = request.routing.rows[1]!.quota
+  Object.assign(alternate, {
+    budget: { kind: 'reading', reached: false, checkedAt: request.routing.now },
+  })
+  Object.assign(alternate.limits[0]!, {
+    usedPercent: 100,
     resetsAt: new Date(request.routing.now + 60000).toISOString(),
   })
   const accountFor = mock(async (_ask: unknown) => ({

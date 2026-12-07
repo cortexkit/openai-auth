@@ -256,7 +256,7 @@ describe('decideStickyBreak', () => {
   })
 
   test('omits non-string reset metadata from exhausted decisions', () => {
-    const accountQuota = quota(0)
+    const accountQuota = { ...quota(0), credits }
     accountQuota.primary = {
       usedPercent: 100,
       remainingPercent: 0,
@@ -447,10 +447,15 @@ describe('decideStickyBreak credit budget', () => {
     })
   })
 
-  test('a missing or passed reset does not clear a full no-credit window for native pin breaks', () => {
-    for (const resetsAt of [undefined, new Date(now).toISOString()]) {
+  test('a full reading with a missing or passed reset only moves a prepaid pin', () => {
+    for (const resetsAt of [undefined, new Date(now - 1).toISOString()]) {
+      const full = quota(0, now, resetsAt)
+      expect(decideStickyBreak({ quota: full, status: 429, now })).toEqual({
+        action: 'retain',
+        reason: 'transient',
+      })
       expect(
-        decideStickyBreak({ quota: quota(0, now, resetsAt), now }),
+        decideStickyBreak({ quota: { ...full, credits }, status: 429, now }),
       ).toMatchObject({
         action: 'migrate',
         reason: 'exhausted',

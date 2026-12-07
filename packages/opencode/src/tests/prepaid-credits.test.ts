@@ -405,7 +405,8 @@ function pushWindow() {
 
 // OpenCode 2: the adapter behind the real installer on a fake OpenCode 2
 // host, over a stand-in pool source and vault. The account without credits
-// has a live limit mark: a full reading alone would still let it serve.
+// has a live limit mark: a usage reading at 100% alone would still let it
+// serve.
 const PLACEHOLDER = placeholderSecret('openai')
 
 function spentQuota(credits?: QuotaMap['credits']): QuotaMap {

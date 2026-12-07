@@ -14,6 +14,7 @@ import { openPoolStore } from '@cortexkit/common-auth/store'
 import {
   type AccountPaths,
   type AccountStorage,
+  classifyOpenAiLimitBody,
   getKillswitchThresholdsForAccount,
   OpenAiVault,
   vaultStateDir,
@@ -742,7 +743,20 @@ test('same-account wait is captured anew by the terminal-policy reader on each r
       requestPull() {},
       placePin: () => undefined,
       firstReadingWaitMs: 0,
-      send: async () => ({ status: 429 }),
+      send: async (account) => {
+        if (!account.accountKey) throw new Error('expected an account key')
+        return {
+          status: 429,
+          signal: classifyOpenAiLimitBody({
+            account: account.accountKey,
+            status: 429,
+            body: {
+              error: { type: 'usage_limit_reached', resets_in_seconds: 60 },
+            },
+            now: Date.now(),
+          }),
+        }
+      },
       limitPolicy: {
         execute: true,
         canWait: true,

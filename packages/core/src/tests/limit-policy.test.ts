@@ -160,21 +160,32 @@ describe('evidence-table confirmation', () => {
     }
   })
 
-  test('a missing or passed reset does not clear a full no-credit window', () => {
-    const quota = { ...reading(0), credits: undefined }
-    expect(confirmedQuotaWindows(quota, now)).toMatchObject([{ resetAt: now }])
-    quota.primary!.resetsAt = undefined
-    expect(confirmedQuotaWindows(quota, now)).toMatchObject([
-      { resetAt: undefined },
-    ])
-    expect(confirmedQuotaWindows(undefined, now)).toEqual([])
-  })
+  test.each([undefined, -1, 0])(
+    'a full reading with reset offset %s confirms only with prepaid billing',
+    (reset) => {
+      const quota = reading(reset)
+      if (reset === undefined) quota.primary!.resetsAt = undefined
+      expect(
+        confirmedQuotaWindows({ ...quota, credits: undefined }, now),
+      ).toEqual([])
+      expect(confirmedQuotaWindows(quota, now)).toMatchObject([
+        {
+          confirmedByReading: true,
+          resetAt: reset === undefined ? undefined : now + reset,
+        },
+      ])
+    },
+  )
 
   test.each(['100', '100.0', '99.999'])(
     'raw header %s is normalized without rounding before confirmation',
     (value) => {
       const reading = normalizeQuotaHeaders(
-        new Headers({ 'x-codex-primary-used-percent': value }),
+        new Headers({
+          'x-codex-primary-used-percent': value,
+          'x-codex-credits-has-credits': 'true',
+          'x-codex-credits-unlimited': 'false',
+        }),
       )
       expect(
         confirmedQuotaWindows(reading, reading.primary!.checkedAt),
@@ -288,18 +299,44 @@ describe('evidence-table confirmation', () => {
   })
   test.each([
     'rate_limit_exceeded',
+    'primary',
+    'secondary',
     'capacity',
     'generic',
-    'usage_limit_reached',
-  ])('HTTP code-only %s and generic hints never confirm', (code) => {
+  ])(
+    'HTTP %s and generic hints never confirm from either error field',
+    (reason) => {
+      for (const field of ['type', 'code']) {
+        const signal = classifyOpenAiLimitBody({
+          account: a,
+          status: 429,
+          headers: new Headers({ 'retry-after': '60' }),
+          body: { error: { [field]: reason } },
+          now,
+        })
+        expect(signal?.windows.every((window) => !window.confirmed)).toBe(true)
+      }
+    },
+  )
+  test('HTTP usage_limit_reached code confirms exhaustion without a quota reading', () => {
     const signal = classifyOpenAiLimitBody({
       account: a,
       status: 429,
-      headers: new Headers({ 'retry-after': '60' }),
-      body: { error: { code } },
+      body: { error: { code: 'usage_limit_reached', resets_at: 1800000060 } },
       now,
     })
-    expect(signal?.windows.every((window) => !window.confirmed)).toBe(true)
+    expect(signal).toMatchObject({
+      kind: 'quota-exhausted',
+      windows: [
+        {
+          window: 'usage',
+          confirmed: true,
+          confirmedByReading: false,
+          resetAt: now + 60_000,
+          provenance: 'provider',
+        },
+      ],
+    })
   })
   test('resetless usage confirms but cannot hold; unrelated/auth bodies have no signal', () => {
     const signal = classifyOpenAiLimitBody({

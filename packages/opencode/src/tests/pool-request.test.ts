@@ -1417,8 +1417,8 @@ describe('prepaid credits on a migrated install', () => {
       const wire = installWire({ usage: failedPolls })
       const fetchOverride = await loadFetch()
 
-      // The provider already refused this account. Its full reading alone
-      // would not keep an account without prepaid billing from serving.
+      // The provider already refused this account. A usage reading at 100%
+      // alone would not keep an account without prepaid billing from serving.
       const { owner, source } = await otherLimitsOwner()
       const binding = source
         .limitsBindings()

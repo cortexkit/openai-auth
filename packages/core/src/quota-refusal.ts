@@ -133,7 +133,7 @@ export function openAiTerminalFacts(input: {
             ? 'killswitch-floor'
             : fresh &&
                 window.usedPercent >= 100 &&
-                readingConfirmsWindowExhaustion(row.reading, at, input.now)
+                readingConfirmsWindowExhaustion(row.reading)
               ? 'exhausted'
               : undefined
         if (!blockedBy) continue

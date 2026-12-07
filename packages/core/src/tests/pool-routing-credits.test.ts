@@ -154,20 +154,23 @@ describe('prepaid credits as a fallback tier', () => {
     expect(planOrdered({ ...marked, placement: 'main-first' })).toMatchObject({
       order: ['b'],
     })
-    for (const reset of [undefined, new Date(NOW).toISOString()]) {
+    for (const reset of [undefined, new Date(NOW - 1).toISOString()]) {
       const full = quota(100)
       const limit = full.limits[0]
       if (limit?.kind !== 'reading') throw new Error('expected quota reading')
       if (reset) limit.resetsAt = reset
       else delete limit.resetsAt
+      const pulls: string[] = []
       const result = planOrdered({
         ...input([row('main', full)]),
         placement: 'main-first',
+        requestPull: (id) => pulls.push(id),
       })
       expect(result).toEqual({
         kind: 'block',
         block: { reason: 'quota-unknown' },
       })
+      expect(pulls).toEqual(['main'])
     }
     const killed = input([row('main', quota(100))], new Map([['main', false]]))
     expect(planOrdered({ ...killed, placement: 'main-first' })).toEqual({

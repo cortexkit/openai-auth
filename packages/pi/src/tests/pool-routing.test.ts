@@ -1190,7 +1190,8 @@ describe('Pi requests on the account pool', () => {
   })
 
   test('with every window spent, the account with prepaid credits serves before the one main-first tries first', async () => {
-    // Every account reads 100% used; only beta reports usable credits.
+    // Every account reads 100% used. Beta has usable credits; the others
+    // report a spending cap but have no credits to fall back to.
     whamHandler = async (call) => {
       const json = (await whamOk(100).json()) as Record<string, unknown>
       return Response.json(
@@ -1204,7 +1205,13 @@ describe('Pi requests on the account pool', () => {
                 balance: '30',
               },
             }
-          : json,
+          : {
+              ...json,
+              spend_control: {
+                reached: false,
+                individual_limit: { limit: '100', used: '50' },
+              },
+            },
       )
     }
     const runtime = makeRuntime()
