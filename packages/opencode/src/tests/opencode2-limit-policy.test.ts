@@ -254,6 +254,45 @@ function fixture(
   }
 }
 
+describe('OpenCode 2 full-window pool admission', () => {
+  test.each([
+    { scenario: 'without prepaid billing', selected: 'a' },
+    { scenario: 'with prepaid credits', selected: 'b' },
+    { scenario: 'with a live limit mark', selected: 'b' },
+    { scenario: 'with a positive killswitch floor', selected: 'b' },
+  ])(
+    'chooses $selected for a full main account $scenario',
+    async ({ scenario, selected }) => {
+      const f = fixture()
+      f.rows[0]!.quota = {
+        limits: quotaMap(100).limits,
+        ...(scenario === 'with prepaid credits' && {
+          credits: {
+            hasCredits: true,
+            unlimited: false,
+            balance: 10,
+            checkedAt: T0,
+          },
+        }),
+      }
+      if (scenario === 'with a live limit mark') f.mark('a', 60_000)
+      if (scenario === 'with a positive killswitch floor') {
+        f.storage.killswitch = {
+          enabled: true,
+          schema: 'floors-v1',
+          defaults: { primary: 1 },
+        }
+      }
+
+      expect(
+        await f.openai.adapter.chooseAccount(
+          f.input({ phase: 'request', previousAccountId: undefined }),
+        ),
+      ).toBe(selected)
+    },
+  )
+})
+
 describe('OpenCode 2 shared limit policy', () => {
   test.each([
     { scenario: 'cross-account wake', select: 'b' },

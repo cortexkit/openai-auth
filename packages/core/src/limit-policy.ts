@@ -57,7 +57,8 @@ export function quotaResetAt(value: string | undefined): number | undefined {
   return Number.isFinite(reset) ? reset : undefined
 }
 
-// Mirrors common-auth's hasPrepaidBilling. Use its export when the dependency includes it.
+// Keep in sync with common-auth's internal hasPrepaidBilling in quota/projection:
+// a recorded spending cap, or credits with hasCredits or unlimited set to true.
 export function hasPrepaidBilling(
   quota:
     | {

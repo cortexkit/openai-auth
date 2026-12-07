@@ -181,6 +181,39 @@ function fixture(
   }
 }
 
+describe('OC1 full-window pool admission', () => {
+  test('ordered routing chooses a full main account without prepaid billing', async () => {
+    const f = fixture('main-first')
+    f.rows[0]!.quota = { limits: quota(100).limits }
+    f.reply(() => new Response('provider-main'))
+
+    expect(await (await f.serve()).response.text()).toBe('provider-main')
+    expect(f.sent).toEqual(['main:main-token'])
+  })
+
+  test('sticky-balanced keeps its pin on a full account without prepaid billing', async () => {
+    const f = fixture('sticky-balanced')
+    f.rows[0]!.quota = { limits: quota(100).limits }
+    f.reply(() => new Response('provider-main'))
+
+    expect(await (await f.serve()).response.text()).toBe('provider-main')
+    expect(f.sent).toEqual(['main:main-token'])
+    expect(f.pin()).toBe('main')
+  })
+
+  test('sticky-balanced keeps its pin when a transient response records a full window without prepaid billing', async () => {
+    const f = fixture('sticky-balanced')
+    f.reply(() => new Response('transient throttle', { status: 429 }))
+    f.record(() => {
+      f.rows[0]!.quota = { limits: quota(100).limits }
+    })
+
+    expect(await (await f.serve()).response.text()).toBe('transient throttle')
+    expect(f.sent).toEqual(['main:main-token'])
+    expect(f.pin()).toBe('main')
+  })
+})
+
 for (const mode of ['main-first', 'sticky-balanced'] as const) {
   describe(`OC1 shared limit policy ${mode}`, () => {
     test('confirmed fitting HTTP reset returns pinned hold bytes and never waits or sends B', async () => {

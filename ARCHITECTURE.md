@@ -121,7 +121,7 @@ Hosted mode follows `vaultAuthority` from common-auth. When the environment has 
 
 `packages/core/src/pool-routing.ts` holds the routing both hosts use, over common-auth's routing library. The library judges admission and order, places and moves sticky sessions, and decides when a pinned session must leave its account. openai-auth adds what the library has no input for:
 
-- **The last path:** when admission leaves no account, the request can still go to a prepaid account refused for a full window or spent credit budget. An account refused for unknown quota never takes this path; unknown quota blocks. A full quota window with a future reset does not confirm exhaustion without prepaid billing (a recorded budget, available or unlimited credits). Its percent remains unchanged for floors and weights. The installed common-auth admission gate still refuses a full window with a future reset for any pool row; openai-auth does not override that decision.
+- **The last path:** when admission leaves no account, the request can still go to a prepaid account refused for a full window or spent credit budget. An account refused for unknown quota never takes this path; unknown quota blocks. Shared admission and sticky routing treat a full quota window with a future reset as exhaustion only with prepaid billing (a recorded spending cap, available or unlimited credits). Without prepaid billing the reading does not block admission on its own, and its percent remains unchanged for floors and weights.
 - **No-replay gate:** a request that can't be sent twice goes to one account and is never retried on another.
 - **Prepaid credits:** an account whose free quota is used up but whose workspace credits are usable serves only when no account has free quota left.
 
