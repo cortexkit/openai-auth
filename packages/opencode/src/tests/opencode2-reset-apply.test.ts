@@ -17,6 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { mutateVaultRoster } from '@cortexkit/common-auth/claustrum'
 import { placeholderSecret } from '@cortexkit/common-auth/opencode2'
 import {
   BACKGROUND_QUOTA_REFRESH_INTERVAL_MS,
@@ -29,7 +30,7 @@ import {
   startMockDaemon,
   vaultLogin,
 } from '../../../core/src/tests/fixtures/mock-claustrum.ts'
-import { VAULT_MODE_LOCAL_NOTE } from '../../../core/src/vault-account-menu.ts'
+import { vaultReceiptClock } from '../../../core/src/tests/fixtures/vault-receipt-clock'
 import { acquireOpenCodeVault } from '../core/shared-vault'
 import { resetNotificationsForTest } from '../rpc/notifications'
 import type { ApplyResult, OpenDialogPayload } from '../rpc/protocol'
@@ -48,6 +49,8 @@ import { jwt } from './fixtures/pool-migration-harness'
 
 const HOUR = 3600_000
 const PLACEHOLDER = placeholderSecret('openai')
+const MAIN_VAULT_CREDENTIAL = 'chatgpt:openai'
+const AUX_VAULT_CREDENTIAL = 'chatgpt:openai:aux'
 
 const cleanups: Array<() => unknown> = []
 afterEach(async () => {
@@ -76,6 +79,7 @@ function resetWire(clock: () => number) {
     accounts: new Map<string, WireAccount>(),
     tokens: new Map<string, string>(),
     calls: [] as WireCall[],
+    listStatus: 200,
     consume: 'reset' as string | { throws: string } | { status: number },
     /** Runs when a redemption is answered with `reset` or `already_redeemed`. */
     afterConsume: (_account: string) => {},
@@ -154,6 +158,8 @@ function resetWire(clock: () => number) {
         return Response.json({ code: answer })
       }
       if (url.pathname.endsWith('/wham/rate-limit-reset-credits')) {
+        if (wire.listStatus !== 200)
+          return new Response(null, { status: wire.listStatus })
         const credits = Array.from({ length: state.available }, (_, i) => ({
           id: `credit-${account}-${i + 1}`,
           status: 'available',
@@ -197,7 +203,7 @@ interface StartOptions {
   wire?: Record<string, Partial<WireAccount>>
   host?: Parameters<typeof fakeOpenCode2Host>[0]
   slotReads?: { count: number }
-  /** Connects this host to a stand-in vault holding one ChatGPT account. */
+  /** Connects this host to a stand-in vault holding two ChatGPT accounts. */
   vault?: boolean
   backgroundQuota?: OpenAIAuthV2Options['backgroundQuota']
 }
@@ -206,7 +212,10 @@ interface StartOptions {
 async function connectedVault(files: PoolFiles, stateDir: string) {
   const daemon: MockDaemon = await startMockDaemon({
     directory: files.dir,
-    credentials: { 'oauth:openai:vault': vaultLogin('chatgpt-vault') },
+    credentials: {
+      [MAIN_VAULT_CREDENTIAL]: vaultLogin('chatgpt-vault-main'),
+      [AUX_VAULT_CREDENTIAL]: vaultLogin('chatgpt-vault-aux'),
+    },
   })
   cleanups.push(() => daemon.stop())
   mkdirSync(stateDir, { recursive: true, mode: 0o700 })
@@ -241,7 +250,19 @@ async function firstVaultReading(
   )
   try {
     const deadline = Date.now() + 5_000
-    while (!(observer.vault.snapshot()?.rows ?? []).some((row) => row.quota)) {
+    for (;;) {
+      const rows = observer.vault.snapshot()?.rows ?? []
+      if (rows.length === 2 && rows.every((row) => row.quota)) {
+        const routeFor = (credentialId: string) => {
+          const row = rows.find((row) => row.credentialId === credentialId)
+          if (!row) throw new Error(`missing vault route for ${credentialId}`)
+          return row.routeId
+        }
+        return {
+          main: routeFor(MAIN_VAULT_CREDENTIAL),
+          aux: routeFor(AUX_VAULT_CREDENTIAL),
+        }
+      }
       if (Date.now() > deadline)
         throw new Error('timed out waiting for the vault quota reading')
       await Bun.sleep(10)
@@ -258,8 +279,10 @@ async function start(options: StartOptions = {}) {
   const rows = options.rows ?? [{ id: 'main' }, { id: 'alpha' }]
   seedPool(files, 'main-first', rows)
   options.prepare?.(files)
-  let clock = Date.now()
-  const wire = resetWire(() => clock)
+  const vaultClock = vaultReceiptClock()
+  let elapsed = 0
+  const now = () => vaultClock.now() + elapsed
+  const wire = resetWire(now)
   for (const row of rows) {
     wire.tokens.set(row.access ?? `${row.id}-token`, row.id)
     wire.accounts.set(row.id, {
@@ -278,8 +301,10 @@ async function start(options: StartOptions = {}) {
     ? await connectedVault(files, vaultDir)
     : undefined
   if (daemon) {
-    wire.tokens.set(chatgptAccessToken('chatgpt-vault'), 'vault')
-    wire.accounts.set('vault', { used: 100, available: 2, applicable: 2 })
+    wire.tokens.set(chatgptAccessToken('chatgpt-vault-main'), 'vault-main')
+    wire.tokens.set(chatgptAccessToken('chatgpt-vault-aux'), 'vault-aux')
+    wire.accounts.set('vault-main', { used: 100, available: 2, applicable: 2 })
+    wire.accounts.set('vault-aux', { used: 100, available: 3, applicable: 3 })
   }
   const dispose = await setupOpenAIAuth(host.ctx, {
     paths: files.paths,
@@ -297,20 +322,24 @@ async function start(options: StartOptions = {}) {
     heartbeat: false,
     poolMigration: false,
     fetch: wire.fetch,
-    now: () => clock,
+    now,
     ...(options.backgroundQuota
       ? { backgroundQuota: options.backgroundQuota }
       : {}),
     vault: {
       stateDir: vaultDir,
       pollIntervalMs: 0,
-      ...(daemon ? { connectionFile: () => daemon.connectionFile } : {}),
+      ...(daemon
+        ? { ...vaultClock, connectionFile: () => daemon.connectionFile, now }
+        : {}),
     },
   })
   let closing: Promise<void> | undefined
   const close = () => (closing ??= Promise.resolve(dispose()))
   cleanups.push(close)
-  if (daemon) await firstVaultReading(files, vaultDir, daemon)
+  const vaultRoutes = daemon
+    ? await firstVaultReading(files, vaultDir, daemon)
+    : undefined
   const menu = locationMenu(directory)
   const apply = (
     itemId: string | undefined,
@@ -327,19 +356,22 @@ async function start(options: StartOptions = {}) {
     })
   return {
     files,
+    vaultDir,
     wire,
     host,
     daemon,
+    vaultRoutes,
     dispose: close,
     menu,
     apply,
     /** Spend or retry as the TUI dialog sends it after its confirm prompt. */
     confirm: (itemId: string, actionId: 'spend' | 'retry') =>
       apply(itemId, actionId, { confirmed: true }),
+    expireVaultWaits: vaultClock.expireWaits,
     advance: (ms: number) => {
-      clock += ms
+      elapsed += ms
     },
-    now: () => clock,
+    now,
     savedReset: () =>
       (JSON.parse(readFileSync(files.configPath, 'utf8')).reset ??
         {}) as Record<string, Record<string, unknown> | undefined>,
@@ -350,6 +382,24 @@ function resetSection(payload: OpenDialogPayload) {
   return payload.menu.sections.find((section) => section.id === 'reset')
 }
 
+const resetActionLabels = {
+  preview: 'Preview',
+  spend: 'Spend a reset credit',
+  retry: 'Retry the last redemption',
+}
+
+function shownResetAction(
+  payload: OpenDialogPayload,
+  route: string,
+  action: keyof typeof resetActionLabels,
+) {
+  const result = resetSection(payload)
+    ?.items.find((item) => item.id === route)
+    ?.actions.find((entry) => entry.label === resetActionLabels[action])
+  if (!result) throw new Error(`missing ${action} for ${route}`)
+  return result.id
+}
+
 function text(result: ApplyResult) {
   return result.text
 }
@@ -358,6 +408,21 @@ function text(result: ApplyResult) {
 function expectNothingSpent(f: Awaited<ReturnType<typeof start>>) {
   expect(f.wire.posts()).toEqual([])
   expect(f.savedReset()).toEqual({})
+}
+
+async function startVault() {
+  const f = await start({ vault: true })
+  const { daemon, vaultRoutes } = f
+  if (!daemon || !vaultRoutes) throw new Error('missing vault fixture')
+  const shown = await f.menu.open('S')
+  function applyVault(
+    route: string,
+    action: keyof typeof resetActionLabels,
+    confirmed = false,
+  ) {
+    return f.apply(route, shownResetAction(shown, route, action), { confirmed })
+  }
+  return { ...f, daemon, vaultRoutes, applyVault }
 }
 
 test('idle OpenCode 2 locations refresh only their own stores and stop on shutdown', async () => {
@@ -945,13 +1010,232 @@ describe('OpenCode 2 reset credits precondition', () => {
 })
 
 describe('OpenCode 2 reset credits in vault mode', () => {
-  test('Reset credits shows the vault note, and every action is refused without reading a credential', async () => {
-    const f = await start({ vault: true })
+  test('does not offer reset actions for an OAuth vault row with no account identity', async () => {
+    const f = await startVault()
+    const id = 'chatgpt:openai:no-identity'
+    const credential = vaultLogin('unlisted-identity')
+    delete credential.account_id
+    f.daemon.credentials[id] = credential
     const opened = await f.menu.open('S')
-    expect(resetSection(opened)).toMatchObject({
-      lines: [VAULT_MODE_LOCAL_NOTE],
-      items: [],
-    })
+    const row = opened.menu.sections
+      .find((section) => section.id === 'accounts')
+      ?.items.find((item) => item.id.includes('no-identity'))
+    expect(row).toBeDefined()
+    expect(resetSection(opened)?.items.map((item) => item.id)).not.toContain(
+      row?.id,
+    )
+    expectNothingSpent(f)
+  })
+
+  test.each(['removed', 'replaced'] as const)(
+    'refuses a captured Spend when its vault row was %s after menu open',
+    async (change) => {
+      const f = await startVault()
+      const route = f.vaultRoutes.aux
+      const shown = await f.menu.open('S')
+      const action = shownResetAction(shown, route, 'spend')
+      if (change === 'removed') {
+        delete f.daemon.credentials[AUX_VAULT_CREDENTIAL]
+      } else {
+        const replacement = 'chatgpt-vault-replacement'
+        f.daemon.credentials[AUX_VAULT_CREDENTIAL] = vaultLogin(replacement, {
+          record_version: 2,
+        })
+        f.wire.tokens.set(chatgptAccessToken(replacement), 'replacement')
+        f.wire.accounts.set('replacement', {
+          used: 100,
+          available: 4,
+          applicable: 4,
+        })
+        const { rosterPath } = vaultPaths(f.vaultDir, 'opencode')
+        await mutateVaultRoster(rosterPath, (roster) => {
+          if (!roster) throw new Error('missing fixture roster')
+          return {
+            next: {
+              ...roster,
+              rows: roster.rows.map((row) =>
+                row.routeId === route
+                  ? { ...row, accountIdentity: replacement }
+                  : row,
+              ),
+            },
+            result: undefined,
+          }
+        })
+      }
+      const refreshed = await f.menu.open('S')
+      expect(
+        resetSection(refreshed)?.items.some((item) => item.id === route),
+      ).toBe(change === 'replaced')
+      const gets = f.daemon.gets.length
+      const result = await f.apply(route, action, { confirmed: true })
+      expect(result).toMatchObject({
+        ok: false,
+        code: 'changed',
+        text: 'That selection changed. Choose again from the refreshed menu.',
+      })
+      expect(f.daemon.gets).toHaveLength(gets)
+      expectNothingSpent(f)
+    },
+  )
+
+  test('a vault credit list HTTP 500 refuses Spend before Consume', async () => {
+    const f = await startVault()
+    f.wire.listStatus = 500
+    const result = await f.applyVault(f.vaultRoutes.main, 'spend', true)
+    expect(result.ok).toBe(false)
+    expect(result.text).toContain(
+      'No redemption was attempted: reset credit availability could not be loaded.',
+    )
+    expect(f.wire.creditLists()).toHaveLength(1)
+    expect(f.daemon.reports).toEqual([])
+    expectNothingSpent(f)
+  })
+
+  test('Reset credits lists vault routes and their stored credit counts without reading credentials', async () => {
+    const f = await startVault()
+    const { main, aux } = f.vaultRoutes
+    const gets = f.daemon.gets.length
+    const calls = f.wire.calls.length
+    const opened = await f.menu.open('S')
+    const items = resetSection(opened)?.items ?? []
+    expect(items.map((item) => item.id).sort()).toEqual([main, aux].sort())
+    expect(items.find((item) => item.id === main)?.detail).toBe(
+      '2 saved resets',
+    )
+    expect(items.find((item) => item.id === aux)?.detail).toBe('3 saved resets')
+    expect(f.daemon.gets).toHaveLength(gets)
+    expect(f.wire.calls.slice(calls)).toEqual([])
+  })
+
+  test('Preview spends nothing and a confirmed Spend consumes one credit on the selected vault route', async () => {
+    const f = await startVault()
+    const route = f.vaultRoutes.aux
+    const section = resetSection(await f.menu.open('S'))
+    expect(
+      section?.items.find((item) => item.id === route)?.actions,
+    ).toContainEqual(
+      expect.objectContaining({
+        label: resetActionLabels.spend,
+        confirm: expect.objectContaining({ irreversible: true }),
+      }),
+    )
+    const preview = await f.applyVault(route, 'preview')
+    expect(preview.ok).toBe(true)
+    expect(text(preview)).toContain('3/3 applicable/available')
+    expect((await f.applyVault(route, 'spend')).code).toBe('needs-confirmation')
+    expectNothingSpent(f)
+    refreshesAfterReset(f)
+    f.advance(1_000)
+    const result = await f.applyVault(route, 'spend', true)
+    expect(result.ok).toBe(true)
+    expect(text(result)).toContain('Code: `reset`')
+    expect(text(result)).toContain('Post-verification: **window fresh**.')
+    expect(text(result)).toContain('Remaining applicable credits: **2**')
+    expect(f.wire.posts()).toEqual([
+      {
+        account: 'vault-aux',
+        chatgptAccountId: 'chatgpt-vault-aux',
+        pair: [expect.any(String), 'credit-vault-aux-1'],
+      },
+    ])
+  })
+
+  test('refuses a served token whose account differs from the selected vault row', async () => {
+    const f = await startVault()
+    const credential = f.daemon.credentials[MAIN_VAULT_CREDENTIAL]
+    if (!credential) throw new Error('missing default vault credential')
+    credential.payload = vaultLogin('chatgpt-vault-aux').payload
+    credential.record_version++
+    const result = await f.applyVault(f.vaultRoutes.main, 'spend', true)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain('account identity changed before redemption')
+    expect(f.wire.creditLists()).toEqual([])
+    expectNothingSpent(f)
+  })
+
+  test('a vault dispatch retry after a consume 401 does not send Consume again', async () => {
+    const f = await startVault()
+    const daemon = f.daemon
+    const credential = daemon.credentials[MAIN_VAULT_CREDENTIAL]
+    if (!credential) throw new Error('missing default vault credential')
+    const gets = daemon.gets.length
+    const newer = chatgptAccessToken('chatgpt-vault-main', 'newer')
+    f.wire.duringConsume = () => {
+      credential.record_version = 2
+      credential.payload = JSON.stringify({
+        access_token: newer,
+      })
+    }
+    f.wire.tokens.set(newer, 'vault-main')
+    f.wire.consume = { status: 401 }
+    const result = await f.applyVault(f.vaultRoutes.main, 'spend', true)
+    expect(result.ok).toBe(false)
+    expect(text(result)).toContain(
+      'The redemption outcome is unknown (`http_error`)',
+    )
+    expect(f.wire.posts()).toHaveLength(1)
+    expect(daemon.reports).toEqual([])
+    expect(daemon.gets.slice(gets).map((get) => get.credential_id)).toEqual([
+      MAIN_VAULT_CREDENTIAL,
+      MAIN_VAULT_CREDENTIAL,
+    ])
+  })
+
+  test.each(['refused', 'unreachable'] as const)(
+    'does not spend when the vault is %s',
+    async (failure) => {
+      const f = await startVault()
+      const daemon = f.daemon
+      const credential = daemon.credentials[MAIN_VAULT_CREDENTIAL]
+      if (!credential) throw new Error('missing default vault credential')
+      const route = f.vaultRoutes.main
+      if (failure === 'refused') {
+        credential.refuse = 'needs_reauth'
+      } else {
+        f.advance(2 * HOUR)
+        f.expireVaultWaits()
+        daemon.outage = 'connection_dropped'
+      }
+      const calls = f.wire.calls.length
+      const result = await f.applyVault(route, 'spend', true)
+      expect(result.ok).toBe(false)
+      expect(text(result)).toBe(
+        'Nothing was sent: the vault did not serve this account.',
+      )
+      if (failure === 'unreachable')
+        expect(daemon.outageCalls).toContain('credential.list_scoped')
+      expect(f.wire.calls.slice(calls)).toEqual([])
+      expectNothingSpent(f)
+    },
+  )
+
+  test('an outage with a kept receipt consumes once on the same vault account', async () => {
+    const f = await startVault()
+    const route = f.vaultRoutes.main
+    expect((await f.applyVault(route, 'preview')).ok).toBe(true)
+    const gets = f.daemon.gets.length
+    f.daemon.outage = 'connection_dropped'
+    refreshesAfterReset(f)
+    const result = await f.applyVault(route, 'spend', true)
+    expect(result.ok).toBe(true)
+    expect(text(result)).toContain('Code: `reset`')
+    expect(f.daemon.outageCalls).toContain('credential.list_scoped')
+    expect(f.daemon.gets).toHaveLength(gets)
+    expect(f.wire.posts()).toEqual([
+      {
+        account: 'vault-main',
+        chatgptAccountId: 'chatgpt-vault-main',
+        pair: [expect.any(String), 'credit-vault-main-1'],
+      },
+    ])
+  })
+
+  test('a captured local reset still refuses without reading a credential', async () => {
+    const f = await start({ vault: true })
+    expect(
+      resetSection(await f.menu.open('S'))?.items.map((item) => item.id),
+    ).not.toContain('alpha')
     const gets = f.daemon?.gets.length
     const calls = f.wire.calls.length
     for (const actionId of ['preview', 'spend', 'retry'])
