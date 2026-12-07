@@ -35,6 +35,7 @@ import {
   resetCreditsSection,
   sessionSection,
   settingsMutateAccounts,
+  vaultResetCreditsSection,
   vaultSection,
   writeSettings,
 } from '@cortexkit/openai-auth-core'
@@ -45,6 +46,7 @@ import {
   formatDumpBytes,
   getDumpDirectorySize,
   type loadAccounts,
+  normalizeResetState,
   type OpenAiVault,
   type QuotaManager,
   type RefreshAllQuotaResult,
@@ -141,6 +143,7 @@ export interface OpenCodeMenuContext {
   randomUUID?: () => string
   /** This host's connection to the Claustrum vault (the Vault section). */
   vault?: OpenAiVault
+  vaultResetRateLimited?(accountKey: string): boolean
 }
 
 function storePaths(ctx: OpenCodeMenuContext): AccountPaths {
@@ -595,14 +598,14 @@ export function createOpenCodeMenu(ctx: OpenCodeMenuContext) {
           },
         } satisfies BuiltinSettingsPort)
       : undefined)
-  const reset =
+  const resetDeps =
     ctx.quotaManager &&
     ctx.resolveResetTarget &&
     ctx.refreshResetTargetQuota &&
     ctx.fetchImpl &&
     ctx.now &&
     ctx.randomUUID
-      ? resetCreditsSection({
+      ? {
           configPath: paths.configPath,
           statePath: paths.statePath,
           quotaManager: ctx.quotaManager,
@@ -618,8 +621,9 @@ export function createOpenCodeMenu(ctx: OpenCodeMenuContext) {
           now: ctx.now,
           randomUUID: ctx.randomUUID,
           accountKeys: () => resetAccountKeys(ctx),
-        })
+        }
       : undefined
+  const reset = resetDeps ? resetCreditsSection(resetDeps) : undefined
   const beginLogin = ctx.beginAccountLogin
   return createOpenAiMenu({
     store: ctx.store(),
@@ -631,6 +635,27 @@ export function createOpenCodeMenu(ctx: OpenCodeMenuContext) {
       ? { unavailableSections: ctx.unavailableSections }
       : {}),
     ...(ctx.vault ? { vault: ctx.vault } : {}),
+    ...(resetDeps && ctx.vault && ctx.vaultResetRateLimited
+      ? {
+          vaultReset: vaultResetCreditsSection(
+            {
+              ...resetDeps,
+              loadAccounts: async () => {
+                const load = await ctx.store().readSettings()
+                if (load.status === 'error')
+                  throw new Error('Reset state is unreadable')
+                return {
+                  version: 1,
+                  accounts: [],
+                  reset: normalizeResetState(load.settings.reset),
+                }
+              },
+            },
+            ctx.vault,
+            ctx.vaultResetRateLimited,
+          ),
+        }
+      : {}),
     ...(ctx.now ? { now: ctx.now } : {}),
     extraLocks,
     rowLocks: (id) => legacyRefreshLocks(paths, id),

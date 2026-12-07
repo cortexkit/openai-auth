@@ -35,6 +35,7 @@ export {
   sessionSection,
   settingsMutateAccounts,
   type VaultSectionDeps,
+  vaultResetCreditsSection,
   vaultSection,
   withAccountRules,
   withSettingsMigration,

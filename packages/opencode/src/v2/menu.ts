@@ -69,7 +69,10 @@ function allowed(request: {
     case 'reset':
       // Spend and retry still need `confirmed: true`, which the shared menu
       // checks before it runs either one; preview spends nothing.
-      return item && ['preview', 'spend', 'retry'].includes(request.actionId)
+      return (
+        item &&
+        ['preview', 'spend', 'retry'].includes(rowVerb ?? request.actionId)
+      )
     default:
       return false
   }

@@ -11,9 +11,14 @@
  * Shared installs supply a settings port; other installs write through the
  * pool store's `updateSettings`, migrating older names and meanings on the way.
  */
-import { VAULT_HOST_STATUS } from '@cortexkit/common-auth/claustrum'
+import {
+  type ClaustrumScopedAttempt,
+  VAULT_HOST_STATUS,
+  type VaultRosterRow,
+} from '@cortexkit/common-auth/claustrum'
 import {
   type AccountsSectionOptions,
+  type ActionDefinition,
   type BuiltinSettingsPort,
   type CommandApplyRequest,
   type CommandApplyResult,
@@ -45,7 +50,7 @@ import {
 import { createLogger } from './logger'
 import type { IngestAccount } from './oauth'
 import { whamUsageFn } from './provider'
-import type { QuotaManager } from './quota-manager'
+import type { QuotaEntry, QuotaManager } from './quota-manager'
 import type { RefreshAllQuotaResult } from './refresh-all-quota'
 import {
   countEligibleResetCredits,
@@ -53,6 +58,7 @@ import {
   listResetCredits,
   ResetCreditError,
   ResetRedemptionError,
+  type RunResetCreditInput,
   type RunResetCreditResult,
   resetWindowIsExhausted,
   runResetCreditRedemption,
@@ -66,6 +72,7 @@ import {
   vaultApprovalInstructions,
   vaultConnectOutcome,
   vaultEnrollmentLine,
+  vaultIdentityOf,
 } from './vault'
 import {
   type MenuVault,
@@ -75,6 +82,7 @@ import {
 import {
   createVaultCommandMenu,
   menuStore,
+  vaultRowEpoch,
   withQuotaSectionCredits,
 } from './vault-command-menu'
 import { vaultEmptyAccessHint } from './vault-messages'
@@ -975,27 +983,11 @@ async function spendResetCredit(
         'Cannot reset: stable ChatGPT account identity unavailable.',
       )
     log.info('reset redemption decision', { accountKey, retry })
-    const result = await runResetCreditRedemption(
-      {
-        configPath: deps.configPath,
-        statePath: deps.statePath,
-        mutateAccountsFn: deps.mutateAccounts,
-        loadAccountsFn: deps.loadAccounts,
-        now: deps.now,
-        randomUUID: deps.randomUUID,
-        fetchImpl: deps.fetchImpl,
-        resolveTarget: deps.resolveResetTarget,
-        fetchUsage: (target) =>
-          whamUsageFn({
-            accessToken: target.accessToken,
-            fetchImpl: deps.fetchImpl,
-            now: deps.now,
-            accountId: target.chatgptAccountId,
-          }),
-        hasActiveRateLimitMark: (key) => deps.quotaManager.isRateLimited(key),
-      },
-      { accountKey, expectedChatgptAccountId: expected, retry },
-    )
+    const result = await runResetCoordinator(deps, {
+      accountKey,
+      expectedChatgptAccountId: expected,
+      retry,
+    })
     log.info('reset redemption outcome', {
       accountKey,
       code: result.outcome.kind,
@@ -1005,6 +997,85 @@ async function spendResetCredit(
     const outcome = resetErrorPayload(accountKey, error, expected)
     log.info('reset redemption outcome', { accountKey, code: outcome.code })
     return outcome
+  }
+}
+
+function fetchResetUsage(
+  deps: ResetCreditsDeps,
+  target: Pick<ResetTargetIdentity, 'accessToken' | 'chatgptAccountId'>,
+) {
+  return whamUsageFn({
+    accessToken: target.accessToken,
+    fetchImpl: deps.fetchImpl,
+    now: deps.now,
+    accountId: target.chatgptAccountId,
+  })
+}
+
+function runResetCoordinator(
+  deps: ResetCreditsDeps,
+  input: RunResetCreditInput,
+) {
+  return runResetCreditRedemption(
+    {
+      configPath: deps.configPath,
+      statePath: deps.statePath,
+      mutateAccountsFn: deps.mutateAccounts,
+      loadAccountsFn: deps.loadAccounts,
+      now: deps.now,
+      randomUUID: deps.randomUUID,
+      fetchImpl: deps.fetchImpl,
+      resolveTarget: deps.resolveResetTarget,
+      fetchUsage: (target) => fetchResetUsage(deps, target),
+      hasActiveRateLimitMark: (key) => deps.quotaManager.isRateLimited(key),
+    },
+    input,
+  )
+}
+
+type ResetActionResult = Pick<ResetStepResult, 'ok' | 'text'>
+
+function resetActions(
+  preview: () => Promise<ResetActionResult>,
+  redeem: (retry: boolean) => Promise<ResetStepResult>,
+): ActionDefinition[] {
+  return [
+    {
+      id: 'preview',
+      label: 'Preview',
+      description:
+        "Fetch the account's current quota and reset credits before spending a credit.",
+      run: preview,
+    },
+    {
+      id: 'spend',
+      label: 'Spend a reset credit',
+      irreversible: true,
+      confirm:
+        'Spend one reset credit on this account? Its eligibility is checked again first, and nothing is spent when it is not eligible.',
+      run: async () => {
+        const { ok, text } = await redeem(false)
+        return { ok, text }
+      },
+    },
+    {
+      id: 'retry',
+      label: 'Retry the last redemption',
+      irreversible: true,
+      confirm:
+        'Retry the last redemption? A retry within five minutes reuses the same request and credit identifiers.',
+      run: async () => {
+        const { ok, text } = await redeem(true)
+        return { ok, text }
+      },
+    },
+  ]
+}
+
+function resetPreviewResult(row: ResetPreviewRow): ResetActionResult {
+  return {
+    ok: row.eligible,
+    text: `${resetRowDetail(row)}\n\n${renderResetConfirm(row)}`,
   }
 }
 
@@ -1021,53 +1092,183 @@ export function resetCreditsSection(
         id: accountKey,
         group: 'Accounts',
         label: accountKey === MAIN_ROW_ID ? 'Main account' : accountKey,
-        actions: [
-          {
-            id: 'preview',
-            label: 'Preview',
-            description:
-              "Fetch the account's current quota and reset credits before spending a credit.",
-            run: async () => {
-              const row = await buildResetPreviewRow(accountKey, deps)
-              return {
-                ok: row.eligible,
-                text: `${resetRowDetail(row)}\n\n${renderResetConfirm(row)}`,
-              }
-            },
-          },
-          {
-            id: 'spend',
-            label: 'Spend a reset credit',
-            irreversible: true,
-            confirm:
-              'Spend one reset credit on this account? Its eligibility is checked again first, and nothing is spent when it is not eligible.',
-            run: async () => {
-              const { ok, text } = await spendResetCredit(
-                deps,
-                accountKey,
-                false,
-              )
-              return { ok, text }
-            },
-          },
-          {
-            id: 'retry',
-            label: 'Retry the last redemption',
-            irreversible: true,
-            confirm:
-              'Retry the last redemption? A retry within five minutes reuses the same request and credit identifiers.',
-            run: async () => {
-              const { ok, text } = await spendResetCredit(
-                deps,
-                accountKey,
-                true,
-              )
-              return { ok, text }
-            },
-          },
-        ],
+        actions: resetActions(
+          async () =>
+            resetPreviewResult(await buildResetPreviewRow(accountKey, deps)),
+          (retry) => spendResetCredit(deps, accountKey, retry),
+        ),
       })),
     }),
+  }
+}
+
+type ResetVault = Pick<
+  OpenAiVault,
+  'authority' | 'status' | 'send' | 'recordSnapshot'
+>
+type VaultResetTarget = ResetTargetIdentity & { chatgptAccountId: string }
+
+async function withVaultResetTarget<T>(
+  vault: ResetVault,
+  row: VaultRosterRow,
+  run: (
+    target: VaultResetTarget,
+    attempt: ClaustrumScopedAttempt,
+  ) => Promise<{ value: T; unauthorized?: boolean }>,
+): Promise<T> {
+  let completed: { value: T; unauthorized?: boolean } | undefined
+  let authFailure: unknown
+  await vault.send(
+    row.routeId,
+    async (token, attempt) => {
+      // Let the vault handle the 401 without a second consume in this apply.
+      if (completed) return new Response(null, { status: 200 })
+      const identity = vaultIdentityOf(token)
+      if (!identity || identity !== row.accountIdentity)
+        throw new ResetRedemptionError(
+          'identity_mismatch',
+          'vault account identity differs',
+        )
+      try {
+        completed = await run(
+          {
+            accountKey: row.routeId,
+            label: vaultAccountName(row),
+            accessToken: token,
+            chatgptAccountId: identity,
+          },
+          attempt,
+        )
+        return new Response(null, {
+          status: completed.unauthorized ? 401 : 200,
+        })
+      } catch (error) {
+        if ((error as { status?: unknown } | null)?.status !== 401) throw error
+        authFailure = error
+        return new Response(null, { status: 401 })
+      }
+    },
+    { site: 'reset-credit' },
+  )
+  if (completed) return completed.value
+  if (authFailure) throw authFailure
+  throw new CommandError(
+    'vault-unavailable',
+    'Nothing was sent: the vault did not serve this account.',
+  )
+}
+
+/** The OpenCode 2 reset section for vault accounts. */
+export function vaultResetCreditsSection(
+  deps: ResetCreditsDeps,
+  vault: ResetVault,
+  isRateLimited: (accountKey: string) => boolean,
+): PluginExtraSection {
+  const vaultDeps: ResetCreditsDeps = {
+    ...deps,
+    quotaManager: {
+      isRateLimited,
+      getMain: () => null,
+      getFallback: () => null,
+    },
+  }
+  const actionsFor = (row: VaultRosterRow) => {
+    const errorResult = (error: unknown) => {
+      if (error instanceof CommandError) throw error
+      return resetErrorPayload(row.routeId, error)
+    }
+    return resetActions(
+      () =>
+        withVaultResetTarget(vault, row, async (target) => ({
+          value: resetPreviewResult(
+            await readResetPreviewRow(target, vaultDeps),
+          ),
+        })).catch(errorResult),
+      async (retry) => {
+        try {
+          const result = await withVaultResetTarget(
+            vault,
+            row,
+            async (target) => {
+              const value = await runResetCoordinator(
+                { ...vaultDeps, resolveResetTarget: async () => target },
+                {
+                  accountKey: target.accountKey,
+                  expectedChatgptAccountId: target.chatgptAccountId,
+                  retry,
+                },
+              )
+              return {
+                value,
+                unauthorized:
+                  value.outcome.kind === 'http_error' &&
+                  value.outcome.status === 401,
+              }
+            },
+          )
+          let entry: QuotaEntry | null = null
+          return renderResetCoordinatorResult(result, {
+            ...vaultDeps,
+            quotaManager: {
+              ...vaultDeps.quotaManager,
+              getFallback: () => entry,
+            },
+            refreshResetTargetQuota: async (account) => {
+              const quota = await withVaultResetTarget(
+                vault,
+                row,
+                async (target, attempt) => {
+                  const snapshot = await fetchResetUsage(vaultDeps, target)
+                  await vault.recordSnapshot(account, snapshot, true, attempt)
+                  return { value: snapshot }
+                },
+              )
+              const checkedAt = deps.now()
+              entry = { quota, checkedAt, refreshAfter: checkedAt }
+              return { account, ok: true }
+            },
+          })
+        } catch (error) {
+          return errorResult(error)
+        }
+      },
+    )
+  }
+  return {
+    id: 'reset',
+    title: 'Reset credits',
+    build: async () => {
+      const lines = ['Restore exhausted quota']
+      const authority = await vault.authority()
+      if (authority === 'local') return { lines }
+      const { accounts } = await vault.status()
+      const items = accounts
+        .filter(
+          (row) =>
+            row.enabled &&
+            row.credentialType === 'oauth' &&
+            !!row.accountIdentity,
+        )
+        .map((row) => {
+          const count = row.quota?.counters?.resetCredits?.value
+          const pin = Buffer.alloc(6)
+          pin.writeUIntBE(vaultRowEpoch(row, authority), 0, pin.length)
+          return {
+            id: row.routeId,
+            label: vaultAccountName(row),
+            group: 'Accounts',
+            detail:
+              count === undefined
+                ? 'Saved resets unavailable'
+                : `${count} saved reset${count === 1 ? '' : 's'}`,
+            actions: actionsFor(row).map((action) => ({
+              ...action,
+              id: `row:${action.id}:${pin.toString('base64url')}`,
+            })),
+          }
+        })
+      return { lines, items }
+    },
   }
 }
 
@@ -1082,6 +1283,8 @@ export interface OpenAiMenuOptions {
   /** Shared-file preferences for the built-in Routing and Limits sections. */
   settings?: BuiltinSettingsPort
   vault?: MenuVault
+  /** Hosts must opt in to reset credits on vault accounts. */
+  vaultReset?: PluginExtraSection
   /** Display the normal actions, but refuse all applies before running one. */
   readOnly?: boolean
   /** A host capability fence, checked before the shared engine runs an action. */
@@ -1191,10 +1394,12 @@ export function createOpenAiMenu(options: OpenAiMenuOptions): CommandMenu {
       menuStore(options.store, options.vault),
       options.configPath,
     )
+  const vaultReset = unavailable.has('reset') ? undefined : options.vaultReset
   const menu =
     options.vault && projectedStore
       ? createVaultCommandMenu(menuOptions, options.vault, projectedStore, {
           refresh: !options.readOnly,
+          ...(vaultReset ? { reset: vaultReset } : {}),
           ...(options.readOnly
             ? {
                 refuseApply: {
@@ -1209,6 +1414,7 @@ export function createOpenAiMenu(options: OpenAiMenuOptions): CommandMenu {
     options.vault && projectedStore
       ? createVaultCommandMenu(menuOptions, options.vault, projectedStore, {
           refresh: false,
+          ...(vaultReset ? { reset: vaultReset } : {}),
           refuseApply: {
             code: 'unavailable',
             text: 'Not available on OpenCode 2 yet.',
@@ -1369,50 +1575,7 @@ async function buildResetPreviewRow(
   let target: ResetTargetIdentity | undefined
   try {
     target = await ctx.resolveResetTarget(accountKey)
-    const wireAccountId =
-      target.accountKey === 'main' ? undefined : target.chatgptAccountId
-    const [quota, credits] = await Promise.all([
-      whamUsageFn({
-        accessToken: target.accessToken,
-        fetchImpl: ctx.fetchImpl,
-        now: ctx.now,
-        accountId: target.chatgptAccountId,
-      }),
-      listResetCredits(ctx.fetchImpl, target.accessToken, wireAccountId),
-    ])
-    const selectedCredit = selectCreditToSpend(credits.credits)
-    const eligibleCreditCount = countEligibleResetCredits(credits.credits)
-    const availableCount =
-      credits.availableCount ??
-      quota.resetCreditsAvailable ??
-      (eligibleCreditCount > 0 ? eligibleCreditCount : undefined)
-    const applicableAvailableCount = quota.resetCreditsApplicable
-    const precondition = evaluateResetPrecondition(
-      quota,
-      ctx.quotaManager.isRateLimited(accountKey),
-      ctx.now(),
-    )
-    let reason: string | undefined
-    if (!target.chatgptAccountId) {
-      reason = 'stable ChatGPT account identity unavailable'
-    } else if (!precondition.ok) {
-      reason = precondition.reason
-    } else if (!selectedCredit) {
-      reason = 'no eligible credit'
-    }
-    return {
-      accountKey: target.accountKey,
-      label: target.label,
-      chatgptAccountId: target.chatgptAccountId,
-      usedPercent: resetUsedPercent(quota),
-      resetTime: resetWindowTime(quota, ctx.now()),
-      availableCount,
-      applicableAvailableCount,
-      eligible: reason === undefined,
-      reason,
-      selectedCreditId: selectedCredit?.id,
-      selectedCreditExpiresAt: selectedCredit?.expiresAt,
-    }
+    return await readResetPreviewRow(target, ctx, accountKey)
   } catch (error) {
     if ((error as { status?: unknown })?.status === 401)
       await target?.onAuthFailure?.(401)
@@ -1426,6 +1589,52 @@ async function buildResetPreviewRow(
       eligible: false,
       reason: (error as Error)?.message ?? String(error),
     }
+  }
+}
+
+async function readResetPreviewRow(
+  target: ResetTargetIdentity,
+  ctx: ResetCommandContext,
+  accountKey = target.accountKey,
+): Promise<ResetPreviewRow> {
+  const wireAccountId =
+    target.accountKey === 'main' ? undefined : target.chatgptAccountId
+  const [quota, credits] = await Promise.all([
+    fetchResetUsage(ctx, target),
+    listResetCredits(ctx.fetchImpl, target.accessToken, wireAccountId),
+  ])
+  const selectedCredit = selectCreditToSpend(credits.credits)
+  const eligibleCreditCount = countEligibleResetCredits(credits.credits)
+  const availableCount =
+    credits.availableCount ??
+    quota.resetCreditsAvailable ??
+    (eligibleCreditCount > 0 ? eligibleCreditCount : undefined)
+  const applicableAvailableCount = quota.resetCreditsApplicable
+  const precondition = evaluateResetPrecondition(
+    quota,
+    ctx.quotaManager.isRateLimited(accountKey),
+    ctx.now(),
+  )
+  let reason: string | undefined
+  if (!target.chatgptAccountId) {
+    reason = 'stable ChatGPT account identity unavailable'
+  } else if (!precondition.ok) {
+    reason = precondition.reason
+  } else if (!selectedCredit) {
+    reason = 'no eligible credit'
+  }
+  return {
+    accountKey: target.accountKey,
+    label: target.label,
+    chatgptAccountId: target.chatgptAccountId,
+    usedPercent: resetUsedPercent(quota),
+    resetTime: resetWindowTime(quota, ctx.now()),
+    availableCount,
+    applicableAvailableCount,
+    eligible: reason === undefined,
+    reason,
+    selectedCreditId: selectedCredit?.id,
+    selectedCreditExpiresAt: selectedCredit?.expiresAt,
   }
 }
 

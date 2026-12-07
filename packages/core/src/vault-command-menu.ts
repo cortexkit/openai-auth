@@ -15,6 +15,7 @@ import {
   createCommandMenu,
   type MenuAction,
   type MenuItem,
+  type PluginExtraSection,
   type SectionContent,
   type StoreSectionSlot,
 } from '@cortexkit/common-auth/commands'
@@ -52,8 +53,9 @@ const selectionChanged = {
   text: 'That selection changed. Choose again from the refreshed menu.',
 }
 const vaultFloorAction = /^row:floors:[\w-]+$/
+const vaultResetAction = /^row:(?:preview|spend|retry):[\w-]{8}$/
 
-function vaultRowEpoch(row: VaultRosterRow, authority: string): number {
+export function vaultRowEpoch(row: VaultRosterRow, authority: string): number {
   // Use a keyed number because common-auth's row generation is numeric, and
   // its action id must not reveal the vault credential name or account identity.
   return createHmac('sha256', vaultEpochKey)
@@ -281,6 +283,7 @@ export function createVaultCommandMenu(
   reads: {
     refresh?: boolean
     refuseApply?: { code: string; text: string }
+    reset?: PluginExtraSection
   } = {},
 ): CommandMenu {
   const localMenu = createCommandMenu(options)
@@ -524,7 +527,7 @@ export function createVaultCommandMenu(
     extras: options.extras?.map((section) =>
       section.id !== 'reset'
         ? section
-        : {
+        : (reads.reset ?? {
             ...section,
             build: async (invocation) => {
               const view = await readVaultMenu(vault)
@@ -534,7 +537,7 @@ export function createVaultCommandMenu(
                 return { lines: [VAULT_MODE_LOCAL_NOTE] }
               return section.build(invocation)
             },
-          },
+          }),
     ),
   })
   const current = async () => {
@@ -568,10 +571,17 @@ export function createVaultCommandMenu(
         request.sectionId === 'limits' &&
         request.itemId?.startsWith(DEFAULT_ROUTE_PREFIX) &&
         vaultFloorAction.test(request.actionId)
+      const vaultReset =
+        reads.reset && request.itemId?.startsWith(DEFAULT_ROUTE_PREFIX)
+      const pinnedVaultReset =
+        vaultReset &&
+        request.command === options.command &&
+        request.sectionId === 'reset' &&
+        vaultResetAction.test(request.actionId)
       if (
         menu === connectedMenu &&
         (request.sectionId === 'accounts' ||
-          request.sectionId === 'reset' ||
+          (request.sectionId === 'reset' && !vaultReset) ||
           (request.sectionId === 'quota' &&
             (await readVaultMenu(vault)).routes.size === 0) ||
           (request.sectionId === 'limits' &&
@@ -594,10 +604,9 @@ export function createVaultCommandMenu(
           ...reads.refuseApply,
         }
       const result = await menu.apply(request, invocation)
-      // The connected wrapper's Limits section is custom, so an id it no
-      // longer advertises would otherwise be reported as merely unavailable.
+      // Ask the user to select again when a vault row action is stale.
       return menu === connectedMenu &&
-        vaultFloor &&
+        (vaultFloor || pinnedVaultReset) &&
         result.code === 'unavailable'
         ? { ...result, ...selectionChanged }
         : result

@@ -1303,6 +1303,8 @@ async function initializeOpenAIAuth(
                 now,
                 authority: () => vault.authority(),
               }),
+              vaultResetRateLimited: (id) =>
+                (limits.marks().get(id) ?? 0) > now(),
               fetchImpl,
               now,
               randomUUID,

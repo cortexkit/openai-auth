@@ -223,8 +223,7 @@ export function createPoolResetDeps(
 
   const quotaManager: ResetCreditsDeps['quotaManager'] = {
     // True while the request path's rate-limit mark on the row's account
-    // runs past now. Only pool marks: vault mode refuses reset actions before
-    // any of this is read.
+    // runs past now. Vault resets use the vault route's marks instead.
     isRateLimited: (accountKey) => {
       const row = rowFor(accountKey)
       if (!row) return false
