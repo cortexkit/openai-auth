@@ -1,6 +1,7 @@
 import type { AccountKey } from '@cortexkit/common-auth/limits'
 import { watchServerSentEvents } from '@cortexkit/common-auth/opencode2'
 import { isQuotaMap } from '@cortexkit/common-auth/quota'
+import { sessionToolWait } from '@cortexkit/common-auth/routing-accessor'
 import {
   type AccountStorage,
   BILLING_NOT_CHAINED,
@@ -73,6 +74,8 @@ export class PiCacheKeep {
       credentialIdentity: piCodexAccountId,
       logger: this.log,
       now: options.now,
+      toolWait: sessionToolWait,
+      isTurnActive: options.busy,
       codexResponsesUrl: options.endpoint,
       fetchImpl: options.fetchImpl,
       getWindow: () => getCacheKeepWindow({ cachekeep: getStored() }),

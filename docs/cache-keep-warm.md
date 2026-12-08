@@ -1,6 +1,6 @@
 # Cache keep-warm
 
-Keep-warm is available on OpenCode 1 (the 1.x series) and for both HTTP and WebSocket sessions on [OpenCode 2](opencode-2.md). Keep-warm is not on Pi yet.
+Keep-warm is available on OpenCode 1 (the 1.x series), for both HTTP and WebSocket sessions on [OpenCode 2](opencode-2.md), and on Pi.
 
 The Cache section of the plugin's [`/openai` slash-command menu](commands.md#the-openai-command) keeps an idle session's prompt cached so its next turn can reuse it. Keep-warm replays the latest real request just before the cache expires, with `store: false` so the replay stores no turn. The cache lifetime is 30 minutes for GPT-5.6 and later, and five minutes by default for other models.
 
@@ -12,6 +12,12 @@ The Cache section of the plugin's [`/openai` slash-command menu](commands.md#the
 - **Warm window.** Warm only between hours in the host machine's local time, such as `9-18` or `22-6`; leaving the setting empty allows warming at any hour.
 
 The Cache section also shows its timer, tracked sessions and prompt-cache lifetime (TTL).
+
+On OpenCode 2 and Pi, a Thalamus plan can set `keep_warm: "tool_waits"`.
+The plugin warms only while the run is waiting on a tool call, not during an
+active model request or ordinary idle time. If the run is no longer waiting
+when a warm comes due, the plugin retires the captured request. It reports
+`run-ended` only if that session has already warmed.
 
 The same conservative model TTL also bounds same-account quota waits. A successful
 2xx keep-warm counts as activity for the session it was scheduled to warm, using

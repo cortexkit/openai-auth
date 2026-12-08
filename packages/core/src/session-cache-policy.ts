@@ -12,7 +12,9 @@ export function sessionCacheKeepPlan(
 ): CacheKeepPlan | undefined {
   const policy = sessionCachePolicy(sessionId)
   if (!policy?.keep_warm) return undefined
-  return { mode: policy.keep_warm, hours: policy.hours }
+  return policy.hours
+    ? { mode: policy.keep_warm, hours: policy.hours }
+    : { mode: policy.keep_warm }
 }
 
 export function shouldCaptureSessionCache(

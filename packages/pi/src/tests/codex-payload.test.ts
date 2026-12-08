@@ -1900,6 +1900,87 @@ test('Pi keeps its clean capture when helper, rejected, aborted and superseded s
   ])
 })
 
+test.each(['tool_waits', 'no wait', 'auto'] as const)(
+  'Pi cache plan %s warms and stops only as requested by the routing handle',
+  async (scenario) => {
+    const key = Symbol.for('cortexkit.routing')
+    const original = Object.getOwnPropertyDescriptor(globalThis, key)
+    const stops: unknown[] = []
+    const reads: string[] = []
+    let wait = scenario === 'tool_waits' ? { since: now } : null
+    Reflect.set(globalThis, key, (id: string) => ({
+      cache: () => ({ keep_warm: scenario === 'auto' ? 'auto' : 'tool_waits' }),
+      tool_wait: () => {
+        reads.push(id)
+        return wait
+      },
+      report(value: { kind: string }) {
+        if (value.kind === 'cache_warm_stopped') stops.push([id, value])
+      },
+    }))
+    try {
+      const foreground = await httpRequest({ sessionId })
+      const manager = runtime['cacheKeep'].manager
+      const tickDue = async () => {
+        const [target] = manager.status().targets
+        expect(target?.sessionKey).toBe(sessionId)
+        now = target!.cacheExpiresAt - 30_000
+        await manager.tick()
+      }
+      if (scenario === 'tool_waits') {
+        const entered = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const primary = runtime.stream(model, context, {
+          apiKey,
+          sessionId,
+          transport: 'sse',
+          maxRetries: 0,
+          fetch: mockFetch(async () => {
+            entered.resolve()
+            await release.promise
+            return new Response('refused', { status: 400 })
+          }),
+        })
+        try {
+          await entered.promise
+          await tickDue()
+          expect(reads).toEqual([])
+          expect(warmRequests).toEqual([])
+          expect(stops).toEqual([])
+        } finally {
+          release.resolve()
+          await primary.result()
+        }
+      }
+
+      await tickDue()
+      expect(warmRequests.map(({ body }) => body)).toEqual(
+        scenario === 'no wait' ? [] : [buildKeepwarmBody(foreground.json)],
+      )
+      expect(stops).toEqual([])
+      if (scenario === 'no wait') expect(manager.status().tracked).toBe(0)
+      if (scenario === 'tool_waits') {
+        expect(reads).toContain(sessionId)
+        wait = null
+        await tickDue()
+        expect(manager.status().tracked).toBe(0)
+        expect(warmRequests).toHaveLength(1)
+        expect(stops).toEqual([
+          [
+            sessionId,
+            { kind: 'cache_warm_stopped', at: now, reason: 'run-ended' },
+          ],
+        ])
+      }
+      if (scenario === 'auto') expect(reads).toEqual([])
+      else expect([...new Set(reads)]).toEqual([sessionId])
+    } finally {
+      if (original) Object.defineProperty(globalThis, key, original)
+      else Reflect.deleteProperty(globalThis, key)
+    }
+  },
+)
+
 test.each(['account', 'identity', 'identity before first warm'])(
   'Pi drops a changed %s without sending',
   async (changed) => {

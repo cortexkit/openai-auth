@@ -6,11 +6,32 @@ import {
   type OpenAICacheKeepMeta,
 } from '../cachekeep'
 import { createSessionActivityStore } from '../session-cache-activity'
+import {
+  sessionCacheKeepPlan,
+  shouldCaptureSessionCache,
+} from '../session-cache-policy'
 
 const endpoint = 'https://codex.invalid/responses'
 const sessionKey = 'warm-transformation'
 const ttlMs = 300_000
 const leadMs = 75_000
+
+test('tool_waits has no hours and enables capture with standalone keep-warm off', () => {
+  const routing = Symbol.for('cortexkit.routing')
+  const original = Object.getOwnPropertyDescriptor(globalThis, routing)
+  Reflect.set(globalThis, routing, () => ({
+    cache: () => ({ keep_warm: 'tool_waits' }),
+  }))
+  try {
+    expect(sessionCacheKeepPlan(sessionKey)).toStrictEqual({
+      mode: 'tool_waits',
+    })
+    expect(shouldCaptureSessionCache(sessionKey, false)).toBe(true)
+  } finally {
+    if (original) Object.defineProperty(globalThis, routing, original)
+    else Reflect.deleteProperty(globalThis, routing)
+  }
+})
 
 function completed(transformed: boolean) {
   const body = `event: response.completed\r\ndata: ${JSON.stringify({

@@ -1431,6 +1431,9 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     await location.respond(older)
     // A transport failure with no response hook leaves the accepted one alone.
     await location.request('ses', 'primary', {}, 'no response')
+    await location.host.publish('session.execution.failed', {
+      sessionID: 'ses',
+    })
 
     shared.clock.now += 4 * MINUTE
     await manager.tick()
@@ -1505,7 +1508,7 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     const files = keepWarmPool()
     const shared = { clock: { now: START }, timers: fakeTimers() }
     const location = await startLocation(files, shared)
-    await location.request('ses_ws')
+    await location.completedRequest('ses_ws')
     const ws = await websocket(location)
     const input = [{ role: 'user', content: 'read café \\u0061 1.25' }]
     const first = await ws.send({
@@ -2096,7 +2099,7 @@ function keepWarmPool() {
 
 describe('OpenCode 2 keep-warm in setup', () => {
   for (const [accessor, type, expectedParses] of [
-    [false, 'response.incomplete', 1],
+    [false, 'response.incomplete', 2],
     [true, 'response.output_text.delta', 0],
     [true, 'response.incomplete', 2],
   ] as const) {
@@ -2123,8 +2126,8 @@ describe('OpenCode 2 keep-warm in setup', () => {
           ...scope('ses_ws'),
           frame,
         })
-        // Account inspection skips compact deltas. Cache reporting adds a parse
-        // only for routed terminals, which account inspection also parses.
+        // Usage inspection and keep-warm skip response.output_text.delta.
+        // response.incomplete ends the primary even without a routing accessor.
         expect(parses).toBe(expectedParses)
       } finally {
         parser.mockRestore()
@@ -2266,6 +2269,220 @@ describe('OpenCode 2 keep-warm in setup', () => {
       },
     ])
   })
+
+  test.each(['tool_waits', 'no wait', 'auto'] as const)(
+    'OC2 cache plan %s warms and stops only as requested by the routing handle',
+    async (scenario) => {
+      const reports: Array<[string, unknown]> = []
+      const reads: string[] = []
+      let wait = scenario === 'tool_waits' ? { since: START } : null
+      routing[routingKey] = (id: string) => ({
+        cache: () => ({
+          keep_warm: scenario === 'auto' ? 'auto' : 'tool_waits',
+        }),
+        tool_wait: () => {
+          reads.push(id)
+          return wait
+        },
+        report: (value: unknown) => reports.push([id, value]),
+      })
+      const fake = served()
+      fake.state.settings.enabled = false
+      const { lease, clock } = acquire(fake.location)
+      await lease.capture(captured('ses'))
+      await advance(lease, clock, 270_000)
+      const warmed = scenario !== 'no wait'
+      expect(fake.sent).toHaveLength(warmed ? 1 : 0)
+      expect(reports).toEqual(
+        warmed
+          ? [
+              [
+                'ses',
+                {
+                  kind: 'cache_touch',
+                  at: clock.now,
+                  ttl_ms: 'implicit',
+                  source: 'warm',
+                },
+              ],
+            ]
+          : [],
+      )
+      if (scenario === 'no wait') expect(lease.manager.status().tracked).toBe(0)
+      if (scenario === 'tool_waits') {
+        wait = null
+        await advance(lease, clock, 270_000)
+        expect(fake.sent).toHaveLength(1)
+        expect(lease.manager.status().tracked).toBe(0)
+        expect(reports.at(-1)).toEqual([
+          'ses',
+          { kind: 'cache_warm_stopped', at: clock.now, reason: 'run-ended' },
+        ])
+      }
+      expect([...new Set(reads)]).toEqual(scenario === 'auto' ? [] : ['ses'])
+    },
+  )
+
+  test.each(['reply', 'abort'] as const)(
+    'OC2 tool_waits defers during HTTP routing and resumes after %s',
+    async (ending) => {
+      const reads: string[] = []
+      routing[routingKey] = (id: string) => ({
+        cache: () => ({ keep_warm: 'tool_waits' }),
+        tool_wait: () => {
+          reads.push(id)
+          return { since: START }
+        },
+      })
+      const fake = served()
+      const { lease, clock, paths } = acquire(fake.location)
+      // Another location holds the same store and has to see the in-flight turn.
+      const { lease: other } = acquire(fake.location, { clock, paths })
+      await lease.capture(captured('ses'))
+      const { openai } = routingFixture(false, 'ordered', () => clock.now)
+      const host = fakeOpenCode2Host()
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const installation = await installPoolHooks(
+        host.ctx,
+        {
+          ...openai.adapter,
+          async chooseAccount(input) {
+            entered.resolve()
+            await release.promise
+            return openai.adapter.chooseAccount(input)
+          },
+        },
+        { warn() {}, info() {} },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        other,
+      )
+      openai.attach(installation)
+      const abort = new AbortController()
+      const foreground = host.fire('http.request', {
+        ...scope('ses'),
+        request: new Request('https://api.openai.com/v1/responses', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${placeholderSecret('openai')}` },
+          body: JSON.stringify({ model: 'gpt-5.5', input: [] }),
+          signal: abort.signal,
+        }),
+      })
+      try {
+        await entered.promise
+        await advance(lease, clock, 270_000)
+        expect(reads).toEqual([])
+        expect(fake.sent).toEqual([])
+        release.resolve()
+        const request = await foreground
+        if (ending === 'abort') abort.abort()
+        else {
+          let stream!: ReadableStreamDefaultController<Uint8Array>
+          const result = await host.fire('http.response', {
+            ...request,
+            response: new Response(
+              new ReadableStream({
+                start(controller) {
+                  stream = controller
+                },
+              }),
+            ),
+          })
+          await lease.manager.tick()
+          expect(reads).toEqual([])
+          expect(fake.sent).toEqual([])
+          stream.enqueue(new TextEncoder().encode('streamed body'))
+          stream.close()
+          expect(await result.response.text()).toBe('streamed body')
+        }
+        await lease.manager.tick()
+        expect([...new Set(reads)]).toEqual(['ses'])
+        expect(fake.sent).toHaveLength(1)
+      } finally {
+        release.resolve()
+        await foreground.catch(() => {})
+        await installation.dispose()
+        openai.dispose()
+      }
+    },
+  )
+
+  test.each(['terminal frame', 'socket drop', 'interrupted'] as const)(
+    'OC2 tool_waits keeps the capture during a WebSocket reply until %s',
+    async (ending) => {
+      const session = 'ses_ws'
+      const stops: unknown[] = []
+      const reads: string[] = []
+      let wait: { since: number } | null = null
+      routing[routingKey] = (id: string) => ({
+        cache: () => ({ keep_warm: 'tool_waits' }),
+        tool_wait: () => {
+          reads.push(id)
+          return wait
+        },
+        report: (value: { kind: string }) => {
+          if (value.kind === 'cache_warm_stopped') stops.push(value)
+        },
+      })
+      const files = keepWarmPool()
+      const shared = { clock: { now: START }, timers: fakeTimers() }
+      const location = await startLocation(files, shared)
+      const other = await startLocation(files, shared, join(files.dir, 'other'))
+      const manager = managerOf(files)!
+      const ws = await websocket(location, session)
+      const frame = { type: 'response.create', model: 'gpt-5.5', input: [] }
+      if (ending !== 'socket drop') {
+        await ws.send(frame)
+        await ws.complete('first')
+      }
+      await ws.send(frame)
+
+      // Another live location captures an HTTP reply for this session while
+      // the socket replies. The WS send has already retired its own old capture.
+      await other.completedRequest(session)
+      expect(manager.status().tracked).toBe(1)
+      shared.clock.now += 270_000
+      await manager.tick()
+      expect(reads).toEqual([])
+      expect(stops).toEqual([])
+      expect(manager.status().tracked).toBe(1)
+      wait = { since: START }
+
+      if (ending === 'terminal frame') {
+        await location.host.fire('experimental.ws.receive', {
+          ...scope(session),
+          frame: JSON.stringify({ type: 'response.incomplete' }),
+        })
+      } else if (ending === 'interrupted') {
+        await location.host.publish('session.execution.interrupted', {
+          sessionID: session,
+          reason: 'user',
+        })
+      } else {
+        await location.host.fire('experimental.ws.receive', {
+          ...scope(session),
+          frame: JSON.stringify({
+            type: 'response.output_text.delta',
+            delta: 'hi',
+          }),
+        })
+        await location.host.fire('retry', {
+          sessionID: session,
+          model: { providerID: 'openai', id: 'gpt-5.5' },
+          attempt: 1,
+          error: { type: 'provider.transport', message: 'socket closed' },
+          decision: { retry: false },
+        })
+      }
+      await manager.tick()
+      expect([...new Set(reads)]).toEqual([session])
+      expect(other.warms).toHaveLength(1)
+      expect(stops).toEqual([])
+    },
+  )
 
   test('Cache menu settings reach the shared manager and captures in both live locations', async () => {
     const files = keepWarmPool()

@@ -38,6 +38,7 @@ import {
   DEFAULT_MAX_RECORDS,
 } from '@cortexkit/common-auth/opencode2'
 import { isQuotaMap } from '@cortexkit/common-auth/quota'
+import { sessionToolWait } from '@cortexkit/common-auth/routing-accessor'
 import {
   type AccountPaths,
   type AccountStorage,
@@ -186,6 +187,10 @@ export interface CacheKeepLease {
   readonly manager: OpenAICacheKeepManager
   /** Updates the settings shared by every location over this account store. */
   configure(settings: Partial<CacheKeepSettingsView>): void
+  /** Holds the session while a primary request selects a route or awaits its reply. */
+  holdPrimary(sessionID: string, signal?: AbortSignal): () => void
+  /** Releases all of the session's primary holds when its execution ends. */
+  endPrimary(sessionID: string): void
   /** Claims the session's next capture at the primary transport's send hook. */
   beginPrimary(sessionID: string, transport: 'http' | 'ws'): symbol | undefined
   /**
@@ -222,13 +227,14 @@ type Entry = {
   joinTimeoutMs: number
   primarySessions: Map<string, SessionOrder>
   primaryOrders: WeakMap<symbol, { session: SessionOrder; sent: number }>
+  primaryTurns: Map<string, Set<() => void>>
 }
 
 // OpenCode 1 and OpenCode 2 are separate bundle entries that one process may
 // load more than once, so the registry lives on a process-wide symbol.
 const registryKey = Symbol.for('@cortexkit/openai-auth/opencode2-cache-keep')
 // Bump when a new bundle cannot reuse a previous bundle's manager or state.
-const registryShape = 2
+const registryShape = 3
 const processState = globalThis as typeof globalThis & {
   [registryKey]?: Map<string, Entry>
 }
@@ -252,6 +258,7 @@ function createEntry(
   settings: CacheKeepSettingsView,
 ): Entry {
   const holders: Holder[] = []
+  const primaryTurns: Entry['primaryTurns'] = new Map()
   // The newest holder lends the dependencies: after a location reloads, the
   // reloaded one serves its warms. Bundles from before the shape check join
   // any entry they find and push their own holders, whose session accounts
@@ -340,6 +347,8 @@ function createEntry(
     },
     ...CACHE_KEEP_CAPS,
     now: setup.now,
+    toolWait: sessionToolWait,
+    isTurnActive: (sessionID) => primaryTurns.has(sessionID),
     ...(setup.setIntervalImpl
       ? { setIntervalImpl: setup.setIntervalImpl }
       : {}),
@@ -450,6 +459,7 @@ function createEntry(
     joinTimeoutMs: setup.joinTimeoutMs ?? CACHE_KEEP_JOIN_MS,
     primarySessions: new Map(),
     primaryOrders: new WeakMap(),
+    primaryTurns,
   }
 }
 
@@ -516,7 +526,11 @@ export function acquireCacheKeep(
     entries.set(key, entry)
   }
   const owned = entry
-  const { primarySessions, primaryOrders } = owned
+  const { primarySessions, primaryOrders, primaryTurns } = owned
+  const heldTurns = new Set<() => void>()
+  const endPrimary = (sessionID: string) => {
+    for (const release of primaryTurns.get(sessionID) ?? []) release()
+  }
   const mirror = acquireFrameMirror(paths)
   mirror.setEnabled(owned.settings.enabled)
   const holder: Holder = {
@@ -638,6 +652,22 @@ export function acquireCacheKeep(
       Object.assign(owned.settings, settings)
       mirror.setEnabled(owned.settings.enabled)
     },
+    holdPrimary(sessionID, signal) {
+      if (!active() || signal?.aborted) return () => {}
+      const turns = primaryTurns.get(sessionID) ?? new Set<() => void>()
+      const release = () => {
+        signal?.removeEventListener('abort', release)
+        heldTurns.delete(release)
+        if (turns.delete(release) && turns.size === 0)
+          primaryTurns.delete(sessionID)
+      }
+      turns.add(release)
+      primaryTurns.set(sessionID, turns)
+      heldTurns.add(release)
+      signal?.addEventListener('abort', release, { once: true })
+      return release
+    },
+    endPrimary,
     beginPrimary: (sessionID, transport) => {
       if (!active()) return undefined
       // While the WebSocket builds a new baseline, do not warm the old body.
@@ -663,12 +693,14 @@ export function acquireCacheKeep(
     },
     capture,
     forget: (sessionID) => {
+      endPrimary(sessionID)
       primarySessions.delete(sessionID)
       owned.manager.remove(sessionID)
     },
     async release() {
       if (released) return
       released = true
+      for (const release of heldTurns) release()
       const index = owned.holders.indexOf(holder)
       if (index >= 0) owned.holders.splice(index, 1)
       // Holders an older bundle pushed do not keep this manager running.
