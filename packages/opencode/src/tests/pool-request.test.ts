@@ -12,7 +12,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
-import { quotaCodec } from '@cortexkit/common-auth/quota'
+import { decodeQuotaMap, quotaCodec } from '@cortexkit/common-auth/quota'
 import { openPoolStore } from '@cortexkit/common-auth/store'
 import { fallbackRefreshLockName } from '@cortexkit/openai-auth-core/internal'
 import type { Hooks, PluginInput } from '@opencode-ai/plugin'
@@ -89,7 +89,7 @@ let phaseClock:
 // Retain nested phases so a stuck request identifies its last wire or sidebar
 // operation, not just the outer fetch. Ordinary successful tests stay silent.
 function phaseIt(name: string, body: () => Promise<void>) {
-  return scope.it(name, async () => {
+  return it(name, async () => {
     const started = performance.now()
     const phases: Phase[] = []
     const clock = {
@@ -363,13 +363,16 @@ function quotaHeaders(usedPercent: number, resetInMs = 2 * HOUR) {
   }
 }
 
-function usageBody(usedPercent: number) {
+function usageBody(
+  usedPercent: number,
+  resetAt = Math.floor((Date.now() + 2 * HOUR) / 1000),
+) {
   return JSON.stringify({
     rate_limit: {
       primary_window: {
         used_percent: usedPercent,
         limit_window_seconds: 18_000,
-        reset_at: Math.floor((Date.now() + 2 * HOUR) / 1000),
+        reset_at: resetAt,
       },
     },
   })
@@ -1633,6 +1636,7 @@ describe('sticky-balanced on a migrated install', () => {
       { id: 'main', quota: healthy() },
       { id: 'fallback-1', quota: healthy() },
     ])
+    presetPin('s-move', 'main')
     let exhaustMain = false
     const wire = installWire({
       respond: (b) =>
@@ -1647,6 +1651,7 @@ describe('sticky-balanced on a migrated install', () => {
               },
             })
           : new Response('{}', { status: 200, headers: quotaHeaders(42) }),
+      usage: () => new Response('', { status: 503 }),
     })
     const fetchOverride = await loadFetch()
 
@@ -1827,12 +1832,16 @@ describe('sticky-balanced on a migrated install', () => {
       { id: 'main', quota: healthy() },
       { id: 'fallback-1', quota: healthy() },
     ])
+    // Load-time polls can change where a new session lands. Set the existing
+    // pin explicitly so the 429 is sent by the account the session uses.
+    presetPin('s-transient', 'main')
     let fail = false
     const wire = installWire({
       respond: (b) =>
         b === bearer('main') && fail
           ? new Response('{}', { status: 429, headers: quotaHeaders(50) })
           : new Response('{}', { status: 200, headers: quotaHeaders(42) }),
+      usage: () => new Response('', { status: 503 }),
     })
     const fetchOverride = await loadFetch()
 
@@ -1843,6 +1852,56 @@ describe('sticky-balanced on a migrated install', () => {
     expect(response.status).toBe(429)
     expect(wire.sends).toEqual([bearer('main'), bearer('main')])
     expect(pinOf(await sidebar(), 's-transient')).toBe('main')
+  })
+
+  it('keeps the pin and the 429 when the fallback quota poll finishes first', async () => {
+    const resetAt = Math.floor((Date.now() + 2 * HOUR) / 1000)
+    const quota = healthy()
+    // Both rows start with the same reset time. The usage API reports whole
+    // seconds, so the first poll to land gives its row a slightly higher weight.
+    for (const limit of quota.limits) limit.resetsAt = iso(resetAt * 1000 + 500)
+    seedPool('sticky-balanced', [
+      { id: 'main', quota },
+      { id: 'fallback-1', quota },
+    ])
+    presetPin('s-transient-poll', 'main')
+    const holdMainPoll = heldUsagePoll()
+    let fail = false
+    const wire = installWire({
+      usage: (b) =>
+        b === bearer('main')
+          ? holdMainPoll()
+          : new Response(usageBody(10, resetAt)),
+      respond: (b) =>
+        b === bearer('main') && fail
+          ? new Response('{}', { status: 429, headers: quotaHeaders(50) })
+          : new Response('{}', { status: 200, headers: quotaHeaders(42) }),
+    })
+    const fetchOverride = await loadFetch()
+
+    const polledResetAt = iso(resetAt * 1000)
+    await phase('fallback quota poll published', () =>
+      waitFor(() => {
+        const quota = decodeQuotaMap(
+          readConfig().commonAuthPool.rows['fallback-1']?.quota,
+        )
+        return quota?.limits.find(
+          (limit) =>
+            limit.kind === 'reading' && limit.resetsAt === polledResetAt,
+        )
+      }),
+    )
+    await fetchOverride(URL_RESPONSES, request('s-transient-poll'))
+    fail = true
+    const response = await fetchOverride(
+      URL_RESPONSES,
+      request('s-transient-poll'),
+    )
+
+    expect(response.status).toBe(429)
+    expect(response.headers.get('x-codex-primary-used-percent')).toBe('50')
+    expect(wire.sends).toEqual([bearer('main'), bearer('main')])
+    expect(pinOf(await sidebar(), 's-transient-poll')).toBe('main')
   })
 })
 
