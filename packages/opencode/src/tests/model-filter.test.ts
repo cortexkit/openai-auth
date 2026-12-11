@@ -35,6 +35,11 @@ function createMockPluginInput(): PluginInput {
 type MockModel = {
   id: string
   api: { id: string }
+  status: 'active' | 'deprecated'
+  capabilities: {
+    attachment: boolean
+    input: Record<string, boolean>
+  }
   options: { reasoningMode?: string }
   cost: ModelCost
   limit: { context: number; input: number; output: number }
@@ -62,6 +67,17 @@ function model(
   return {
     id,
     api: { id: apiId },
+    status: 'active',
+    capabilities: {
+      attachment: true,
+      input: {
+        text: true,
+        image: true,
+        audio: false,
+        video: false,
+        pdf: false,
+      },
+    },
     options,
     cost: { input: 5, output: 10, cache: { read: 1, write: 2 } },
     limit: { context: 1_050_000, input: 922_000, output: 128_000 },
@@ -127,9 +143,25 @@ async function surfacedModels() {
       'gpt-6.1': model('gpt-6.1', 'gpt-6.1'),
       'gpt-6.1-fast': model('gpt-6.1-fast', 'gpt-6.1'),
       'gpt-6.2-sol': model('gpt-6.2-sol', 'gpt-6.2-sol'),
-      'gpt-6.2-astra': model('gpt-6.2-astra', 'gpt-6.2-astra'),
+      'gpt-6.2-astra': {
+        ...model('gpt-6.2-astra', 'gpt-6.2-astra'),
+        variants: Object.fromEntries(
+          ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map((effort) => [
+            effort,
+            { reasoningEffort: effort },
+          ]),
+        ),
+      },
       'gpt-6.2': model('gpt-6.2', 'gpt-6.2'),
       'gpt-6.2-fast': model('gpt-6.2-fast', 'gpt-6.2'),
+      'gpt-6.3': model('gpt-6.3', 'gpt-6.3'),
+      'gpt-6.3-astra': {
+        ...model('gpt-6.3-astra', 'gpt-6.3-astra'),
+        variants: {
+          medium: { reasoningEffort: 'medium', reasoningSummary: 'detailed' },
+          persistent: { reasoningEffort: 'persistent' },
+        },
+      },
     },
   }
 
@@ -481,6 +513,41 @@ describe('provider.models filter', () => {
       context: 872_000,
       input: 744_000,
       output: 128_000,
+    })
+  })
+
+  it('offers GPT-6.3 Astra before GPT-6.2 Astra, with audio and without persistent effort', async () => {
+    const models = await surfacedModels()
+    const ids = Object.keys(models)
+    expect(ids.indexOf('gpt-6.3-astra')).toBeLessThan(
+      ids.indexOf('gpt-6.2-astra'),
+    )
+    expect(models['gpt-6.3']).toBeUndefined()
+    expect(models['gpt-6.2-astra']?.status).toBe('active')
+    expect(models['gpt-6.2-astra']?.capabilities.input.audio).toBe(false)
+    expect(models['gpt-6.3-astra']?.limit).toEqual({
+      context: 872_000,
+      input: 744_000,
+      output: 128_000,
+    })
+    expect(models['gpt-6.3-astra']?.capabilities.input).toEqual({
+      text: true,
+      image: true,
+      audio: true,
+      video: false,
+      pdf: false,
+    })
+    expect(Object.keys(models['gpt-6.3-astra']?.variants ?? {})).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'ultra',
+    ])
+    expect(models['gpt-6.3-astra']?.variants?.medium).toEqual({
+      reasoningEffort: 'medium',
+      reasoningSummary: 'detailed',
     })
   })
 

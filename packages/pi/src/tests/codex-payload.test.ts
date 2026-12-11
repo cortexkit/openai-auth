@@ -397,7 +397,7 @@ function sseResponse(turn: number, events: unknown[] = responseEvents(turn)) {
 }
 
 const fixtureUserAgent =
-  'codex_exec/0.166.0 (<platform>) unknown (codex_exec; 0.166.0)'
+  'codex_exec/0.177.1 (<platform>) unknown (codex_exec; 0.177.1)'
 
 function normalizeUserAgent(
   headers: Headers,
@@ -427,7 +427,7 @@ const clientAndAccountHeaders = {
   authorization: `Bearer ${apiKey}`,
   'chatgpt-account-id': 'payload-test-account',
   originator: 'codex_exec',
-  version: '0.166.0',
+  version: '0.177.1',
   'user-agent': fixtureUserAgent,
   'x-codex-beta-features': 'terminal_resize_reflow',
 }

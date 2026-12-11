@@ -1135,6 +1135,8 @@ describe('OpenCode 2 entry: models', () => {
       model('gpt-6.2-sol'),
       model('gpt-6.2-astra'),
       model('gpt-6.2'),
+      model('gpt-6.3'),
+      model('gpt-6.3-astra'),
       model('gpt-6'),
       model('gpt-4.1'),
       model('gpt-5.4-mini'),
@@ -1160,6 +1162,8 @@ describe('OpenCode 2 entry: models', () => {
       'gpt-6.2-sol': 500_000,
       'gpt-6.2-astra': 872_000,
       'gpt-6.2': 'off',
+      'gpt-6.3': 'off',
+      'gpt-6.3-astra': 872_000,
       'gpt-6': 'off',
       'gpt-4.1': 'off',
       'gpt-5.4-mini': 1_000_000,
@@ -1171,6 +1175,8 @@ describe('OpenCode 2 entry: models', () => {
       'gpt-6-astra',
       'gpt-6-sol',
       'gpt-6-luna',
+      'gpt-6.2-astra',
+      'gpt-6.3-astra',
     ]) {
       expect(models.find((entry) => entry.id === id)?.limit).toEqual({
         context: 872_000,
@@ -1185,6 +1191,40 @@ describe('OpenCode 2 entry: models', () => {
         output: 128_000,
       })
     }
+  })
+
+  it('deprecates GPT-6.2 Astra without disabling it and gives GPT-6.3 Astra audio', async () => {
+    const { host } = await startPool('main-first', [{ id: 'main' }])
+    const model = (id: string, variants: string[]): FakeModel => ({
+      id,
+      providerID: 'openai',
+      enabled: true,
+      status: 'active',
+      capabilities: { input: ['text', 'image'] },
+      limit: { context: 272_000, output: 128_000 },
+      variants: variants.map((id) => ({ id })),
+    })
+    const supported = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+    const [old, replacement, sol] = host.transformModels([
+      model('gpt-6.2-astra', supported),
+      model('gpt-6.3-astra', ['medium', 'persistent']),
+      model('gpt-6.2-sol', ['medium']),
+    ])
+    expect(old).toMatchObject({
+      status: 'deprecated',
+      enabled: true,
+      capabilities: { input: ['text', 'image'] },
+    })
+    expect(replacement).toMatchObject({
+      status: 'active',
+      enabled: true,
+      capabilities: { input: ['text', 'image', 'audio'] },
+      variants: supported.map((id) => ({ id })),
+    })
+    expect(sol).toMatchObject({
+      status: 'active',
+      capabilities: { input: ['text', 'image'] },
+    })
   })
 
   it('registers the rules as a model transform for provider openai only', async () => {

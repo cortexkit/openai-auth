@@ -50,6 +50,8 @@ export type FakeModel = {
   modelID?: string
   providerID: string
   enabled: boolean
+  status?: 'alpha' | 'beta' | 'deprecated' | 'active'
+  capabilities?: { input: string[] }
   limit: { context: number; input?: number; output: number }
   variants?: Array<{ id: string; [key: string]: unknown }>
 }

@@ -43,12 +43,26 @@ type CodexModel = Model<'openai-codex-responses'>
 // independently of maxTokens. Advertise a window that preserves Codex's input limit.
 const PI_DEFAULT_COMPACTION_RESERVE = 16_384
 
+// Published Astra prices per million tokens, including the long-context tier.
+const ASTRA_COST: CodexModel['cost'] = {
+  input: 8,
+  output: 40,
+  cacheRead: 0.4,
+  cacheWrite: 10,
+  tiers: [
+    {
+      inputTokensAbove: 272_000,
+      input: 16,
+      output: 60,
+      cacheRead: 0.8,
+      cacheWrite: 20,
+    },
+  ],
+}
+
 /**
  * Codex models a ChatGPT login can use that a Pi release may not list yet, each
- * built from the Pi entry of its nearest predecessor (`from`). The Codex
- * backend serves both 6.2 models from client 0.166.0 (measured 2026-11-18);
- * pi-ai's Codex stream sends no client version header, which the backend
- * accepts for them. Costs are OpenAI's list prices (models.dev).
+ * built from its nearest predecessor (`from`). Costs are OpenAI's list prices.
  */
 const ADDED_CODEX_MODELS: ReadonlyArray<{
   id: string
@@ -80,21 +94,13 @@ const ADDED_CODEX_MODELS: ReadonlyArray<{
     id: 'gpt-6.2-astra',
     name: 'GPT-6.2 Astra',
     from: 'gpt-6-astra',
-    cost: {
-      input: 8,
-      output: 40,
-      cacheRead: 0.4,
-      cacheWrite: 10,
-      tiers: [
-        {
-          inputTokensAbove: 272_000,
-          input: 16,
-          output: 60,
-          cacheRead: 0.8,
-          cacheWrite: 20,
-        },
-      ],
-    },
+    cost: ASTRA_COST,
+  },
+  {
+    id: 'gpt-6.3-astra',
+    name: 'GPT-6.3-Astra',
+    from: 'gpt-6.2-astra',
+    cost: ASTRA_COST,
   },
 ]
 
@@ -111,7 +117,7 @@ export function openAICodexModels(
   const models = [...builtin]
   for (const added of ADDED_CODEX_MODELS) {
     if (models.some((model) => model.id === added.id)) continue
-    const template = builtin.find((model) => model.id === added.from)
+    const template = models.find((model) => model.id === added.from)
     if (!template) continue
     models.push({
       ...template,
@@ -119,6 +125,14 @@ export function openAICodexModels(
       name: added.name,
       cost: structuredClone(added.cost),
     })
+  }
+  // Pi has no deprecation status. Keep GPT-6.2 Astra available for existing
+  // sessions, with its replacement first in the provider's registration.
+  const previous = models.findIndex(({ id }) => id === 'gpt-6.2-astra')
+  const replacement = models.findIndex(({ id }) => id === 'gpt-6.3-astra')
+  if (previous >= 0 && replacement > previous) {
+    const old = models.splice(previous, 1)
+    models.splice(replacement, 0, ...old)
   }
   return models
     .filter(({ id }) => codexOAuthModelListed(id))

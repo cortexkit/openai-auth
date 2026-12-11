@@ -10,6 +10,8 @@ test('mid-conversation effort applies only to GPT major versions 6 and later', (
     'gpt-6.1-sol': true,
     'gpt-6.1-terra': true,
     'gpt-6.2-sol': true,
+    'gpt-6.2-astra': true,
+    'gpt-6.3-astra': true,
     'gpt-7': true,
     'gpt-7.1-sol': true,
     'gpt-10-sol': true,

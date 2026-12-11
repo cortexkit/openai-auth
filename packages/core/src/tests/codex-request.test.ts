@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { supportsResponsesLite } from '../codex-lite'
 import {
   type CodexSessionMetadata,
   prepareCodexRequest,
@@ -6,6 +7,11 @@ import {
   stampCodexSession,
   updateHttpTurnMetadata,
 } from '../codex-request'
+
+test('GPT-6.3 Astra supports Responses Lite alongside GPT-6.2 Astra', () => {
+  expect(supportsResponsesLite('gpt-6.3-astra')).toBe(true)
+  expect(supportsResponsesLite('gpt-6.2-astra')).toBe(true)
+})
 
 function httpSession() {
   const metadata: CodexSessionMetadata = {
@@ -210,8 +216,8 @@ test('a sessionless HTTP helper shapes replayed calls, tools and instructions wi
     'content-type': 'application/json',
     originator: 'codex_exec',
     'user-agent':
-      'codex_exec/0.166.0 (Debian 12.0.0; aarch64) unknown (codex_exec; 0.166.0)',
-    version: '0.166.0',
+      'codex_exec/0.177.1 (Debian 12.0.0; aarch64) unknown (codex_exec; 0.177.1)',
+    version: '0.177.1',
     'x-codex-beta-features': 'terminal_resize_reflow',
   })
 })
@@ -333,8 +339,8 @@ test('a chained WebSocket frame gets neither instructions nor a Lite rewrite', (
     'chatgpt-account-id': 'selected-account',
     originator: 'codex_exec',
     'user-agent':
-      'codex_exec/0.166.0 (Debian 12.0.0; aarch64) unknown (codex_exec; 0.166.0)',
-    version: '0.166.0',
+      'codex_exec/0.177.1 (Debian 12.0.0; aarch64) unknown (codex_exec; 0.177.1)',
+    version: '0.177.1',
     'x-codex-beta-features': 'terminal_resize_reflow',
   })
 })

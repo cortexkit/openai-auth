@@ -249,6 +249,10 @@ describe('Pi OpenAI auth extension', () => {
     expect(ids).toContain('gpt-6-astra')
     expect(ids).toContain('gpt-6.2-sol')
     expect(ids).toContain('gpt-6.2-astra')
+    expect(ids).toContain('gpt-6.3-astra')
+    expect(ids?.indexOf('gpt-6.3-astra')).toBeLessThan(
+      ids?.indexOf('gpt-6.2-astra') ?? -1,
+    )
   })
 
   it('registers Codex OAuth model limits without duplicating a listed model', async () => {
@@ -281,6 +285,7 @@ describe('Pi OpenAI auth extension', () => {
       base('gpt-6', 272_000),
       base('gpt-6.1', 272_000),
       base('gpt-6.2', 272_000),
+      base('gpt-6.3', 272_000),
       base('gpt-5.4-mini', 272_000),
     ])
     expect(
@@ -302,11 +307,16 @@ describe('Pi OpenAI auth extension', () => {
       'gpt-6.1-terra': [388_384, 128_000],
       'gpt-6.2-sol': [388_384, 128_000],
       'gpt-6.2-astra': [760_384, 128_000],
+      'gpt-6.3-astra': [760_384, 128_000],
       'gpt-5.4-mini': [272_000, 32_768],
     })
     const sol = models.find((model) => model.id === 'gpt-6.2-sol')
     expect(sol?.thinkingLevelMap).toEqual({ xhigh: 'xhigh', max: 'max' })
     expect(sol?.cost.input).toBe(2)
+    const astra = models.find(({ id }) => id === 'gpt-6.3-astra')
+    expect(astra?.name).toBe('GPT-6.3-Astra')
+    expect(astra?.thinkingLevelMap).toEqual({ xhigh: 'xhigh', max: 'max' })
+    expect(astra?.cost.input).toBe(8)
     // An SDK entry retains its metadata but still receives the OAuth limits.
     const listed = openAICodexModels([
       base('gpt-6.1-sol', 500_000),
@@ -318,21 +328,34 @@ describe('Pi OpenAI auth extension', () => {
     )
   })
 
-  it('compacts at the OpenCode input limit under default Pi settings', async () => {
-    const { openAICodexModels } = await import('../index.ts')
-    const astra = openAICodexModels().find(
-      (model) => model.id === 'gpt-6.2-astra',
-    )!
-    expect(
-      shouldCompact(700_000, astra.contextWindow, DEFAULT_COMPACTION_SETTINGS),
-    ).toBe(false)
-    expect(
-      shouldCompact(744_000, astra.contextWindow, DEFAULT_COMPACTION_SETTINGS),
-    ).toBe(false)
-    expect(
-      shouldCompact(744_001, astra.contextWindow, DEFAULT_COMPACTION_SETTINGS),
-    ).toBe(true)
-  })
+  it.each(['gpt-6.2-astra', 'gpt-6.3-astra'])(
+    'compacts %s at the OpenCode input limit under default Pi settings',
+    async (id) => {
+      const { openAICodexModels } = await import('../index.ts')
+      const astra = openAICodexModels().find((model) => model.id === id)!
+      expect(
+        shouldCompact(
+          700_000,
+          astra.contextWindow,
+          DEFAULT_COMPACTION_SETTINGS,
+        ),
+      ).toBe(false)
+      expect(
+        shouldCompact(
+          744_000,
+          astra.contextWindow,
+          DEFAULT_COMPACTION_SETTINGS,
+        ),
+      ).toBe(false)
+      expect(
+        shouldCompact(
+          744_001,
+          astra.contextWindow,
+          DEFAULT_COMPACTION_SETTINGS,
+        ),
+      ).toBe(true)
+    },
+  )
 
   it('registers exactly the one /openai command', async () => {
     const commandNames: string[] = []

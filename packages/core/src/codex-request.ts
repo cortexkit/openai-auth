@@ -13,6 +13,10 @@ import { isRecord } from './util/record'
 import { uuidV7 } from './util/uuid-v7'
 
 const CODEX_BETA_FEATURES = 'terminal_resize_reflow'
+// 0.177.1 is the first published Codex client that can request gpt-6.3-astra
+// with a ChatGPT account. The model catalog first shows it at 0.178.0, but
+// its advertised minimum of 0.166.0 is not sufficient: 0.177.0 still returns
+// model_not_found.
 // gpt-6.2-sol and gpt-6.2-astra require Codex client >= 0.166.0: a request
 // answers 400 ("not supported when using Codex with a ChatGPT account") at
 // 0.165.0 and completes at 0.166.0, measured 2026-11-18. Older models need
@@ -24,7 +28,7 @@ const CODEX_BETA_FEATURES = 'terminal_resize_reflow'
 // gpt-5.5, gpt-5.4, gpt-5.4-mini and gpt-5.3-codex-spark answer 400 at every
 // version ("not supported when using Codex with a ChatGPT account") - a
 // backend retirement, not something this version causes.
-export const CODEX_VERSION = '0.166.0'
+export const CODEX_VERSION = '0.177.1'
 export const CODEX_USER_AGENT = `codex_exec/${CODEX_VERSION} (Debian 12.0.0; aarch64) unknown (codex_exec; ${CODEX_VERSION})`
 export const CODEX_CLIENT_HEADERS: Readonly<Record<string, string>> = {
   version: CODEX_VERSION,

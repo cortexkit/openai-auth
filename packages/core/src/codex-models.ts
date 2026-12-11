@@ -26,6 +26,7 @@ export const DISALLOWED_MODELS = new Set([
   'gpt-6',
   'gpt-6.1',
   'gpt-6.2',
+  'gpt-6.3',
 ])
 
 /**
@@ -69,15 +70,15 @@ export function codexOAuthModelLimit(
   // override pointed at a relay or differently billed surface may still charge;
   // the operator must re-check its pricing rather than assume the exemption.
   //
-  // gpt-6.2-astra follows gpt-6-astra. The Codex catalog (read 2026-11-18,
-  // client 0.166.0) reports the same shape for both, context_window 272000
-  // and max_context_window 872000, so it gets the same full window.
+  // The Codex catalog reports the same window for all three Astra models:
+  // 272k by default and 872k at maximum, so they get the same full window.
   if (
     modelId.includes('gpt-5.6') ||
     modelId.includes('gpt-6-astra') ||
     modelId.includes('gpt-6-sol') ||
     modelId.includes('gpt-6-luna') ||
-    modelId.includes('gpt-6.2-astra')
+    modelId.includes('gpt-6.2-astra') ||
+    modelId.includes('gpt-6.3-astra')
   )
     return { context: 872_000, input: 744_000, output: 128_000 }
   // gpt-6.1-sol gets Codex's own 500k default context (raised from 272k
@@ -98,9 +99,16 @@ export function codexOAuthModelLimit(
   return undefined
 }
 
-/** Terra supports Sol's reasoning variants before every host catalog knows it. */
+/** Fill missing reasoning variants from a model with the same effort levels. */
 export function codexOAuthModelVariantSource(
   modelId: string,
 ): string | undefined {
-  return modelId === 'gpt-6.1-terra' ? 'gpt-6.1-sol' : undefined
+  if (modelId === 'gpt-6.1-terra') return 'gpt-6.1-sol'
+  if (modelId === 'gpt-6.3-astra') return 'gpt-6.2-astra'
+  return undefined
+}
+
+/** Persistent needs a separate wire encoding that the plugin doesn't implement. */
+export function codexOAuthModelVariantListed(apiId: string, variantID: string) {
+  return apiId !== 'gpt-6.3-astra' || variantID !== 'persistent'
 }

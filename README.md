@@ -31,6 +31,10 @@ Then start OpenCode and run `/openai`.
 
 On OpenCode 2, run `opencode auth login openai` and choose **ChatGPT (openai-auth pool, browser)** or **(headless)**. If you only use the vault, follow the [vault login steps](docs/opencode-2.md#vault-only-hosts) instead. Sign in again after upgrading from OpenCode 1: OpenCode 2.3 and later import OpenCode 1's sign-in, which the plugin can't use. See [Signing in](docs/opencode-2.md#signing-in).
 
+## Codex models
+
+Use **GPT-6.3 Astra** (`gpt-6.3-astra`) for new Astra sessions. **GPT-6.2 Astra** is deprecated but still works with existing sessions and configs: OpenCode 2 marks it deprecated, while OpenCode 1 and Pi keep it active. **GPT-6.2 Sol** is unchanged.
+
 ## Shared limit policy
 
 In `/openai`, **Routing → Longest wait on the same account** offers **Don't wait**, **15 minutes** (the default), and **Until the cache expires**. A wait needs a confirmed reset and usable cache evidence; an unknown reset does not justify holding the account. The killswitch and credential checks still apply, and the killswitch can prevent a same-account wait.

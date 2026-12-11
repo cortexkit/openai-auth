@@ -3532,11 +3532,9 @@ describe('integration: active fallback routing', () => {
     )
   })
 
-  test.each(['gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol'])(
+  test.each(['gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.3-astra'])(
     '%s carries a mid-session effort change as a configuration_update',
     async (model) => {
-      // Both were measured changing effort through the item, not merely
-      // accepting it, so they get the same prefix-preserving treatment as astra.
       const sent = await captureEffortChange(model, ['low', 'xhigh'])
       expect((sent[1]?.reasoning as Record<string, unknown>)?.effort).toBe(
         'low',
@@ -3550,15 +3548,15 @@ describe('integration: active fallback routing', () => {
   )
 
   test("the spoofed Codex version meets every surfaced model's minimum", async () => {
-    // The backend decides which models exist from this header. Below a model's
-    // minimum it omits the model from its catalog and answers 400 to a request,
-    // so lowering the version silently removes working models. Minimums are the
-    // catalog's own `minimal_client_version`, read 2026-09-25, except
+    // Below a model's request minimum, the backend answers 400. These
+    // minimums come from `minimal_client_version` (read 2026-09-25), except
     // gpt-6.1-sol, whose catalog field says 0.153.0 while the catalog only
     // lists it, and a request only completes, from 0.159.0 (measured 2026-09-29).
     // gpt-6.2-sol and gpt-6.2-astra answer 400 at 0.165.0 and complete at
-    // 0.166.0 (measured 2026-11-18).
+    // 0.166.0 (measured 2026-11-18). GPT-6.3 Astra completes at 0.177.1
+    // even though the catalog doesn't list it until 0.178.0.
     const minimums: Record<string, string> = {
+      'gpt-6.3-astra': '0.177.1',
       'gpt-6.2-sol': '0.166.0',
       'gpt-6.2-astra': '0.166.0',
       'gpt-6.1-sol': '0.159.0',

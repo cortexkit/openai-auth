@@ -25,6 +25,7 @@ import {
   cacheKeepSettings,
   codexOAuthModelLimit,
   codexOAuthModelListed,
+  codexOAuthModelVariantListed,
   codexOAuthModelVariantSource,
   codexRefreshFn,
   createCacheKeepManager,
@@ -974,8 +975,17 @@ export async function CodexAuthPlugin(
           )
         }
 
+        const models = Object.entries(provider.models)
+        // OpenCode 1 removes models marked deprecated, including from saved
+        // sessions. Keep the old Astra resolvable, after its replacement.
+        const previous = models.findIndex(([id]) => id === 'gpt-6.2-astra')
+        const replacement = models.findIndex(([id]) => id === 'gpt-6.3-astra')
+        if (previous >= 0 && replacement > previous) {
+          const old = models.splice(previous, 1)
+          models.splice(replacement, 0, ...old)
+        }
         return Object.fromEntries(
-          Object.entries(provider.models)
+          models
             .filter(
               ([, model]) =>
                 model.options.reasoningMode !== 'pro' &&
@@ -986,13 +996,36 @@ export async function CodexAuthPlugin(
               const source = sourceID
                 ? provider.models[sourceID]?.variants
                 : undefined
+              const variants = source
+                ? { ...source, ...model.variants }
+                : model.variants
               return [
                 modelID,
                 {
                   ...model,
-                  // Preserve Terra's own definitions, including configured overrides.
-                  ...(source
-                    ? { variants: { ...source, ...model.variants } }
+                  ...(model.api.id === 'gpt-6.3-astra'
+                    ? {
+                        capabilities: {
+                          ...model.capabilities,
+                          attachment: true,
+                          input: {
+                            text: true,
+                            image: true,
+                            audio: true,
+                            video: false,
+                            pdf: false,
+                          },
+                        },
+                      }
+                    : {}),
+                  ...(variants
+                    ? {
+                        variants: Object.fromEntries(
+                          Object.entries(variants).filter(([id]) =>
+                            codexOAuthModelVariantListed(model.api.id, id),
+                          ),
+                        ),
+                      }
                     : {}),
                   cost: zeroCosts
                     ? { input: 0, output: 0, cache: { read: 0, write: 0 } }

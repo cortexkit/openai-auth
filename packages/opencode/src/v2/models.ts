@@ -1,11 +1,11 @@
 // The OpenAI models a ChatGPT login is offered on OpenCode 2, and their
 // context windows: the same allow and deny lists and caps the OpenCode 1
-// models hook imports from core, applied through OpenCode 2's model transform. Terra also
-// inherits the host's Sol variants, retaining Terra's own definitions by id.
+// models hook imports from core, applied through OpenCode 2's model transform.
 
 import {
   codexOAuthModelLimit,
   codexOAuthModelListed,
+  codexOAuthModelVariantListed,
   codexOAuthModelVariantSource,
 } from '@cortexkit/openai-auth-core/internal'
 import type { Plugin } from '@opencode/plugin'
@@ -17,6 +17,8 @@ export interface EditableModel {
   id: string
   modelID?: string
   enabled: boolean
+  status?: 'alpha' | 'beta' | 'deprecated' | 'active'
+  capabilities?: { input: string[] }
   limit: { context: number; input?: number; output: number }
   variants?: Array<{ id: string; [key: string]: unknown }>
 }
@@ -32,22 +34,30 @@ export function applyCodexModelRules(
   model: EditableModel,
   inheritedVariants?: EditableModel['variants'],
 ): void {
-  if (!codexOAuthModelListed(model.modelID ?? model.id)) {
+  const apiID = model.modelID ?? model.id
+  if (!codexOAuthModelListed(apiID)) {
     model.enabled = false
     return
   }
+  if (apiID === 'gpt-6.2-astra') model.status = 'deprecated'
   const limit = codexOAuthModelLimit(model.id)
   if (limit) model.limit = { ...limit }
-  if (inheritedVariants) {
-    model.variants = [
-      ...new Map(
-        [...inheritedVariants, ...(model.variants ?? [])].map((variant) => [
-          variant.id,
-          variant,
-        ]),
-      ).values(),
-    ]
-  }
+  if (apiID === 'gpt-6.3-astra' && model.capabilities)
+    model.capabilities.input = ['text', 'image', 'audio']
+  const variants = inheritedVariants
+    ? [
+        ...new Map(
+          [...inheritedVariants, ...(model.variants ?? [])].map((variant) => [
+            variant.id,
+            variant,
+          ]),
+        ).values(),
+      ]
+    : model.variants
+  if (variants)
+    model.variants = variants.filter(({ id }) =>
+      codexOAuthModelVariantListed(apiID, id),
+    )
 }
 
 export function registerCodexModelRules(ctx: {
