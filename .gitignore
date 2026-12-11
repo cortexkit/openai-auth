@@ -14,7 +14,6 @@ packages/opencode/src/tui-compiled/
 .alfonso/
 .cortexkit/*
 !.cortexkit/release-notes/
-!.cortexkit/skills/
 !.cortexkit/rules/
 !.cortexkit/WORKER.md
 HANDOVER.md
