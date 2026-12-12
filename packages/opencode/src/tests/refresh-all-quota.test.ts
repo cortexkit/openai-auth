@@ -29,6 +29,14 @@ function makeQuotaSnapshot(usedPercent: number): OAuthQuotaSnapshot {
   return { primary: window }
 }
 
+function makeHealthyAccountQuota(checkedAt: number): OAuthQuotaSnapshot {
+  const usage = { usedPercent: 30, remainingPercent: 70, checkedAt }
+  return {
+    primary: { ...usage, windowMinutes: 300 },
+    secondary: { ...usage, windowMinutes: 10_080 },
+  }
+}
+
 function sidebarSnapshot(checkedAt: unknown) {
   return {
     main: {
@@ -69,9 +77,11 @@ interface MakeDepsOptions extends Partial<RefreshAllQuotaDeps> {
 }
 
 function makeDeps(opts: MakeDepsOptions = {}): RefreshAllQuotaDeps {
+  const now = opts.now ?? (() => Date.now())
   const qm = new QuotaManager({
     configPath: getAccountStoragePath(),
     storage: { version: 1 as const, accounts: [] },
+    now,
   })
 
   const defaultAccounts: FallbackAccount[] = [
@@ -132,7 +142,7 @@ function makeDeps(opts: MakeDepsOptions = {}): RefreshAllQuotaDeps {
       },
     },
     fetchImpl: fetch,
-    now: () => Date.now(),
+    now,
     paths: {
       configPath: '/tmp/test-config.json',
       statePath: '/tmp/test-config.state.json',
@@ -170,17 +180,22 @@ describe('refreshAllQuota', () => {
   })
 
   test('accountKey main refreshes only main and clears only its healthy rate-limit mark', async () => {
-    const deps = makeDeps()
+    let now = Date.now()
+    const deps = makeDeps({
+      now: () => now,
+      whamFn: mock(async () => makeHealthyAccountQuota(now)),
+    })
     const setMain = mock(deps.quotaManager.setMain.bind(deps.quotaManager))
     const setFallback = mock(
       deps.quotaManager.setFallback.bind(deps.quotaManager),
     )
     deps.quotaManager.setMain = setMain
     deps.quotaManager.setFallback = setFallback
-    const future = Date.now() + 60_000
+    const future = now + 60_000
     deps.quotaManager.markRateLimited('main', future)
     deps.quotaManager.markRateLimited('fb-1', future)
 
+    now += 1
     const results = await refreshAllQuota(deps, { accountKey: 'main' })
 
     expect(results).toEqual([{ account: 'main', ok: true }])
@@ -203,7 +218,10 @@ describe('refreshAllQuota', () => {
   })
 
   test('accountKey fallback-a refreshes only that OAuth fallback and clears only its healthy rate-limit mark', async () => {
+    let now = Date.now()
     const deps = makeDeps({
+      now: () => now,
+      whamFn: mock(async () => makeHealthyAccountQuota(now)),
       accounts: [
         {
           id: 'fallback-a',
@@ -231,10 +249,11 @@ describe('refreshAllQuota', () => {
     )
     deps.quotaManager.setMain = setMain
     deps.quotaManager.setFallback = setFallback
-    const future = Date.now() + 60_000
+    const future = now + 60_000
     deps.quotaManager.markRateLimited('fallback-a', future)
     deps.quotaManager.markRateLimited('fallback-b', future)
 
+    now += 1
     const results = await refreshAllQuota(deps, { accountKey: 'fallback-a' })
 
     expect(results).toEqual([{ account: 'fallback-a', ok: true }])

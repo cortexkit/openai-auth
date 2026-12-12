@@ -30,6 +30,7 @@ async function httpLimit(
   options: {
     primaryReset?: number
     secondaryReset?: number
+    expectedWindow?: string
     retry?: boolean
     cache?: boolean
     markScope?: boolean
@@ -221,7 +222,7 @@ async function httpLimit(
     expect(commands[0]).toMatchObject({
       type: 'mark',
       binding,
-      window: 'account',
+      window: options.expectedWindow ?? 'account',
       cause: 'rate-limit',
     })
     const retry = {
@@ -396,7 +397,11 @@ describe('OC2 limit-policy conformance', () => {
       const { command } = await httpLimit(
         { error: { type: 'primary' } },
         { 'retry-after': header },
-        { primaryReset: NOW, secondaryReset: NOW + 7_200_000 },
+        {
+          primaryReset: NOW,
+          secondaryReset: NOW + 7_200_000,
+          expectedWindow: 'quota:300',
+        },
       )
       expect(command).toMatchObject({ until: 1_800_000_060_000 })
     })
