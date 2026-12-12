@@ -15,6 +15,7 @@ import {
 } from '@cortexkit/common-auth/limits'
 import { createVaultLimitsAdapter } from '@cortexkit/common-auth/limits/vault'
 import type { PoolStore } from '@cortexkit/common-auth/store'
+import type { OAuthQuotaSnapshot } from './accounts'
 import {
   limitAccountId,
   limitsBindingProjection,
@@ -27,6 +28,7 @@ import {
   type RecoveryEvidence,
   type RecoveryRead,
 } from './limit-recovery'
+import { isRateLimitWindowKey, quotaRecoveryAt } from './limit-windows'
 
 const ACQUIRE_MS = 5_000
 const RETRY_MS = 1_000
@@ -327,6 +329,63 @@ class NamespaceLease {
     } else if (command.type === 'mark') this.dropped()
   }
 
+  queueQuotaClears(
+    bindings: readonly IdentityBinding[],
+    reading: (id: string) => OAuthQuotaSnapshot | undefined,
+  ): boolean {
+    const snapshot = this.snapshot()
+    if (!snapshot?.marks.length) return false
+    const now = this.clock.now()
+    const byAccount = new Map(
+      bindings.map((binding) => [limitAccountId(binding.account), binding]),
+    )
+    let queued = false
+    for (const { key, entries } of snapshot.marks) {
+      if (key.scope.kind !== 'pool' || !isRateLimitWindowKey(key.window))
+        continue
+      const account = limitAccountId(key.account)
+      const binding = byAccount.get(account)
+      if (!binding || entries.some((entry) => entry.cause !== 'rate-limit'))
+        continue
+      const checkedAt = quotaRecoveryAt(
+        reading(binding.account.accountId),
+        key.window,
+        now,
+      )
+      if (checkedAt === undefined) continue
+      const evidenceAt = Math.max(...entries.map((entry) => entry.evidenceAt))
+      if (!(evidenceAt < checkedAt)) continue
+      queued = true
+      if (
+        [...this.controls.values()].some(
+          (control) =>
+            control.type === 'clear' &&
+            control.cause === 'rate-limit' &&
+            control.evidenceAt === evidenceAt &&
+            limitAccountId(control.binding.account) === account &&
+            control.keys.some(
+              (target) =>
+                target.scope.kind === 'pool' && target.window === key.window,
+            ),
+        )
+      )
+        continue
+      this.enqueue({
+        type: 'clear',
+        producerId: this.producerId,
+        operationId: randomUUID(),
+        binding,
+        baseRevision: snapshot.revision,
+        keys: [{ scope: key.scope, window: key.window }],
+        cause: 'rate-limit',
+        // Fence the evidence we verified, not the reading time. The merge
+        // accepts equality, so an equal-time refusal must be beyond the fence.
+        evidenceAt,
+      })
+    }
+    return queued
+  }
+
   dropSignal(): void {
     this.dropped()
   }
@@ -368,7 +427,7 @@ class NamespaceLease {
       operationId: randomUUID(),
       binding: probe.binding,
       baseRevision: probe.baseRevision,
-      keys: [{ scope: { kind: 'pool' }, window: 'account' }],
+      keys: [{ scope: { kind: 'pool' }, window: probe.evidence.window }],
       cause: 'rate-limit',
       evidenceAt: probe.evidence.evidenceAt,
     })
@@ -431,6 +490,18 @@ export class OpenAiLimitsRequest {
 
   snapshot(): LimitsNamespace | undefined {
     return this.lease.snapshot()
+  }
+
+  async reconcileQuota(
+    bindings: readonly IdentityBinding[],
+    reading: (id: string) => OAuthQuotaSnapshot | undefined,
+  ): Promise<void> {
+    if (!this.lease.queueQuotaClears(bindings, reading)) return
+    const registry = this.lease.current()
+    if (!registry) return
+    const deadline =
+      this.projectionDeadline ?? this.lease.clock.now() + ACQUIRE_MS
+    await this.lease.bounded(registry.flush(), deadline)
   }
 
   async reloadForBindings(

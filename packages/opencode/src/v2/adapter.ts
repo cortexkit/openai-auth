@@ -95,6 +95,7 @@ import {
   hasVaultRoutingAccessor,
   isCompleteQuotaHeaderFrame,
   isKillswitchEnabled,
+  isRateLimitWindowKey,
   killswitchPassesPolicy,
   type LimitsProbe,
   logInputTransformations,
@@ -1829,7 +1830,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 ?.snapshot()
                 ?.marks.filter(
                   (mark) =>
-                    mark.key.window === 'account' &&
+                    isRateLimitWindowKey(mark.key.window) &&
                     mark.key.scope.kind === 'pool' &&
                     sameAccount(mark.key.account, candidate.account),
                 )

@@ -64,6 +64,7 @@ export {
   type OpenAiLimitsOwner,
   type OpenAiLimitsRequest,
 } from './limit-registry'
+export { isRateLimitWindowKey } from './limit-windows'
 export * from './logger'
 export * from './oauth'
 export * from './paths'

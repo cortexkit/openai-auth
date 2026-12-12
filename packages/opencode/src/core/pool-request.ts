@@ -59,6 +59,7 @@ import {
   getFallbackStatuses,
   getKillswitchThresholdsForAccount,
   isKillswitchEnabled,
+  isRateLimitWindowKey,
   isShieldedMainRow,
   isTombstoned,
   killswitchPassesPolicy,
@@ -642,7 +643,7 @@ function terminalResponse(
           ?.snapshot()
           ?.marks.filter(
             (mark) =>
-              mark.key.window === 'account' &&
+              isRateLimitWindowKey(mark.key.window) &&
               mark.key.scope.kind === 'pool' &&
               sameAccount(mark.key.account, account),
           )

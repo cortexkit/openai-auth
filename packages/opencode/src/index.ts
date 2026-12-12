@@ -35,6 +35,7 @@ import {
   type FallbackAccount,
   FallbackAccountManager,
   formatRefreshBackoffMessage,
+  freshQuotaEvidence,
   getCacheKeepWindow,
   getKillswitchThresholdsForAccount,
   hashRefreshToken,
@@ -2188,23 +2189,26 @@ export async function CodexAuthPlugin(
                   return
                 }
                 const quota = rateLimitQuota(accountKey)
+                const now = Date.now()
                 const resetAt = resolveMidStreamRateLimitResetAt(
                   quota,
                   window,
-                  Date.now(),
+                  now,
                   DEFAULT_MID_STREAM_RATE_LIMIT_RESET_MS,
                   explicitResetAt,
                 )
                 // A slot does not identify the length: Codex can put a lone
                 // weekly window in primary.
-                const causeWindowMinutes =
+                const named =
                   window === 'primary' || window === 'secondary'
-                    ? quota?.[window]?.windowMinutes
+                    ? quota?.[window]
                     : undefined
                 quotaManager.markRateLimited(
                   accountKey,
                   resetAt,
-                  causeWindowMinutes,
+                  named && freshQuotaEvidence(named.checkedAt, now)
+                    ? named.windowMinutes
+                    : undefined,
                 )
                 logQ.debug('mid-stream rate limit mark', {
                   pid: process.pid,

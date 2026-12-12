@@ -5,6 +5,7 @@ import type {
 import type { OAuthQuotaSnapshot } from './accounts'
 import { freshQuotaEvidence, type ParsedOpenAiLimit } from './limit-policy'
 import type { LimitProvenance } from './limit-provenance'
+import { rateLimitWindowKey } from './limit-windows'
 import { resolveMidStreamRateLimitResetAt } from './quota-manager'
 
 /** Keep explicit-reset, named-cache, then 60-second precedence for mark expiry. */
@@ -57,7 +58,13 @@ export function openAiRateLimitCommand(input: {
       producerId: input.producerId,
       operationId: input.operationId,
       scope: { kind: 'pool' },
-      window: 'account',
+      // Older builds don't recognize duration keys. If a probe is still
+      // refused, the older build records its own account-wide mark.
+      window: rateLimitWindowKey(
+        named && freshQuotaEvidence(named.checkedAt, input.now)
+          ? named.windowMinutes
+          : undefined,
+      ),
       cause: 'rate-limit',
       until: expiry,
       evidenceAt: input.evidenceAt,

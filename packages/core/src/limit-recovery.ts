@@ -5,6 +5,7 @@ import type {
   LimitsPersistenceSnapshot,
 } from '@cortexkit/common-auth/limits'
 import { limitAccountId } from './limit-identity'
+import { isRateLimitWindowKey } from './limit-windows'
 
 export const RECOVERY_REMEMBERED_BOUND = 256
 export const RECOVERY_STAGED_BOUND = 256
@@ -12,6 +13,7 @@ export const RECOVERY_CONSUMED_BOUND = 1024
 
 type Evidence = {
   readonly account: AccountKey
+  readonly window: string
   readonly until: number
   readonly evidenceAt: number
   readonly committedRevision: number
@@ -26,6 +28,7 @@ export type RecoveryRead = {
 function evidenceId(evidence: Evidence): string {
   return JSON.stringify([
     limitAccountId(evidence.account),
+    evidence.window,
     evidence.until,
     evidence.evidenceAt,
   ])
@@ -74,13 +77,17 @@ export class LimitRecoveryLatch {
     )
     const observed = new Map<string, Evidence>()
     for (const mark of raw.marks) {
-      if (mark.key.window !== 'account' || mark.key.scope.kind !== 'pool')
+      if (
+        !isRateLimitWindowKey(mark.key.window) ||
+        mark.key.scope.kind !== 'pool'
+      )
         continue
       if (!bindings.has(limitAccountId(mark.key.account))) continue
       for (const entry of mark.entries) {
         if (entry.cause !== 'rate-limit') continue
         const evidence = {
           account: mark.key.account,
+          window: mark.key.window,
           until: entry.until,
           evidenceAt: entry.evidenceAt,
           committedRevision: entry.committedRevision,
@@ -99,7 +106,7 @@ export class LimitRecoveryLatch {
           (clear) =>
             limitAccountId(clear.key.account) ===
               limitAccountId(evidence.account) &&
-            clear.key.window === 'account' &&
+            clear.key.window === evidence.window &&
             clear.key.scope.kind === 'pool' &&
             clear.revision >= evidence.committedRevision &&
             (clear.cause === undefined || clear.cause === 'rate-limit'),
@@ -133,7 +140,10 @@ export class LimitRecoveryLatch {
     let until = Number.NEGATIVE_INFINITY
     let evidenceAt = Number.NEGATIVE_INFINITY
     for (const previous of this.consumed.values()) {
-      if (limitAccountId(previous.account) !== limitAccountId(evidence.account))
+      if (
+        limitAccountId(previous.account) !== limitAccountId(evidence.account) ||
+        previous.window !== evidence.window
+      )
         continue
       until = Math.max(until, previous.until)
       evidenceAt = Math.max(evidenceAt, previous.evidenceAt)
@@ -173,11 +183,12 @@ export class LimitRecoveryLatch {
       this.consumed.has(id)
     )
       return false
-    const sameAccount = [...this.staged].filter(
+    const sameWindow = [...this.staged].filter(
       ([, entry]) =>
-        limitAccountId(entry.account) === limitAccountId(evidence.account),
+        limitAccountId(entry.account) === limitAccountId(evidence.account) &&
+        entry.window === evidence.window,
     )
-    if (this.consumed.size + sameAccount.length > RECOVERY_CONSUMED_BOUND) {
+    if (this.consumed.size + sameWindow.length > RECOVERY_CONSUMED_BOUND) {
       this.exhausted = true
       this.staged.clear()
       this.log(
@@ -187,7 +198,7 @@ export class LimitRecoveryLatch {
     }
     // Consumed evidence is never evicted or re-armed by an unrelated revision.
     // Newer evidence has a different identity and can earn a later probe clear.
-    for (const [key, entry] of sameAccount) {
+    for (const [key, entry] of sameWindow) {
       this.consumed.set(key, entry)
       this.staged.delete(key)
     }

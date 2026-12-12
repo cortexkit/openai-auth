@@ -61,6 +61,7 @@ describe('expired recovery evidence', () => {
     const candidate = latch.candidate(a, 100)
     expect(candidate).toEqual({
       account: a.account,
+      window: 'account',
       until: 100,
       evidenceAt: 50,
       committedRevision: 1,
@@ -72,6 +73,29 @@ describe('expired recovery evidence', () => {
     expect(latch.candidate(a, 100)).toBeUndefined()
     adopt(latch, view(120, 70, 3), 120)
     expect(latch.consume(latch.candidate(a, 120)!)).toBe(true)
+  })
+
+  test('expired duration keys earn separate recovery fences for the same account', () => {
+    const latch = new LimitRecoveryLatch()
+    const raw = view()
+    const mark = raw.snapshot.marks[0]!
+    adopt(latch, {
+      ...raw,
+      snapshot: {
+        ...raw.snapshot,
+        marks: ['quota:300', 'quota:10080'].map((window) => ({
+          ...mark,
+          key: { ...mark.key, window },
+        })),
+      },
+    })
+    const first = latch.candidate(a, 100)!
+    expect(first.window).toBe('quota:300')
+    expect(latch.consume(first)).toBe(true)
+    const second = latch.candidate(a, 100)!
+    expect(second.window).toBe('quota:10080')
+    expect(latch.consume(second)).toBe(true)
+    expect(latch.candidate(a, 100)).toBeUndefined()
   })
 
   test('an unrelated revision and delayed pre-clear evidence never re-arm a consumed mark', () => {

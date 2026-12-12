@@ -194,10 +194,123 @@ describe('a 429 in one location', () => {
       })
 
     const host = await vaultLocation(vault, 'ordered')
+    const recovered = vault.routes
+    const incompleteReadings = {
+      'weekly only': (limits: ReturnType<typeof quotaMap>['limits']) =>
+        limits.filter((entry) => entry.windowMinutes === weeklyMinutes),
+      'older reading': (limits: ReturnType<typeof quotaMap>['limits']) =>
+        limits.map((entry) => ({ ...entry, checkedAt: T0 - 1 })),
+      'equal-time reading': (limits: ReturnType<typeof quotaMap>['limits']) =>
+        limits.map((entry) => ({ ...entry, checkedAt: T0 })),
+      'full weekly window': (limits: ReturnType<typeof quotaMap>['limits']) =>
+        limits.map((entry) =>
+          entry.windowMinutes === weeklyMinutes
+            ? { ...entry, usedPercent: 100 }
+            : entry,
+        ),
+      'disabled weekly window': (
+        limits: ReturnType<typeof quotaMap>['limits'],
+      ) =>
+        limits.map((entry) =>
+          entry.windowMinutes === weeklyMinutes
+            ? { ...entry, kind: 'retired', retiredAt: checkedAt }
+            : entry,
+        ),
+      'separate readings': (limits: ReturnType<typeof quotaMap>['limits']) =>
+        limits.map((entry) =>
+          entry.windowMinutes === weeklyMinutes
+            ? { ...entry, checkedAt: checkedAt - 1 }
+            : entry,
+        ),
+    }
+    for (const [scenario, entries] of Object.entries(incompleteReadings)) {
+      vault.routes = () =>
+        recovered().map((route) =>
+          route.id === 'a'
+            ? { ...route, quota: { limits: entries(route.quota.limits) } }
+            : route,
+        )
+      expect(await send(host, `ses_${scenario}`), scenario).toBe(
+        'Bearer token-b',
+      )
+      expect((await adapter.read()).snapshot.marks, scenario).toHaveLength(1)
+    }
+    vault.routes = recovered
     expect(await send(host, 'ses_after_reset')).toBe(
       `Bearer ${(await vault.authorize('a')).accessToken}`,
     )
+    expect((await adapter.read()).snapshot.marks).toEqual([])
   })
+
+  for (const kind of ['pool', 'vault'] as const) {
+    it(`${kind}: an attributed early weekly reset clears the mark after a slot swap`, async () => {
+      const time = freezeClock()
+      const { host, limits, source, vault } = await registryLocation(kind)
+      const bearer = (id: string) =>
+        kind === 'pool' ? `Bearer ${id}-token` : `Bearer token-${id}`
+      expect(await send(host, 'before-limit')).toBe(bearer('a'))
+      const owner = limits.owner()!
+      const probe = owner.observe(
+        limits.bindings().find(({ account }) => account.accountId === 'a'),
+      )!
+      const until = T0 + 24 * 60 * 60_000
+      const windowMinutes = 7 * 24 * 60
+      const { command, provenance } = limitsCore.openAiRateLimitCommand({
+        ...probe,
+        producerId: 'test',
+        operationId: 'attributed-weekly',
+        parsed: { window: 'secondary' },
+        reading: {
+          secondary: {
+            checkedAt: T0,
+            usedPercent: 100,
+            remainingPercent: 0,
+            windowMinutes,
+            resetsAt: new Date(until).toISOString(),
+          },
+        },
+        now: T0,
+        observedAt: T0,
+        evidenceAt: T0,
+      })
+      owner.enqueue(command, provenance)
+      await owner.flush()
+      expect(await send(host, 'before-reset')).toBe(bearer('b'))
+
+      const checkedAt = T0 + 60_000
+      time(checkedAt)
+      const resetsAt = new Date(
+        checkedAt + windowMinutes * 60_000,
+      ).toISOString()
+      if ('authorize' in vault) {
+        const routes = vault.routes
+        vault.routes = () =>
+          routes().map((route) =>
+            route.id === 'a'
+              ? {
+                  ...route,
+                  quota: {
+                    limits: quotaMap(0).limits.map((entry) => ({
+                      ...entry,
+                      resetsAt,
+                      windowMinutes,
+                    })),
+                  },
+                }
+              : route,
+          )
+      } else {
+        source.recordSnapshot(
+          'a',
+          { primary: { usedPercent: 0, windowMinutes, resetsAt } },
+          'a-token',
+          true,
+        )
+      }
+      expect(await send(host, 'after-reset')).toBe(bearer('a'))
+      expect(owner.snapshot()!.marks).toEqual([])
+    })
+  }
 
   it('persists the account-wide pool mark after the last location releases', async () => {
     const files = store(['a', 'b'])

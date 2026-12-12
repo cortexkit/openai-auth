@@ -4,6 +4,7 @@ import {
   sameAccount,
 } from '@cortexkit/common-auth/limits'
 import { limitAccountId } from './limit-identity'
+import { isRateLimitWindowKey } from './limit-windows'
 
 export type ResetProvenance = 'unproven' | 'reading' | 'provider'
 export interface LimitProvenance {
@@ -79,7 +80,7 @@ export class LimitProvenanceStore {
         !snapshot.marks.some(
           (mark) =>
             sameAccount(mark.key.account, entry.accountKey) &&
-            mark.key.window === 'account' &&
+            isRateLimitWindowKey(mark.key.window) &&
             mark.key.scope.kind === 'pool' &&
             mark.entries.some(
               (value) =>

@@ -7,6 +7,7 @@ import {
 } from '@cortexkit/common-auth/limits'
 import {
   acquireOpenAiLimits,
+  isRateLimitWindowKey,
   type OpenAiLimitsOwner,
   type OpenAiLimitsRequest,
   type OpenAiVault,
@@ -17,6 +18,7 @@ import {
   settlesWithin,
   VAULT_FIRST_ROSTER_WAIT_MS,
 } from './pool-account-source'
+import { limitReadingFromQuotaMap } from './pool-quota'
 
 /** Reuse one request deadline; a later readiness step never starts a new wait. */
 export async function withinVaultDeadline<T>(
@@ -64,7 +66,15 @@ export class OpenCodeLimitSource {
       : await this.options.vault.authority()
     if (this.disposed || !authority || authority === 'unreadable')
       return undefined
-    if (authority === 'local') return this.options.pool.limitsForRequest()
+    if (authority === 'local') {
+      const request = await this.options.pool.limitsForRequest()
+      if (this.disposed || !request) return undefined
+      const rows = this.options.pool.peek().rows
+      await request.reconcileQuota(this.bindings(), (id) =>
+        limitReadingFromQuotaMap(rows.find((row) => row.id === id)?.quota),
+      )
+      return request
+    }
     return withinVaultDeadline(vaultDeadline, () =>
       this.vaultRequest(vaultDeadline),
     )
@@ -95,6 +105,11 @@ export class OpenCodeLimitSource {
     const request = await this.vaultOwner.forRequest(true)
     if (this.disposed || performance.now() >= deadline) return undefined
     await request.reloadForBindings(() => this.ownershipBindings())
+    if (this.disposed || performance.now() >= deadline) return undefined
+    const routes = this.options.vault.routes()
+    await request.reconcileQuota(this.bindings(), (id) =>
+      limitReadingFromQuotaMap(routes.find((route) => route.id === id)?.quota),
+    )
     return request
   }
 
@@ -181,7 +196,10 @@ export function projectOpenCodeMarks(
   const marks = new Map<string, number>()
   for (const binding of bindings) {
     for (const mark of snapshot?.marks ?? []) {
-      if (mark.key.scope.kind !== 'pool' || mark.key.window !== 'account')
+      if (
+        mark.key.scope.kind !== 'pool' ||
+        !isRateLimitWindowKey(mark.key.window)
+      )
         continue
       if (!sameAccount(binding.account, mark.key.account)) continue
       for (const entry of mark.entries) {

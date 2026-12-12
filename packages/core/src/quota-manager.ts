@@ -19,6 +19,7 @@ import type {
   OAuthQuotaSnapshot,
 } from './accounts.ts'
 import { buildQuotaOperationError, quotaBackoffActive } from './backoff.ts'
+import { quotaRecoveryAt, rateLimitWindowKey } from './limit-windows.ts'
 import { PRIMARY, type ProviderQuotaFn, SECONDARY } from './provider.ts'
 import { isTombstoned } from './tombstone.ts'
 
@@ -223,7 +224,7 @@ export class QuotaManager {
   // read-time comparison in isRateLimited(); no timer is armed. ---
   private rateLimitMarks = new Map<
     string,
-    { resetAtMs: number; causeWindowMinutes?: number }
+    { resetAtMs: number; window: string; evidenceAt: number }
   >()
 
   // --- Serial API gate (prevents concurrent quota API calls) ---
@@ -428,7 +429,11 @@ export class QuotaManager {
   ): void {
     const existing = this.rateLimitMarks.get(accountId)
     if (existing && existing.resetAtMs > resetAtMs) return
-    this.rateLimitMarks.set(accountId, { resetAtMs, causeWindowMinutes })
+    this.rateLimitMarks.set(accountId, {
+      resetAtMs,
+      window: rateLimitWindowKey(causeWindowMinutes),
+      evidenceAt: this.now(),
+    })
   }
 
   /** True iff accountId has a mark whose reset has not yet passed. */
@@ -454,28 +459,15 @@ export class QuotaManager {
 
   private clearRecoveredRateLimit(accountId: string, entry: QuotaEntry): void {
     const mark = this.rateLimitMarks.get(accountId)
-    if (!mark || !Number.isFinite(entry.checkedAt)) return
-    const { primary, secondary } = entry.quota
-    const windows = [primary, secondary].filter(
-      (window) => window !== undefined,
+    if (!mark) return
+    const checkedAt = quotaRecoveryAt(
+      entry.quota,
+      mark.window,
+      this.now(),
+      'observation',
     )
-    const hasRoom = (window: AccountQuotaWindow) =>
-      Number.isFinite(window.usedPercent) &&
-      window.usedPercent >= 0 &&
-      window.usedPercent < 100 &&
-      Number.isFinite(window.remainingPercent) &&
-      window.remainingPercent > 0
-    // An unrelated window cannot prove recovery. Without a known cause,
-    // require room in every window the provider reports.
-    const recovered =
-      mark.causeWindowMinutes === undefined
-        ? windows.length > 0 && windows.every(hasRoom)
-        : windows.some(
-            (window) =>
-              window.windowMinutes === mark.causeWindowMinutes &&
-              hasRoom(window),
-          )
-    if (recovered) this.clearRateLimited(accountId)
+    if (checkedAt !== undefined && checkedAt > mark.evidenceAt)
+      this.clearRateLimited(accountId)
   }
 
   // =========================================================================

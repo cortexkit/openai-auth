@@ -329,13 +329,15 @@ describe('OC1 limit-policy conformance', () => {
   })
 
   test('OA-19 legacy quota clears a live mark only with the matching window', () => {
-    const manager = legacy()
+    let now = NOW
+    const manager = legacy(() => now)
     const entry = (quota: Parameters<QuotaManager['setMain']>[1]['quota']) => ({
       quota,
-      checkedAt: NOW,
-      refreshAfter: NOW + 60_000,
+      checkedAt: now,
+      refreshAfter: now + 60_000,
     })
     manager.markRateLimited('main', NOW + 24 * 60 * 60_000, 10_080)
+    now++
     manager.setMain('a', entry({}))
     expect(manager.isRateLimited('main')).toBe(true)
     manager.setMain(
@@ -345,13 +347,13 @@ describe('OC1 limit-policy conformance', () => {
           usedPercent: 10,
           remainingPercent: 90,
           windowMinutes: 300,
-          checkedAt: NOW,
+          checkedAt: now,
         },
         secondary: {
           usedPercent: 100,
           remainingPercent: 0,
           windowMinutes: 10_080,
-          checkedAt: NOW,
+          checkedAt: now,
         },
       }),
     )
@@ -363,7 +365,7 @@ describe('OC1 limit-policy conformance', () => {
           usedPercent: 10,
           remainingPercent: 90,
           windowMinutes: 300,
-          checkedAt: NOW,
+          checkedAt: now,
         },
       }),
     )
@@ -375,7 +377,7 @@ describe('OC1 limit-policy conformance', () => {
           usedPercent: 10,
           remainingPercent: 90,
           windowMinutes: 10_080,
-          checkedAt: NOW,
+          checkedAt: now,
         },
       }),
     )

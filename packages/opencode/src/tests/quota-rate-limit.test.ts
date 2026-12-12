@@ -197,7 +197,7 @@ describe('QuotaManager mid-stream rate-limit marks', () => {
     const { QuotaManager } = await import(
       '@cortexkit/openai-auth-core/internal'
     )
-    const now = 4_000_000
+    let now = 4_000_000
     const qm = new QuotaManager({
       configPath: getAccountStoragePath(),
       storage: null,
@@ -210,6 +210,7 @@ describe('QuotaManager mid-stream rate-limit marks', () => {
     qm.markRateLimited('main', now + 60_000, 300)
     expect(qm.isRateLimited('main')).toBe(true)
 
+    now++
     qm.setMain('token-a', {
       quota: {
         primary: {
@@ -273,32 +274,34 @@ describe('QuotaManager mid-stream rate-limit marks', () => {
     const { QuotaManager } = await import(
       '@cortexkit/openai-auth-core/internal'
     )
-    const checkedAt = 4_055_000
+    let now = 4_055_000
     const hour = 60 * 60_000
     const qm = new QuotaManager({
       configPath: getAccountStoragePath(),
       storage: null,
-      now: () => checkedAt,
+      now: () => now,
     })
-    const entry = {
+    const entry = () => ({
       quota: {
         primary: {
           usedPercent: 10,
           remainingPercent: 90,
           windowMinutes: 10_080,
-          checkedAt,
+          checkedAt: now,
         },
       },
-      refreshAfter: checkedAt + 60_000,
-      checkedAt,
-    }
+      refreshAfter: now + 60_000,
+      checkedAt: now,
+    })
 
-    qm.markRateLimited('main', checkedAt + 5 * hour, 300)
-    qm.setMain('token-a', entry)
+    qm.markRateLimited('main', now + 5 * hour, 300)
+    now++
+    qm.setMain('token-a', entry())
     expect(qm.isRateLimited('main')).toBe(true)
 
-    qm.markRateLimited('main', checkedAt + 24 * hour, 10_080)
-    qm.setMain('token-a', entry)
+    qm.markRateLimited('main', now + 24 * hour, 10_080)
+    now++
+    qm.setMain('token-a', entry())
     expect(qm.isRateLimited('main')).toBe(false)
   })
 
@@ -309,10 +312,11 @@ describe('QuotaManager mid-stream rate-limit marks', () => {
     const checkedAt = 4_060_000
     const hour = 60 * 60_000
     const resetAt = checkedAt + 6 * hour
+    let now = checkedAt + 2 * hour
     const qm = new QuotaManager({
       configPath: getAccountStoragePath(),
       storage: null,
-      now: () => checkedAt + 2 * hour,
+      now: () => now,
     })
     const primary = {
       usedPercent: 10,
@@ -342,18 +346,27 @@ describe('QuotaManager mid-stream rate-limit marks', () => {
     }
 
     qm.setFallback('fb-1', { ...entry, quota: { secondary: weekly } })
+    expect(qm.isRateLimited('fb-1')).toBe(true)
+
+    now++
+    qm.setFallback('fb-1', {
+      ...entry,
+      checkedAt: now,
+      quota: { secondary: { ...weekly, checkedAt: now } },
+    })
     expect(qm.isRateLimited('fb-1')).toBe(false)
   })
 
-  it('keeps an unknown-cause mark until there is at least one window and all windows have room', async () => {
+  it('keeps an unknown-cause mark until a newer reading shows room in both durations', async () => {
     const { QuotaManager } = await import(
       '@cortexkit/openai-auth-core/internal'
     )
     const checkedAt = 4_070_000
+    let now = checkedAt
     const qm = new QuotaManager({
       configPath: getAccountStoragePath(),
       storage: null,
-      now: () => checkedAt,
+      now: () => now,
     })
     const entry = { checkedAt, refreshAfter: checkedAt + 60_000 }
     const primary = {
@@ -369,15 +382,33 @@ describe('QuotaManager mid-stream rate-limit marks', () => {
     qm.setMain('token-a', { ...entry, quota: {} }, undefined, true)
     expect(qm.isRateLimited('main')).toBe(true)
 
+    qm.setMain('token-a', { ...entry, quota: { primary, secondary } })
+    expect(qm.isRateLimited('main')).toBe(true)
+
+    now++
     for (const quota of [
-      { primary, secondary: { ...secondary, ...exhausted } },
-      { primary: { ...primary, ...exhausted }, secondary },
+      { primary: { ...primary, checkedAt: now } },
+      {
+        primary: { ...primary, checkedAt: now },
+        secondary: { ...secondary, checkedAt: now, ...exhausted },
+      },
+      {
+        primary: { ...primary, checkedAt: now, ...exhausted },
+        secondary: { ...secondary, checkedAt: now },
+      },
     ]) {
       qm.setMain('token-a', { ...entry, quota })
       expect(qm.isRateLimited('main')).toBe(true)
     }
 
-    qm.setMain('token-a', { ...entry, quota: { primary, secondary } })
+    qm.setMain('token-a', {
+      ...entry,
+      checkedAt: now,
+      quota: {
+        primary: { ...primary, checkedAt: now },
+        secondary: { ...secondary, checkedAt: now },
+      },
+    })
     expect(qm.isRateLimited('main')).toBe(false)
   })
 
@@ -385,13 +416,13 @@ describe('QuotaManager mid-stream rate-limit marks', () => {
     const { QuotaManager } = await import(
       '@cortexkit/openai-auth-core/internal'
     )
-    const checkedAt = 4_080_000
+    let checkedAt = 4_080_000
     const qm = new QuotaManager({
       configPath: getAccountStoragePath(),
       storage: null,
       now: () => checkedAt,
     })
-    const entry = {
+    const entry = () => ({
       checkedAt,
       refreshAfter: checkedAt + 60_000,
       quota: {
@@ -408,14 +439,16 @@ describe('QuotaManager mid-stream rate-limit marks', () => {
           checkedAt,
         },
       },
-    }
+    })
     qm.markRateLimited('main', checkedAt + 120_000, 10_080)
     qm.markRateLimited('main', checkedAt + 60_000, 300)
-    qm.setMain('token-a', entry)
+    checkedAt++
+    qm.setMain('token-a', entry())
     expect(qm.isRateLimited('main')).toBe(true)
 
     qm.markRateLimited('main', checkedAt + 180_000, 300)
-    qm.setMain('token-a', entry)
+    checkedAt++
+    qm.setMain('token-a', entry())
     expect(qm.isRateLimited('main')).toBe(false)
   })
 
@@ -423,7 +456,7 @@ describe('QuotaManager mid-stream rate-limit marks', () => {
     const { QuotaManager } = await import(
       '@cortexkit/openai-auth-core/internal'
     )
-    const now = 4_080_000
+    let now = 4_080_000
     const qm = new QuotaManager({
       configPath: getAccountStoragePath(),
       storage: null,
@@ -436,10 +469,21 @@ describe('QuotaManager mid-stream rate-limit marks', () => {
     qm.markRateLimited('main', now + 60_000)
     expect(qm.isRateLimited('main')).toBe(true)
 
+    now += 2
     qm.setMain('token-a', {
       quota: {
-        primary: { usedPercent: 10, remainingPercent: 90, checkedAt: now },
-        secondary: { usedPercent: 5, remainingPercent: 95, checkedAt: now },
+        primary: {
+          usedPercent: 10,
+          remainingPercent: 90,
+          windowMinutes: 300,
+          checkedAt: now - 1,
+        },
+        secondary: {
+          usedPercent: 5,
+          remainingPercent: 95,
+          windowMinutes: 10_080,
+          checkedAt: now,
+        },
       },
       refreshAfter: now + 60_000,
       checkedAt: now,
@@ -645,20 +689,25 @@ describe('QuotaManager mid-stream rate-limit marks', () => {
     const { QuotaManager } = await import(
       '@cortexkit/openai-auth-core/internal'
     )
-    const now = 4_700_000
+    let now = 4_700_000
     const qm = new QuotaManager({
       configPath: getAccountStoragePath(),
       storage: null,
       now: () => now,
       fetchQuotaFn: async () => ({
-        primary: { usedPercent: 10, remainingPercent: 90, checkedAt: now },
-        secondary: { usedPercent: 5, remainingPercent: 95, checkedAt: now },
+        primary: {
+          usedPercent: 10,
+          remainingPercent: 90,
+          windowMinutes: 300,
+          checkedAt: now,
+        },
       }),
     })
 
-    qm.markRateLimited('main', now + 60_000)
+    qm.markRateLimited('main', now + 60_000, 300)
     expect(qm.isRateLimited('main')).toBe(true)
 
+    now++
     await qm.refreshMain('token-a')
     expect(qm.isRateLimited('main')).toBe(false)
   })
@@ -1178,7 +1227,7 @@ describe('OC1 shared limit transport lifecycle', () => {
     expect(snapshot?.marks[0]).toMatchObject({
       key: {
         account: { accountId: 'main' },
-        window: 'account',
+        window: 'quota:300',
         scope: { kind: 'pool' },
       },
       entries: [{ cause: 'rate-limit', until: 1_800_000_060_000 }],
