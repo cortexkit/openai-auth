@@ -142,6 +142,63 @@ describe('a 429 in one location', () => {
     expect(await send(two, 'ses_3')).toBe('Bearer token-b')
   })
 
+  it('vault: ordered routing admits an account after an early weekly reset', async () => {
+    const time = freezeClock()
+    const files = poolFiles()
+    cleanups.push(() => rmSync(files.dir, { recursive: true, force: true }))
+    const path = join(files.dir, 'roster.json')
+    const vault = fakeVault(['a', 'b'], path)
+    const weeklyMinutes = 7 * 24 * 60
+    const until = T0 + 24 * 60 * 60_000
+    const adapter = await createVaultLimitsAdapter({
+      namespace: limitsCore.vaultLimitsNamespace(path),
+      path,
+    })
+    const { bindings, snapshot } = await adapter.read()
+    await adapter.commit(
+      [
+        {
+          type: 'mark',
+          binding: bindings.find(({ account }) => account.accountId === 'a')!,
+          baseRevision: snapshot.revision,
+          producerId: 'test',
+          operationId: 'weekly-limit',
+          scope: { kind: 'pool' },
+          window: 'account',
+          mergeLaw: 'max-until',
+          cause: 'rate-limit',
+          evidenceAt: T0,
+          until,
+        },
+      ],
+      snapshot,
+    )
+
+    const checkedAt = T0 + 60_000
+    time(checkedAt)
+    const routes = vault.routes
+    vault.routes = () =>
+      routes().map((route) => {
+        if (route.id !== 'a') return route
+        const quota = quotaMap(0)
+        quota.limits.push({
+          scope: 'all',
+          label: 'secondary',
+          kind: 'reading',
+          checkedAt,
+          usedPercent: 0,
+          resetsAt: new Date(checkedAt + weeklyMinutes * 60_000).toISOString(),
+          windowMinutes: weeklyMinutes,
+        })
+        return { ...route, quota }
+      })
+
+    const host = await vaultLocation(vault, 'ordered')
+    expect(await send(host, 'ses_after_reset')).toBe(
+      `Bearer ${(await vault.authorize('a')).accessToken}`,
+    )
+  })
+
   it('persists the account-wide pool mark after the last location releases', async () => {
     const files = store(['a', 'b'])
     const one = await location(files)
@@ -278,6 +335,7 @@ const emptyPool = {
 
 async function vaultLocation(
   vault: ReturnType<typeof fakeVault>,
+  mode: 'main-first' | 'ordered' = 'main-first',
 ): Promise<Host> {
   const limits = new OpenCodeLimitSource({
     pool: emptyPool as never,
@@ -290,7 +348,7 @@ async function vaultLocation(
     storage: async () => ({
       version: 1,
       accounts: [],
-      routing: { mode: 'main-first' },
+      routing: { mode },
     }),
     pins: new SessionPins(),
     vault,
