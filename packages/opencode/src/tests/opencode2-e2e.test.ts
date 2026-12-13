@@ -364,7 +364,7 @@ async function runScenario(input: {
   }
   const configDir = join(isolated.XDG_CONFIG_HOME, 'opencode')
   if (input.modelFacts) {
-    env.OPENAI_AUTH_E2E_MODEL_FACTS_READY = join(root, 'model-facts-ready')
+    env.OPENCODE_DISABLE_MODELS_FETCH = '1'
     env.CORTEXKIT_MODEL_FACTS = fileURLToPath(
       new URL(
         '../../../core/src/tests/fixtures/model-facts.json',
@@ -372,6 +372,9 @@ async function runScenario(input: {
       ),
     )
     env.OPENCODE_MODELS_PATH = join(root, 'models.json')
+    // ChatGPT must still offer an ID missing from the platform catalog.
+    const { 'openai/gpt-5.6-sol': _missingModel, ...platformModels } =
+      modelFacts.models
     writeFileSync(
       env.OPENCODE_MODELS_PATH,
       JSON.stringify({
@@ -381,7 +384,7 @@ async function runScenario(input: {
           env: ['OPENAI_API_KEY'],
           npm: '@ai-sdk/openai',
           models: Object.fromEntries(
-            Object.entries(modelFacts.models).map(([key, row]) => {
+            Object.entries(platformModels).map(([key, row]) => {
               const id = key.slice('openai/'.length)
               return [
                 id,
@@ -526,38 +529,6 @@ async function runScenario(input: {
   let reportedModels: EditableModel[] = []
   try {
     await waitForServer(serverURL, server)
-    if (input.modelFacts) {
-      const request = async (path: string, method = 'GET') => {
-        const response = await fetch(`${serverURL}${path}`, {
-          method,
-          headers: { authorization: `Basic ${btoa(`opencode:${PASSWORD}`)}` },
-          signal: AbortSignal.timeout(15_000),
-        })
-        if (!response.ok)
-          throw new Error(
-            `${path} answered ${response.status}: ${await response.text()}`,
-          )
-        return response
-      }
-      await (await request('/api/location')).body?.cancel()
-      // The model endpoint can return before the location's plugin setup.
-      const ready = join(root, 'model-facts-ready')
-      const deadline = Date.now() + 30_000
-      while (!existsSync(ready)) {
-        if (Date.now() >= deadline)
-          throw new Error(
-            `Model transform did not register:\n${serverLog.join('')}`,
-          )
-        await Bun.sleep(50)
-      }
-      const { data } = (await (await request('/api/model')).json()) as {
-        data: Array<EditableModel & { providerID: string }>
-      }
-      clientLog.push(
-        `host model list: ${JSON.stringify(data.map(({ id, providerID, enabled }) => ({ id, providerID, enabled })))}`,
-      )
-      reportedModels = data.filter(({ providerID }) => providerID === 'openai')
-    }
     if (input.poolLogin) {
       // Select the plugin's sign-in after bootstrap imports the legacy login;
       // a config API key does not replace the imported active credential.
@@ -686,6 +657,26 @@ async function runScenario(input: {
       exits.push(result.exit)
       stdout.push(result.stdout)
       clientLog.push(`--- turn ${index + 1} stderr ---\n${result.stderr}`)
+    }
+    if (input.modelFacts) {
+      // Serve can report an empty catalog during startup. The turn uses a
+      // variant supplied by the transform, so completing it proves the host
+      // has used the transformed catalog for this project.
+      const response = await fetch(`${serverURL}/api/model`, {
+        headers: { authorization: `Basic ${btoa(`opencode:${PASSWORD}`)}` },
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok)
+        throw new Error(
+          `/api/model answered ${response.status}: ${await response.text()}`,
+        )
+      const { data } = (await response.json()) as {
+        data: Array<EditableModel & { providerID: string }>
+      }
+      clientLog.push(
+        `host model list: ${JSON.stringify(data.map(({ id, providerID, enabled }) => ({ id, providerID, enabled })))}`,
+      )
+      reportedModels = data.filter(({ providerID }) => providerID === 'openai')
     }
   } finally {
     server.kill('SIGTERM')
@@ -1279,10 +1270,6 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
         "import { appendFileSync } from 'node:fs'",
         'export default { ...plugin, async setup(ctx) {',
         '  const dispose = await plugin.setup(ctx)',
-        '  if (process.env.OPENAI_AUTH_E2E_MODEL_FACTS_READY) {',
-        '    await ctx.model.reload()',
-        '    appendFileSync(process.env.OPENAI_AUTH_E2E_MODEL_FACTS_READY, "ready")',
-        '  }',
         "  const retry = await ctx.session.hook('retry', (draft) => {",
         '    appendFileSync(process.env.OPENAI_AUTH_E2E_RETRIES, JSON.stringify(draft.error) + "\\n")',
         "  }, { providerID: 'openai' })",
@@ -1424,6 +1411,7 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
       modelFacts: true,
     })
     verify(result, () => {
+      expect(result.exits).toEqual([0])
       const models = result.reportedModels.filter((model) => model.enabled)
       expect(models.map(({ id }) => id).sort()).toEqual(
         Object.keys(modelFacts.sign_ins.chatgpt)
@@ -1452,7 +1440,6 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
       expect(
         models.find(({ id }) => id === 'gpt-6.1-terra')?.settings,
       ).toMatchObject({ reasoningEffort: 'medium' })
-      expect(result.exits).toEqual([0])
       const body = bodyOf(samplesOn(result, 'http')[0])
       expect(body?.reasoning?.effort).toBe('none')
     })
