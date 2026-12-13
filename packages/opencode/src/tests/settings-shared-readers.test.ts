@@ -112,6 +112,50 @@ async function shared(
 }
 
 describe('shared OpenCode transport readers', () => {
+  it('does not use a previous release’s live or retired settings snapshot', async () => {
+    recordSettingsDecision(config, 'shared')
+    const retiredKey = Symbol.for(
+      '@cortexkit/openai-auth/opencode-retired-settings-snapshots',
+    )
+    const liveKey = Symbol.for(
+      '@cortexkit/openai-auth/opencode-settings-snapshots',
+    )
+    const globals = globalThis as typeof globalThis & Record<symbol, unknown>
+    const savedLive = globals[liveKey] as Map<string, Set<unknown>> | undefined
+    const savedRetired = globals[retiredKey] as Map<string, unknown> | undefined
+    const snapshot = {
+      view() {
+        throw new Error('entered the previous release’s settings snapshot')
+      },
+    }
+    const live = savedLive ?? new Map<string, Set<unknown>>()
+    const retired = savedRetired ?? new Map<string, unknown>()
+    live.set(config, new Set([snapshot]))
+    retired.set(config, snapshot)
+    globals[liveKey] = live
+    globals[retiredKey] = retired
+    try {
+      const url = `${new URL('../config.ts', import.meta.url).href}?legacy-snapshots`
+      const current: typeof import('../config') = await import(url)
+      expect(
+        current.getResolvedSettingsView(null, config).killswitch?.enabled,
+      ).toBe(true)
+      live.delete(config)
+      expect(
+        current.getResolvedSettingsView(null, config).killswitch?.enabled,
+      ).toBe(true)
+      await shared({ web_sockets: true })
+      expect(current.getSettings(config).webSockets).toBe(true)
+    } finally {
+      live.delete(config)
+      retired.delete(config)
+      if (savedLive === undefined) delete globals[liveKey]
+      else globals[liveKey] = savedLive
+      if (savedRetired === undefined) delete globals[retiredKey]
+      else globals[retiredKey] = savedRetired
+    }
+  })
+
   it('reads the snapshot rather than frozen old preferences, with no request-path file reads', async () => {
     await put(config, { dump: false, webSockets: false })
     await shared({ request_dumps: true, web_sockets: true })

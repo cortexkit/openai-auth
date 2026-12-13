@@ -72,6 +72,7 @@ class NamespaceLease {
   private adapter: PersistenceAdapter | undefined
   private acquiring: Promise<void> | undefined
   private releasing: Promise<void> | undefined
+  private lateReleases = 0
   private deadline: number | undefined
   private fallback = false
   private readonly fallbackObservers = new Set<() => void>()
@@ -87,6 +88,16 @@ class NamespaceLease {
   private readonly controls = new Map<string, LimitsCommand>()
   projection: string | undefined
   private readonly producerId = randomUUID()
+
+  get idle(): boolean {
+    return (
+      this.owners === 0 &&
+      !this.registry &&
+      !this.acquiring &&
+      !this.releasing &&
+      this.lateReleases === 0
+    )
+  }
 
   constructor(
     readonly options: LeaseOptions,
@@ -111,7 +122,15 @@ class NamespaceLease {
     this.adapter = undefined
     this.latestRead = undefined
     this.provenance.clear()
-    if (registry) this.releasing = registry.dispose().catch(() => {})
+    if (registry) void this.disposeRegistry(registry).catch(() => {})
+  }
+
+  private disposeRegistry(registry: LimitsRegistry): Promise<void> {
+    const releasing = registry.dispose().finally(() => {
+      if (this.releasing === releasing) this.releasing = undefined
+    })
+    this.releasing = releasing
+    return releasing
   }
 
   private wait(delay: number): Promise<void> {
@@ -239,7 +258,13 @@ class NamespaceLease {
         const registry = await this.bounded(attempt, this.deadline)
         if (!registry || this.fallback) {
           this.stopTracking()
-          void attempt.then((late) => late.dispose()).catch(() => {})
+          // A timed-out acquisition can still register with the shared limits
+          // runtime. Do not hand over until that registration is released.
+          this.lateReleases++
+          void attempt
+            .then((late) => late.dispose())
+            .catch(() => {})
+            .finally(() => this.lateReleases--)
           return
         }
         this.registry = registry
@@ -472,10 +497,7 @@ class NamespaceLease {
     const registry = this.current()
     this.registry = undefined
     this.clock.clearTimeout(this.failureTimer)
-    if (registry) {
-      this.releasing = registry.dispose()
-      await this.releasing
-    }
+    if (registry) await this.disposeRegistry(registry)
     this.adapter = undefined
     this.projection = undefined
     this.deadline = undefined
@@ -578,7 +600,10 @@ export class OpenAiLimitsRequest {
 
 export class OpenAiLimitsOwner {
   private disposed = false
-  constructor(private readonly lease: NamespaceLease) {
+  constructor(
+    private lease: NamespaceLease,
+    private resumeTracking?: () => NamespaceLease | undefined,
+  ) {
     lease.owners++
   }
   get namespace(): string {
@@ -594,6 +619,15 @@ export class OpenAiLimitsOwner {
   /** Call only for an owned request, after source readiness has completed. */
   async forRequest(sourceReady: boolean): Promise<OpenAiLimitsRequest> {
     if (this.disposed) throw new Error('limits-owner-disposed')
+    if (this.resumeTracking) {
+      const lease = this.resumeTracking()
+      if (!lease) return new OpenAiLimitsRequest(this.lease)
+      // The untracked lease never started a registry and owns no resources.
+      this.lease.owners--
+      this.lease = lease
+      lease.owners++
+      this.resumeTracking = undefined
+    }
     await this.lease.ready(sourceReady)
     return new OpenAiLimitsRequest(this.lease)
   }
@@ -642,7 +676,23 @@ export function createLimitsLeaseManager(
 ) {
   const leases = new Map<string, NamespaceLease>()
   const droppedSignalLog = options.droppedSignalLog ?? { logged: false }
+  function leaseFor(options: LeaseOptions) {
+    let lease = leases.get(options.namespace)
+    if (!lease) {
+      lease = new NamespaceLease(options, clock, () => {
+        if (droppedSignalLog.logged) return
+        droppedSignalLog.logged = true
+        options.log(
+          'OpenAI limit signal dropped because timed-mark tracking is unavailable.',
+        )
+      })
+      leases.set(options.namespace, lease)
+    }
+    return lease
+  }
   return {
+    idle: () => [...leases.values()].every((lease) => lease.idle),
+    leaseFor,
     /** @internal Observe the bounded wait lifecycle without measuring memory. */
     forTest(namespace: string) {
       const lease = leases.get(namespace)
@@ -653,30 +703,46 @@ export function createLimitsLeaseManager(
       }
     },
     acquire(options: LeaseOptions): OpenAiLimitsOwner {
-      let lease = leases.get(options.namespace)
-      if (!lease) {
-        lease = new NamespaceLease(options, clock, () => {
-          if (droppedSignalLog.logged) return
-          droppedSignalLog.logged = true
-          options.log(
-            'OpenAI limit signal dropped because timed-mark tracking is unavailable.',
-          )
-        })
-        leases.set(options.namespace, lease)
-      }
-      return new OpenAiLimitsOwner(lease)
+      return new OpenAiLimitsOwner(leaseFor(options))
     },
   }
 }
 const processKey = Symbol.for('@cortexkit/openai-auth/limits-leases/v1')
-const processState = globalThis as typeof globalThis & {
-  [processKey]?: ReturnType<typeof createLimitsLeaseManager>
+type StampedManager = ReturnType<typeof createLimitsLeaseManager> & {
+  build: string
 }
-const manager = processState[processKey] ?? createLimitsLeaseManager()
-processState[processKey] = manager
+const processState = globalThis as typeof globalThis & {
+  [processKey]?: StampedManager | { build?: undefined }
+}
+const warnedForeignManagers = new Set<string>()
+
+function managerFor(build: string, log: LeaseOptions['log']) {
+  const held = processState[processKey]
+  if (held?.build === build) return held
+  // The shared limits runtime reads and writes through its first adapter.
+  // Wait for that adapter to stop before starting a lease from this build.
+  if (
+    held &&
+    (typeof held.build !== 'string' ||
+      typeof held.idle !== 'function' ||
+      !held.idle())
+  ) {
+    if (!warnedForeignManagers.has(build)) {
+      warnedForeignManagers.add(build)
+      log(
+        'OpenAI limit tracking is off in this plugin copy until OpenCode restarts, because an older plugin copy is loaded in the same process.',
+      )
+    }
+    return undefined
+  }
+  const manager = { ...createLimitsLeaseManager(), build }
+  processState[processKey] = manager
+  return manager
+}
 
 export function acquireOpenAiLimits(
   options: OpenAiLimitsOptions,
+  build: string,
 ): OpenAiLimitsOwner {
   const { source } = options
   const namespace =
@@ -684,7 +750,7 @@ export function acquireOpenAiLimits(
       ? poolLimitsNamespace(source.configPath, source.statePath)
       : vaultLimitsNamespace(source.rosterPath)
   const log = options.log ?? (() => {})
-  return manager.acquire({
+  const leaseOptions: LeaseOptions = {
     namespace,
     log,
     isAccessRestrictive: options.isAccessRestrictive ?? (() => false),
@@ -700,5 +766,11 @@ export function acquireOpenAiLimits(
             path: source.rosterPath,
             logger: { warn: log },
           }),
-  })
+  }
+  const manager = managerFor(build, log)
+  if (manager) return manager.acquire(leaseOptions)
+  return new OpenAiLimitsOwner(
+    new NamespaceLease(leaseOptions, defaultClock, () => {}),
+    () => managerFor(build, log)?.leaseFor(leaseOptions),
+  )
 }

@@ -65,6 +65,7 @@ import {
 import { getResolvedSettingsView } from '../config'
 import { createLogger } from '../logger'
 import { HOT_PATH_READ_BUDGET_MS, settleWithinBudget } from '../sidebar-state'
+import { PackageVersion } from '../version'
 import {
   type LegacyLockOptions,
   readPoolMigrationBookkeeping,
@@ -737,10 +738,13 @@ export class PoolAccountSource {
       if (this.limits) this.retiredLimits.push(this.limits.owner.dispose())
       this.limits = {
         key,
-        owner: acquireOpenAiLimits({
-          source: { kind: 'pool', ...paths, store: this.poolStore() },
-          log: (message) => this.log.warn(message),
-        }),
+        owner: acquireOpenAiLimits(
+          {
+            source: { kind: 'pool', ...paths, store: this.poolStore() },
+            log: (message) => this.log.warn(message),
+          },
+          PackageVersion,
+        ),
       }
     }
     const request = await this.limits.owner.forRequest(true)

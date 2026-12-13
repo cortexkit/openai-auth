@@ -70,6 +70,167 @@ function fixture() {
   }
 }
 
+const leaseKey = Symbol.for('@cortexkit/openai-auth/limits-leases/v1')
+const processSlots = globalThis as typeof globalThis & Record<symbol, unknown>
+const trackingOffWarning =
+  'OpenAI limit tracking is off in this plugin copy until OpenCode restarts, because an older plugin copy is loaded in the same process.'
+
+function restoreLeaseManager(saved: unknown) {
+  if (saved === undefined) delete processSlots[leaseKey]
+  else processSlots[leaseKey] = saved
+}
+
+test('a request with a 1.26.0 manager loaded serves without tracking and warns once', async () => {
+  // Bun can reuse an already loaded module despite a URL query. Use a fresh
+  // process so the legacy manager is present before the current module loads.
+  const moduleUrl = new URL('../limit-registry.ts', import.meta.url).href
+  const supportUrl = new URL('./limit-test-support.ts', import.meta.url).href
+  const program = `
+    const key = Symbol.for(${JSON.stringify(Symbol.keyFor(leaseKey))})
+    let acquisitions = 0
+    const legacy = {
+      acquire() {
+        acquisitions++
+        return {
+          async forRequest() {
+            return { snapshot: () => undefined, async reloadForBindings() {} }
+          },
+          async dispose() {},
+        }
+      },
+    }
+    globalThis[key] = legacy
+    const { acquireOpenAiLimits } = await import(${JSON.stringify(moduleUrl)})
+    const { binding, mark } = await import(${JSON.stringify(supportUrl)})
+    const logs = []
+    const results = []
+    for (let i = 0; i < 2; i++) {
+      const owner = acquireOpenAiLimits(
+        {
+          source: { kind: 'vault', rosterPath: ${JSON.stringify(join(tmpdir(), randomUUID()))} + i },
+          log: (message) => logs.push(message),
+        },
+        'current-build',
+      )
+      const expected = binding(owner.namespace)
+      const request = await owner.forRequest(true)
+      await request.reconcileQuota([expected], () => undefined)
+      const dispatch = await request.beforeDispatch(expected, () => [expected])
+      results.push({
+        dispatch,
+        tracking: !!(owner.registry || request.snapshot() || owner.observe(expected)),
+      })
+      const now = Date.now()
+      owner.enqueue(mark(expected, now + 60_000, now))
+      await owner.flush()
+      await owner.dispose()
+    }
+    console.log(JSON.stringify({ preserved: globalThis[key] === legacy, acquisitions, logs, results }))
+  `
+  const child = Bun.spawn([process.execPath, '--eval', program], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ])
+  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
+  expect(JSON.parse(stdout)).toEqual({
+    preserved: true,
+    acquisitions: 0,
+    logs: [trackingOffWarning],
+    results: [
+      { dispatch: { status: 'ready' }, tracking: false },
+      { dispatch: { status: 'ready' }, tracking: false },
+    ],
+  })
+})
+
+for (const takeover of ['idle', 'busy'] as const) {
+  test(`takes over a stamped ${takeover} manager when its last lease drains`, async () => {
+    const saved = processSlots[leaseKey]
+    const root = await mkdtemp(join(tmpdir(), 'openai-limits-takeover-'))
+    const rosterPath = join(root, 'roster.json')
+    const row = {
+      routeId: 'a',
+      credentialId: 'vault-login',
+      credentialType: 'oauth',
+      accountIdentity: 'wire-a',
+      state: 'active',
+      label: 'A',
+      enabled: true,
+      addedAt: 42,
+    }
+    const logs: string[] = []
+    const options = {
+      source: { kind: 'vault', rosterPath } as const,
+      log: (message: string) => logs.push(message),
+    }
+    let old: ReturnType<typeof acquireOpenAiLimits> | undefined
+    let successor: ReturnType<typeof acquireOpenAiLimits> | undefined
+    try {
+      delete processSlots[leaseKey]
+      await writeFile(
+        rosterPath,
+        JSON.stringify({
+          version: 1,
+          complete: true,
+          rows: [row],
+          declined: [],
+        }),
+      )
+      old = acquireOpenAiLimits(options, 'earlier-build')
+      const legacyManager = processSlots[leaseKey]
+      const expected = vaultLimitsBinding(old.namespace, row)
+      const oldRequest = await old.forRequest(true)
+      const now = Date.now()
+      old.enqueue(mark(expected, now + 60_000, now))
+      await old.flush()
+      const persisted = oldRequest.snapshot()
+      expect(persisted).toMatchObject({ revision: 1 })
+      expect((await readVaultRoster(rosterPath))?.limits).toEqual(persisted)
+
+      if (takeover === 'idle') await old.dispose()
+      successor = acquireOpenAiLimits(options, 'next-build')
+      if (takeover === 'busy') {
+        const request = await successor.forRequest(true)
+        await request.reconcileQuota([expected], () => undefined)
+        expect(request.snapshot()).toBeUndefined()
+        expect(processSlots[leaseKey]).toBe(legacyManager)
+        expect(oldRequest.snapshot()).toEqual(persisted)
+        const draining = old.dispose()
+        expect((await successor.forRequest(true)).snapshot()).toBeUndefined()
+        await draining
+      }
+      const request = await successor.forRequest(true)
+      const bindings = () => [expected]
+      let projectionChecks = 0
+      await request.reloadForBindings(() => {
+        projectionChecks++
+        return bindings()
+      })
+      // One comparison means startup already read these account bindings
+      // through the successor's own adapter, with no request-time reload.
+      expect(projectionChecks).toBe(1)
+      await request.reconcileQuota(bindings(), () => undefined)
+      expect(await request.beforeDispatch(expected, bindings)).toEqual({
+        status: 'ready',
+        snapshot: persisted,
+      })
+      expect(processSlots[leaseKey]).not.toBe(legacyManager)
+      expect(logs).toEqual(takeover === 'busy' ? [trackingOffWarning] : [])
+      expect((await readVaultRoster(rosterPath))?.limits).toEqual(persisted)
+    } finally {
+      await successor?.dispose()
+      await old?.dispose()
+      restoreLeaseManager(saved)
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+}
+
 test('bounded waits remove fallback observers after completion, rejection and timeout', async () => {
   const f = fixture()
   const owner = f.manager.acquire(f.options)
@@ -771,11 +932,14 @@ for (const mode of ['migrated-pool', 'oc2-pool', 'vault'] as const) {
         guard = guardLocalStoreReads(configPath, statePath)
         expected = vaultLimitsBinding(vaultLimitsNamespace(rosterPath), row)
       }
-      owner = acquireOpenAiLimits({
-        source: store
-          ? { kind: 'pool', configPath, statePath, store }
-          : { kind: 'vault', rosterPath },
-      })
+      owner = acquireOpenAiLimits(
+        {
+          source: store
+            ? { kind: 'pool', configPath, statePath, store }
+            : { kind: 'vault', rosterPath },
+        },
+        'test-build',
+      )
       const request = await owner.forRequest(true)
       expect(
         (await request.beforeDispatch(expected, () => [expected])).status,

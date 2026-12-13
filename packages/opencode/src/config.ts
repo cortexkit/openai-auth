@@ -26,6 +26,7 @@ import {
   unreadSettingsView,
 } from '@cortexkit/openai-auth-core/settings-snapshot'
 import { createLogger } from './logger'
+import { PackageVersion } from './version'
 
 export {
   DEFAULT_CODEX_API_ENDPOINT,
@@ -106,12 +107,13 @@ function readConfigFile(path: string): OpenAIAuthConfig {
   }
 }
 
-// Separate plugin bundles share registrations, just as core shares decisions.
+// Projects on the same release share registrations. A reload into another
+// release must read its own snapshot rather than call the old release's view.
 const snapshotsKey = Symbol.for(
-  '@cortexkit/openai-auth/opencode-settings-snapshots',
+  `@cortexkit/openai-auth/opencode-settings-snapshots/${PackageVersion}`,
 )
 const retiredSnapshotsKey = Symbol.for(
-  '@cortexkit/openai-auth/opencode-retired-settings-snapshots',
+  `@cortexkit/openai-auth/opencode-retired-settings-snapshots/${PackageVersion}`,
 )
 const warningsKey = Symbol.for(
   '@cortexkit/openai-auth/opencode-settings-snapshot-warnings',

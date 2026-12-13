@@ -10,6 +10,7 @@
 
 import { resolve } from 'node:path'
 import type { AccountPaths } from '@cortexkit/openai-auth-core/internal'
+import { PackageVersion } from '../version'
 
 /** Most sessions whose current account is remembered. */
 export const MAX_SESSION_ACCOUNTS = 1024
@@ -58,11 +59,12 @@ export class SessionAccounts implements ActiveAccounts {
   }
 }
 
+// Let older locations keep their instances; a new release builds its own.
 const registryKey = Symbol.for(
-  '@cortexkit/openai-auth/opencode2-session-accounts',
+  `@cortexkit/openai-auth/opencode2-session-accounts/${PackageVersion}`,
 )
 const primarySendsKey = Symbol.for(
-  '@cortexkit/openai-auth/opencode2-primary-sends',
+  `@cortexkit/openai-auth/opencode2-primary-sends/${PackageVersion}`,
 )
 const processState = globalThis as typeof globalThis & {
   [registryKey]?: Map<string, SessionAccounts>
@@ -70,8 +72,7 @@ const processState = globalThis as typeof globalThis & {
 }
 const entries = processState[registryKey] ?? new Map<string, SessionAccounts>()
 processState[registryKey] = entries
-// Keep send history independent of routing selections, including when a reload
-// reuses a routing registry created by an older plugin bundle.
+// Keep the last actual send separate from the last routing selection.
 const primarySends =
   processState[primarySendsKey] ??
   new WeakMap<SessionAccounts, SessionAccounts>()

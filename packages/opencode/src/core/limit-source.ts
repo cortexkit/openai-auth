@@ -13,6 +13,7 @@ import {
   type OpenAiVault,
   vaultLimitsBinding,
 } from '@cortexkit/openai-auth-core/internal'
+import { PackageVersion } from '../version'
 import type { PoolAccountSource } from './pool-account-source'
 import {
   settlesWithin,
@@ -95,13 +96,16 @@ export class OpenCodeLimitSource {
       !this.options.vault.routes().some((route) => route.kind === 'oauth')
     )
       return undefined
-    this.vaultOwner ??= acquireOpenAiLimits({
-      source: {
-        kind: 'vault',
-        rosterPath: this.options.vault.paths.rosterPath,
+    this.vaultOwner ??= acquireOpenAiLimits(
+      {
+        source: {
+          kind: 'vault',
+          rosterPath: this.options.vault.paths.rosterPath,
+        },
+        log: this.options.log,
       },
-      log: this.options.log,
-    })
+      PackageVersion,
+    )
     const request = await this.vaultOwner.forRequest(true)
     if (this.disposed || performance.now() >= deadline) return undefined
     await request.reloadForBindings(() => this.ownershipBindings())

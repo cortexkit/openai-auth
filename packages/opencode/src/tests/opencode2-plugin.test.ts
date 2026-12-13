@@ -5,7 +5,7 @@
 
 import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import {
   isPlaceholderCredential,
   OpenCode2AuthError,
@@ -342,6 +342,62 @@ describe('OpenCode 2 entry: the chosen row on the wire', () => {
 })
 
 describe('OpenCode 2 shared session pins', () => {
+  it('starts fresh session account and send histories without touching the old release', async () => {
+    const files = poolFiles()
+    const stateKey = Symbol.for(
+      '@cortexkit/openai-auth/opencode2-session-accounts',
+    )
+    const sendsKey = Symbol.for(
+      '@cortexkit/openai-auth/opencode2-primary-sends',
+    )
+    const globals = globalThis as typeof globalThis & Record<symbol, unknown>
+    const savedState = globals[stateKey] as
+      | Map<string, SessionAccounts>
+      | undefined
+    const savedSends = globals[sendsKey] as
+      | WeakMap<SessionAccounts, SessionAccounts>
+      | undefined
+    const oldState = savedState ?? new Map<string, SessionAccounts>()
+    const oldSends =
+      savedSends ?? new WeakMap<SessionAccounts, SessionAccounts>()
+    const store = JSON.stringify([
+      resolve(files.configPath),
+      resolve(files.statePath),
+    ])
+    const oldAccounts = new SessionAccounts()
+    const oldHistory = new SessionAccounts()
+    oldAccounts.record('ses', 'old-selection')
+    oldHistory.record('ses', 'old-send')
+    oldState.set(store, oldAccounts)
+    oldSends.set(oldAccounts, oldHistory)
+    globals[stateKey] = oldState
+    globals[sendsKey] = oldSends
+    try {
+      const url = `${new URL('../v2/session-accounts.ts', import.meta.url).href}?legacy-reload`
+      const current: typeof import('../v2/session-accounts') = await import(url)
+      const accounts = current.acquireSessionAccounts(files)
+      expect(accounts).not.toBe(oldAccounts)
+      expect(accounts.activeAccount('ses')).toBeUndefined()
+      expect(
+        current.observeSessionSend(oldAccounts, 'ses', 'new', false),
+      ).toBeUndefined()
+      expect(
+        current.observeSessionSend(accounts, 'ses', 'new', true),
+      ).toBeUndefined()
+      expect(current.observeSessionSend(accounts, 'ses', 'other', false)).toBe(
+        'new',
+      )
+      expect(oldState.get(store)?.activeAccount('ses')).toBe('old-selection')
+      expect(oldSends.get(oldAccounts)?.activeAccount('ses')).toBe('old-send')
+    } finally {
+      oldState.delete(store)
+      oldSends.delete(oldAccounts)
+      if (!savedState) delete globals[stateKey]
+      if (!savedSends) delete globals[sendsKey]
+      rmSync(files.dir, { recursive: true, force: true })
+    }
+  })
+
   it('gives each account store its own pin ledger and session-account registry, one of each per store', () => {
     const files = poolFiles()
     const other = poolFiles()
