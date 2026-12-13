@@ -1,10 +1,15 @@
 import {
   type AccountPaths,
+  type ChatGPTModelCatalog,
+  type ChatGPTModelFacts,
   codexOAuthModelLimit,
   codexOAuthModelListed,
+  createLogger,
+  gptModelVersion,
   isVaultHosted,
+  loadChatGPTModelCatalog,
 } from '@cortexkit/openai-auth-core/internal'
-import type { Api, Model } from '@earendil-works/pi-ai'
+import type { Api, Model, ModelThinkingLevel } from '@earendil-works/pi-ai'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
 // Imported from `/compat` rather than the deep `/api/openai-codex-responses`
 // path. Pi's extension loader rewrites pi-ai specifiers so extensions share its
@@ -104,6 +109,83 @@ const ADDED_CODEX_MODELS: ReadonlyArray<{
   },
 ]
 
+const THINKING_LEVELS: readonly ModelThinkingLevel[] = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
+const loggedClones = new Set<string>()
+const modelLog = createLogger('model-facts')
+
+function templateRank(id: string, candidate: string): [number, number, number] {
+  const version = gptModelVersion(id)
+  const other = gptModelVersion(candidate)
+  if (!version || !other) return [1, Infinity, Infinity]
+  const [major, minor = 0] = version.split('.').map(Number)
+  const [otherMajor, otherMinor = 0] = other.split('.').map(Number)
+  return [
+    id.slice(4 + version.length) === candidate.slice(4 + other.length) ? 0 : 1,
+    Math.abs((major ?? 0) - (otherMajor ?? 0)),
+    Math.abs(minor - otherMinor),
+  ]
+}
+
+function nearestTemplate(builtin: readonly CodexModel[], id: string) {
+  return [...builtin].sort((a, b) => {
+    const [familyA, majorA, minorA] = templateRank(id, a.id)
+    const [familyB, majorB, minorB] = templateRank(id, b.id)
+    return familyA - familyB || majorA - majorB || minorA - minorB
+  })[0]
+}
+
+function logClone(id: string, template: CodexModel) {
+  if (loggedClones.has(id)) return
+  loggedClones.add(id)
+  modelLog.info('Cloning Pi Codex model from a built-in template', {
+    id,
+    template: template.id,
+  })
+}
+
+function applyHostedFacts(
+  model: CodexModel,
+  facts: ChatGPTModelFacts,
+): CodexModel {
+  const inputTokens = facts.limit.input
+  const levels = facts.reasoningOptions
+  const thinkingLevelMap = levels && { ...model.thinkingLevelMap }
+  if (levels && thinkingLevelMap) {
+    for (const level of THINKING_LEVELS) {
+      // Pi calls the Codex `none` selection `off` in its picker.
+      const effort = level === 'off' ? 'none' : level
+      thinkingLevelMap[level] = levels.includes(effort)
+        ? (model.thinkingLevelMap?.[level] ?? effort)
+        : null
+    }
+  }
+  return {
+    ...model,
+    name: facts.name ?? model.name,
+    contextWindow:
+      inputTokens === undefined
+        ? model.contextWindow
+        : inputTokens + PI_DEFAULT_COMPACTION_RESERVE,
+    maxTokens: facts.limit.output ?? model.maxTokens,
+    // Pi's model schema accepts only text and image, not catalog audio or PDF.
+    input:
+      facts.inputModalities?.filter(
+        (type) => type === 'text' || type === 'image',
+      ) ?? model.input,
+    ...(levels && thinkingLevelMap
+      ? { reasoning: levels.length > 0 || model.reasoning, thinkingLevelMap }
+      : {}),
+  }
+}
+
 /**
  * The model list this extension registers for `openai-codex`. Pi replaces its
  * built-in list with an extension's `models`, so this starts from Pi's own
@@ -113,18 +195,29 @@ export function openAICodexModels(
   builtin: readonly CodexModel[] = getBuiltinModels(
     'openai-codex',
   ) as CodexModel[],
+  catalog?: ChatGPTModelCatalog,
 ): CodexModel[] {
   const models = [...builtin]
   for (const added of ADDED_CODEX_MODELS) {
     if (models.some((model) => model.id === added.id)) continue
     const template = models.find((model) => model.id === added.from)
     if (!template) continue
+    if (catalog?.has(added.id)) logClone(added.id, template)
     models.push({
       ...template,
       id: added.id,
       name: added.name,
       cost: structuredClone(added.cost),
     })
+  }
+  if (catalog) {
+    for (const id of catalog.keys()) {
+      if (models.some((model) => model.id === id)) continue
+      const template = nearestTemplate(builtin, id)
+      if (!template) continue
+      logClone(id, template)
+      models.push({ ...template, id, name: id })
+    }
   }
   // Pi has no deprecation status. Keep GPT-6.2 Astra available for existing
   // sessions, with its replacement first in the provider's registration.
@@ -135,16 +228,18 @@ export function openAICodexModels(
     models.splice(replacement, 0, ...old)
   }
   return models
-    .filter(({ id }) => codexOAuthModelListed(id))
+    .filter(({ id }) => (catalog ? catalog.has(id) : codexOAuthModelListed(id)))
     .map((model) => {
       const limit = codexOAuthModelLimit(model.id)
-      return limit
+      const fallback = limit
         ? {
             ...model,
             contextWindow: limit.input + PI_DEFAULT_COMPACTION_RESERVE,
             maxTokens: limit.output,
           }
         : model
+      const facts = catalog?.get(model.id)
+      return facts ? applyHostedFacts(fallback, facts) : fallback
     })
 }
 
@@ -155,6 +250,7 @@ const PROVIDER_SYNC_INTERVAL_MS = 5_000
 export function registerPiProvider(
   pi: Pick<ExtensionAPI, 'registerProvider'>,
   runtime: PiOpenAIRuntime,
+  catalog?: ChatGPTModelCatalog,
 ): void {
   pi.registerProvider('openai-codex', {
     baseUrl: PI_CODEX_BASE_URL,
@@ -165,7 +261,7 @@ export function registerPiProvider(
     ...(isVaultHosted() || runtime.vaultMode()
       ? { apiKey: VAULT_PLACEHOLDER_KEY }
       : {}),
-    models: openAICodexModels(),
+    models: openAICodexModels(undefined, catalog),
     streamSimple: (model: Model<Api>, context, options) =>
       runtime.stream(model, context, options),
   })
@@ -195,6 +291,7 @@ export default async function cortexKitPiOpenAIAuth(pi: ExtensionAPI) {
     registerCommands(pi, { settingsStartup })
     return
   }
+  const catalog = loadChatGPTModelCatalog()
   const runtime = createPiOpenAIRuntime(
     settingsStartup.paths,
     settingsStartup.snapshot,
@@ -205,7 +302,7 @@ export default async function cortexKitPiOpenAIAuth(pi: ExtensionAPI) {
     runtime.syncVaultSlot(
       refresh
         ? async () => {
-            registerPiProvider(pi, runtime)
+            registerPiProvider(pi, runtime, catalog)
             await refresh?.()
           }
         : undefined,
@@ -248,7 +345,7 @@ export default async function cortexKitPiOpenAIAuth(pi: ExtensionAPI) {
   // Startup can move the login before a session context is available. The
   // first session reloads Pi's auth snapshot before looking up any login.
   await syncSlot().catch(() => {})
-  registerPiProvider(pi, runtime)
+  registerPiProvider(pi, runtime, catalog)
   const syncTimer = setInterval(syncInBackground, PROVIDER_SYNC_INTERVAL_MS)
   syncTimer.unref?.()
   if (typeof pi.on === 'function') {

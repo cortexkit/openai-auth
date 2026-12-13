@@ -1,11 +1,15 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import {
   CodexHttpState,
   MidConversationEffort,
   rewriteCodexFrame,
   rewriteCodexHttpRequest,
 } from '../v2/codex-wire'
+import { type EditableModel, registerCodexModelRules } from '../v2/models'
+import { fakeOpenCode2Host } from './fixtures/opencode2-host'
+import { restoreEnv } from './setup-env'
 
 const model = 'gpt-6.2-sol'
 const toolOutput = { type: 'function_call_output', call_id: 'c1', output: 'ok' }
@@ -98,5 +102,97 @@ test('HTTP body rewrite matches the baseline wire bytes', async () => {
       if (sent === undefined) throw new Error(`Expected a ${name} request`)
       expectGolden(name, 'http', Buffer.from(await sent.arrayBuffer()))
     }
+  }
+})
+
+test('hosted model facts leave Codex request bytes unchanged for the same model and efforts', async () => {
+  const marker = 'CORTEXKIT_MODEL_FACTS'
+  const previous = process.env[marker]
+  async function send(catalogPath?: string) {
+    restoreEnv(marker, catalogPath)
+    const host = fakeOpenCode2Host()
+    const registration = await registerCodexModelRules(host.ctx)
+    const candidate: EditableModel & { providerID: string } = {
+      id: 'gpt-6.1-terra',
+      modelID: 'gpt-6.1-terra',
+      providerID: 'openai',
+      name: 'Platform model',
+      enabled: true,
+      limit: { context: 1_050_000, output: 128_000 },
+      variants: ['low', 'xhigh'].map((id) => ({
+        id,
+        settings: { reasoningEffort: id },
+      })),
+    }
+    try {
+      host.transformModels([candidate])
+      const registered = candidate
+      const effort = start()
+      const http: Buffer[] = []
+      const ws: Buffer[] = []
+      const wsEffort = start()
+      const input = [{ role: 'system', content: 'Keep answers short.' }]
+      for (const id of ['low', 'xhigh']) {
+        input.push({ role: 'user', content: `Use ${id}.` })
+        const variant = registered.variants?.find((entry) => entry.id === id)
+        if (!variant) throw new Error(`Missing ${id} variant`)
+        const settings = {
+          ...registered.settings,
+          ...(variant.settings as object),
+        }
+        const body = JSON.stringify({
+          model: registered.modelID,
+          input,
+          reasoning: { effort: settings.reasoningEffort },
+          max_output_tokens: 32_000,
+          stream: true,
+        })
+        const request = new Request('https://api.openai.com/v1/responses', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body,
+        })
+        const sent = await rewriteCodexHttpRequest(
+          request,
+          scope,
+          effort,
+          false,
+        )
+        const frame = rewriteCodexFrame(
+          `{"type":"response.create",${body.slice(1)}`,
+          scope,
+          wsEffort,
+        )
+        if (!sent || !frame)
+          throw new Error('Expected HTTP and WebSocket requests')
+        http.push(Buffer.from(await sent.arrayBuffer()))
+        ws.push(Buffer.from(frame))
+      }
+      return { registered, http, ws }
+    } finally {
+      await registration.dispose()
+    }
+  }
+  try {
+    const standalone = await send()
+    const hosted = await send(
+      fileURLToPath(
+        new URL(
+          '../../../core/src/tests/fixtures/model-facts.json',
+          import.meta.url,
+        ),
+      ),
+    )
+    expect(standalone.registered.name).toBe('Platform model')
+    expect(hosted.registered.name).toBe('GPT-6.1 Terra')
+    expect(hosted.registered.variants?.map(({ id }) => id)).toContain('none')
+    expect(hosted.http).toEqual(standalone.http)
+    expect(hosted.ws).toEqual(standalone.ws)
+    for (const secondTurn of [hosted.http[1], hosted.ws[1]])
+      expect(secondTurn?.toString()).toContain(
+        '"type":"configuration_update","reasoning":{"effort":"xhigh"}',
+      )
+  } finally {
+    restoreEnv(marker, previous)
   }
 })

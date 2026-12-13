@@ -23,7 +23,7 @@ import {
 } from '../v2/adapter'
 import { codexRequestURL } from '../v2/endpoint'
 import { opencode1HostSlot } from '../v2/host-slot'
-import { applyCodexModelRules } from '../v2/models'
+import { applyCodexModelRules, type EditableModel } from '../v2/models'
 import { SessionPins } from '../v2/pins'
 import { acquireSessionAccounts, SessionAccounts } from '../v2/session-accounts'
 import { type OpenAIAuthV2Options, setupOpenAIAuth } from '../v2/setup'
@@ -1247,6 +1247,45 @@ describe('OpenCode 2 entry: models', () => {
         output: 128_000,
       })
     }
+  })
+
+  it('uses the hosted offered set but falls back to the legacy model record or individual facts', () => {
+    const model = (id: string): EditableModel => ({
+      id,
+      modelID: id,
+      enabled: true,
+      name: 'Platform model',
+      capabilities: { input: ['text', 'image'] },
+      limit: { context: 1_050_000, output: 100_000 },
+      variants: [{ id: 'low' }],
+    })
+    const catalog = new Map([
+      ['gpt-6.1-sol', undefined],
+      ['gpt-6.3-astra', { name: 'Catalog model', limit: { output: 75_000 } }],
+      // The hosted catalog, not the standalone denylist, decides availability.
+      ['gpt-6', undefined],
+    ])
+    const noRow = model('gpt-6.1-sol')
+    const legacy = { ...noRow }
+    applyCodexModelRules(legacy)
+    applyCodexModelRules(noRow, undefined, catalog)
+    expect(noRow).toEqual(legacy)
+
+    const partial = model('gpt-6.3-astra')
+    applyCodexModelRules(partial, undefined, catalog)
+    expect(partial).toMatchObject({
+      name: 'Catalog model',
+      limit: { context: 872_000, input: 744_000, output: 75_000 },
+      capabilities: { input: ['text', 'image', 'audio'] },
+      variants: [{ id: 'low' }],
+    })
+
+    const offered = model('gpt-6')
+    const notOffered = model('gpt-5.5')
+    applyCodexModelRules(offered, undefined, catalog)
+    applyCodexModelRules(notOffered, undefined, catalog)
+    expect(offered.enabled).toBe(true)
+    expect(notOffered.enabled).toBe(false)
   })
 
   it('deprecates GPT-6.2 Astra without disabling it and gives GPT-6.3 Astra audio', async () => {

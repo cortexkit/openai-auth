@@ -21,6 +21,7 @@ import {
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   placeholderCredential,
   placeholderSecret,
@@ -31,9 +32,11 @@ import {
   startMockDaemon,
   vaultLogin,
 } from '../../../core/src/tests/fixtures/mock-claustrum.ts'
+import modelFacts from '../../../core/src/tests/fixtures/model-facts.json'
 import { POOL_PLACEHOLDER } from '../core/pool-migration'
 import { CODEX_USER_AGENT, CODEX_VERSION } from '../index'
 import { POOL_BROWSER_METHOD } from '../v2/login'
+import type { EditableModel } from '../v2/models'
 import { hostBinary, runtimeStateDir } from './fixtures/opencode-host'
 import {
   POLICY_NOW,
@@ -258,6 +261,7 @@ async function runCli(
 }
 
 interface ScenarioResult {
+  readonly reportedModels: EditableModel[]
   readonly routingAsks: Array<Record<string, unknown>>
   readonly billingReports: Array<Record<string, unknown>>
   readonly httpStreams: MockCodex['httpStreams']
@@ -318,6 +322,8 @@ async function runScenario(input: {
   mode?: 'sticky-balanced' | 'fallback-first'
   /** The model every turn uses; `gpt-5.5` by default. */
   model?: string
+  /** Use the catalog's platform model list and its separate ChatGPT facts. */
+  modelFacts?: boolean
   /** Serve account V from a mock Claustrum vault this host is enrolled in. */
   vault?: boolean
   /** Use the host relay instead of a plugin enrollment. */
@@ -357,6 +363,54 @@ async function runScenario(input: {
     OPENAI_AUTH_E2E_RELOAD_TRACE: join(root, 'reload.jsonl'),
   }
   const configDir = join(isolated.XDG_CONFIG_HOME, 'opencode')
+  if (input.modelFacts) {
+    env.OPENAI_AUTH_E2E_MODEL_FACTS_READY = join(root, 'model-facts-ready')
+    env.CORTEXKIT_MODEL_FACTS = fileURLToPath(
+      new URL(
+        '../../../core/src/tests/fixtures/model-facts.json',
+        import.meta.url,
+      ),
+    )
+    env.OPENCODE_MODELS_PATH = join(root, 'models.json')
+    writeFileSync(
+      env.OPENCODE_MODELS_PATH,
+      JSON.stringify({
+        openai: {
+          id: 'openai',
+          name: 'OpenAI',
+          env: ['OPENAI_API_KEY'],
+          npm: '@ai-sdk/openai',
+          models: Object.fromEntries(
+            Object.entries(modelFacts.models).map(([key, row]) => {
+              const id = key.slice('openai/'.length)
+              return [
+                id,
+                {
+                  id,
+                  name: `${row.name} (platform)`,
+                  release_date: '2026-10-26',
+                  attachment: true,
+                  reasoning: true,
+                  temperature: false,
+                  tool_call: true,
+                  reasoning_options: [
+                    {
+                      type: 'effort',
+                      values: row.reasoning_options.filter(
+                        (effort) => effort !== 'none',
+                      ),
+                    },
+                  ],
+                  modalities: { input: ['text', 'image'], output: ['text'] },
+                  limit: row.limit,
+                },
+              ]
+            }),
+          ),
+        },
+      }),
+    )
+  }
   if (input.billing) env.OPENAI_AUTH_E2E_BILLING = join(root, 'billing.jsonl')
   if (input.routingRefusal)
     env.OPENAI_AUTH_E2E_ROUTING_REFUSAL = join(root, 'routing-refusal.jsonl')
@@ -428,9 +482,13 @@ async function runScenario(input: {
             },
             models: {
               'gpt-5.5': { name: 'GPT-5.5 (mock)' },
-              'gpt-6-sol': { name: 'GPT-6 Sol (mock)' },
-              'gpt-6.1-sol': { name: 'GPT-6.1 Sol (mock)' },
-              'gpt-6.1-terra': { name: 'GPT-6.1 Terra (mock)' },
+              ...(input.modelFacts
+                ? {}
+                : {
+                    'gpt-6-sol': { name: 'GPT-6 Sol (mock)' },
+                    'gpt-6.1-sol': { name: 'GPT-6.1 Sol (mock)' },
+                    'gpt-6.1-terra': { name: 'GPT-6.1 Terra (mock)' },
+                  }),
             },
           },
         },
@@ -465,8 +523,41 @@ async function runScenario(input: {
   const clientLog: string[] = []
   const exits: Array<number | null> = []
   let exported = ''
+  let reportedModels: EditableModel[] = []
   try {
     await waitForServer(serverURL, server)
+    if (input.modelFacts) {
+      const request = async (path: string, method = 'GET') => {
+        const response = await fetch(`${serverURL}${path}`, {
+          method,
+          headers: { authorization: `Basic ${btoa(`opencode:${PASSWORD}`)}` },
+          signal: AbortSignal.timeout(15_000),
+        })
+        if (!response.ok)
+          throw new Error(
+            `${path} answered ${response.status}: ${await response.text()}`,
+          )
+        return response
+      }
+      await (await request('/api/location')).body?.cancel()
+      // The model endpoint can return before the location's plugin setup.
+      const ready = join(root, 'model-facts-ready')
+      const deadline = Date.now() + 30_000
+      while (!existsSync(ready)) {
+        if (Date.now() >= deadline)
+          throw new Error(
+            `Model transform did not register:\n${serverLog.join('')}`,
+          )
+        await Bun.sleep(50)
+      }
+      const { data } = (await (await request('/api/model')).json()) as {
+        data: Array<EditableModel & { providerID: string }>
+      }
+      clientLog.push(
+        `host model list: ${JSON.stringify(data.map(({ id, providerID, enabled }) => ({ id, providerID, enabled })))}`,
+      )
+      reportedModels = data.filter(({ providerID }) => providerID === 'openai')
+    }
     if (input.poolLogin) {
       // Select the plugin's sign-in after bootstrap imports the legacy login;
       // a config API key does not replace the imported active credential.
@@ -694,6 +785,7 @@ async function runScenario(input: {
     ).layouts ?? {}
   rmSync(root, { recursive: true, force: true })
   return {
+    reportedModels,
     routingAsks,
     billingReports,
     httpStreams: mock.httpStreams,
@@ -1187,6 +1279,10 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
         "import { appendFileSync } from 'node:fs'",
         'export default { ...plugin, async setup(ctx) {',
         '  const dispose = await plugin.setup(ctx)',
+        '  if (process.env.OPENAI_AUTH_E2E_MODEL_FACTS_READY) {',
+        '    await ctx.model.reload()',
+        '    appendFileSync(process.env.OPENAI_AUTH_E2E_MODEL_FACTS_READY, "ready")',
+        '  }',
         "  const retry = await ctx.session.hook('retry', (draft) => {",
         '    appendFileSync(process.env.OPENAI_AUTH_E2E_RETRIES, JSON.stringify(draft.error) + "\\n")',
         "  }, { providerID: 'openai' })",
@@ -1318,6 +1414,49 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
   afterAll(() => {
     if (scratch) rmSync(scratch, { recursive: true, force: true })
   })
+
+  test('reports the hosted ChatGPT model facts in the OpenCode model list', async () => {
+    const result = await runScenario({
+      transport: 'http',
+      accounts: ['A'],
+      model: 'gpt-6.1-terra',
+      turns: [{ variant: 'none' }],
+      modelFacts: true,
+    })
+    verify(result, () => {
+      const models = result.reportedModels.filter((model) => model.enabled)
+      expect(models.map(({ id }) => id).sort()).toEqual(
+        Object.keys(modelFacts.sign_ins.chatgpt)
+          .map((id) => id.slice('openai/'.length))
+          .sort(),
+      )
+      for (const [
+        key,
+        {
+          limit: { context },
+        },
+      ] of Object.entries(modelFacts.sign_ins.chatgpt)) {
+        const id = key.slice('openai/'.length)
+        const row = modelFacts.models[key as keyof typeof modelFacts.models]
+        const model = models.find((entry) => entry.id === id)
+        expect(model).toMatchObject({
+          modelID: id,
+          name: row.name,
+          limit: { context, output: 128_000, input: context - 128_000 },
+          capabilities: { input: row.input_modalities },
+        })
+        expect(model?.variants?.map((variant) => variant.id)).toEqual(
+          row.reasoning_options,
+        )
+      }
+      expect(
+        models.find(({ id }) => id === 'gpt-6.1-terra')?.settings,
+      ).toMatchObject({ reasoningEffort: 'medium' })
+      expect(result.exits).toEqual([0])
+      const body = bodyOf(samplesOn(result, 'http')[0])
+      expect(body?.reasoning?.effort).toBe('none')
+    })
+  }, 90_000)
 
   /**
    * Runs the control-plane probe and checks the packed command, dialog and
