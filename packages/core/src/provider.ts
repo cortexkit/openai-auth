@@ -167,6 +167,8 @@ export async function whamUsageFn(input: {
   accessToken: string
   fetchImpl: typeof fetch
   now: () => number
+  /** Use the poll's dispatch time when the reading can clear a refusal mark. */
+  checkedAt?: number
   accountId?: string
   accountKey?: string
   logger?: QuotaLogger
@@ -193,7 +195,7 @@ export async function whamUsageFn(input: {
         retryAfter,
       }) as ProviderHttpError
     }
-    const snapshot = normalizeWham(await res.json())
+    const snapshot = normalizeWham(await res.json(), input.checkedAt)
     logger.debug('wham usage fetch succeeded', {
       pid: process.pid,
       accountId,

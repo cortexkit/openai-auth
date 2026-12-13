@@ -16,7 +16,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
-async function setup() {
+async function setup(beforeWhamReply?: () => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), 'openai-vault-credits-'))
   const stateDir = join(dir, 'vault')
   const daemon = await startMockDaemon({
@@ -34,6 +34,7 @@ async function setup() {
     fetchImpl: () =>
       (async (_input, _init) => {
         whamReads++
+        await beforeWhamReply?.()
         return Response.json({
           rate_limit: {
             primary_window: {
@@ -159,6 +160,27 @@ describe('vault reset credits', () => {
       }
     },
   )
+
+  test('vault WHAM quota keeps the poll dispatch time', async () => {
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const env = await setup(() => {
+      entered.resolve()
+      return release.promise
+    })
+    const checkedAt = env.now
+    const reading = env.vault.pollQuota(env.id)
+    try {
+      await entered.promise
+      env.advance(1_000)
+    } finally {
+      release.resolve()
+    }
+    expect(await reading).toEqual({ ok: true })
+    expect(env.vault.snapshot()?.rows[0]?.quota?.counters).toEqual({
+      resetCredits: { value: 3, checkedAt },
+    })
+  })
 
   test('newer reset count beats an older insula reading', async () => {
     const env = await setup()

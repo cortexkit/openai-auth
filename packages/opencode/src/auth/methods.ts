@@ -357,14 +357,16 @@ export function createAuthMethods({
     const credential = row.credential
     if (credential?.type !== 'oauth' || !credential.access)
       throw new Error('no usable access token for a quota check')
+    const checkedAt = deps.now()
     const snapshot = await whamUsageFn({
       accessToken: credential.access,
       fetchImpl,
       now: deps.now,
+      checkedAt,
       ...(row.identity ? { accountId: row.identity } : {}),
       accountKey: row.id,
     })
-    return observationFromSnapshot(snapshot, deps.now(), true)
+    return observationFromSnapshot(snapshot, checkedAt, true)
   }
 
   const doctorChecks = (migrated: boolean): DoctorCheck[] =>

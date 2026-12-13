@@ -803,12 +803,9 @@ export class OpenAiVault {
     snapshot: unknown,
     complete: boolean,
     receipt: QuotaReceipt,
+    checkedAt = (this.#options.now ?? Date.now)(),
   ): Promise<void> {
-    const observation = observationFromSnapshot(
-      snapshot,
-      (this.#options.now ?? Date.now)(),
-      complete,
-    )
+    const observation = observationFromSnapshot(snapshot, checkedAt, complete)
     if (!observation) return Promise.resolve()
     return this.#consumer.recordQuota(routeId, observation, receipt).then(
       () => {},
@@ -954,17 +951,20 @@ export class OpenAiVault {
             await this.#consumer.recordQuota(routeId, observation, attempt)
             return new Response(null, { status: 200 })
           }
+          const now = this.#options.now ?? Date.now
+          const checkedAt = now()
           const snapshot = await whamUsageFn({
             accessToken: token,
             fetchImpl,
-            now: this.#options.now ?? Date.now,
+            now,
+            checkedAt,
             ...(attempt.accountIdentity
               ? { accountId: attempt.accountIdentity }
               : {}),
             accountKey: routeId,
             logger: log,
           })
-          await this.recordSnapshot(routeId, snapshot, true, attempt)
+          await this.recordSnapshot(routeId, snapshot, true, attempt, checkedAt)
           failure = undefined
           return new Response(null, { status: 200 })
         } catch (error) {

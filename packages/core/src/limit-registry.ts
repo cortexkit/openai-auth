@@ -379,6 +379,8 @@ class NamespaceLease {
       )
       if (checkedAt === undefined) continue
       const evidenceAt = Math.max(...entries.map((entry) => entry.evidenceAt))
+      // Marks use model dispatch time. A quota poll sent during a later-refused
+      // stream can still look newer; another refusal records a fresh mark.
       if (!(evidenceAt < checkedAt)) continue
       queued = true
       if (

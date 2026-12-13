@@ -299,6 +299,7 @@ function nonNegativeNumberish(value: unknown): number | undefined {
 
 function windowFromWham(
   w: WhamRateLimitWindow | null | undefined,
+  checkedAt: number,
 ): AccountQuotaWindow | undefined {
   if (!w) return undefined
   // A non-finite used_percent (NaN, Infinity) would produce a bogus
@@ -323,18 +324,21 @@ function windowFromWham(
     usedPercent: w.used_percent,
     remainingPercent: 100 - w.used_percent,
     resetsAt,
-    checkedAt: Date.now(),
+    checkedAt,
     ...(windowSeconds !== undefined
       ? { windowMinutes: windowSeconds / 60 }
       : {}),
   }
 }
 
-export function normalizeWham(json: WhamUsageResponse): OAuthQuotaSnapshot {
+export function normalizeWham(
+  json: WhamUsageResponse,
+  checkedAt = Date.now(),
+): OAuthQuotaSnapshot {
   const snapshot: OAuthQuotaSnapshot = {}
-  const primary = windowFromWham(json.rate_limit?.primary_window)
+  const primary = windowFromWham(json.rate_limit?.primary_window, checkedAt)
   if (primary) snapshot.primary = primary
-  const secondary = windowFromWham(json.rate_limit?.secondary_window)
+  const secondary = windowFromWham(json.rate_limit?.secondary_window, checkedAt)
   if (secondary) snapshot.secondary = secondary
   const resetCreditsAvailable = nonNegativeFinite(
     json.rate_limit_reset_credits?.available_count,
@@ -388,7 +392,7 @@ export function normalizeWham(json: WhamUsageResponse): OAuthQuotaSnapshot {
       unlimited: credits.unlimited,
       overageLimitReached: credits.overage_limit_reached,
       ...(balance !== undefined ? { balance } : {}),
-      checkedAt: Date.now(),
+      checkedAt,
     }
   }
   return snapshot

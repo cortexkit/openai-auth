@@ -90,7 +90,8 @@ export class ResetCreditCounts {
 /**
  * The pool source's quota poll: one `wham/usage` read with the row's bearer,
  * turned into the observation the pool merges into the row's quota map. The
- * reading's time is `now()`, and the applicable credit count goes to `counts`.
+ * reading uses the poll's dispatch time, and the applicable credit count
+ * goes to `counts`.
  */
 export function createPoolQuotaPull(deps: {
   fetchImpl: typeof fetch
@@ -102,16 +103,18 @@ export function createPoolQuotaPull(deps: {
     const credential = request.credential
     if (credential.type !== 'oauth' || !credential.access)
       throw new Error('the row holds no access token to poll with')
+    const checkedAt = deps.now()
     const snapshot = await whamUsageFn({
       accessToken: credential.access,
       fetchImpl: deps.fetchImpl,
       now: deps.now,
+      checkedAt,
       ...(request.identity ? { accountId: request.identity } : {}),
       accountKey: request.id,
       ...(deps.logger ? { logger: deps.logger } : {}),
     })
     deps.counts.record(request, snapshot)
-    return observationFromSnapshot(snapshot, deps.now(), true)
+    return observationFromSnapshot(snapshot, checkedAt, true)
   }
 }
 

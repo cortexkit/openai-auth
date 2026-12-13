@@ -364,6 +364,33 @@ function savedQuota(pool: PoolFiles, id: string) {
     | undefined
 }
 
+it('stamps a local usage poll when it is sent, not when it finishes', async () => {
+  const reply = Promise.withResolvers<Response>()
+  let now = NOW
+  const poll = createPoolQuotaPull({
+    fetchImpl: (() => reply.promise) as unknown as typeof fetch,
+    now: () => now,
+    counts: new ResetCreditCounts(),
+  })
+  const done = poll({
+    id: 'alpha',
+    reason: 'load',
+    credentialEpoch: 1,
+    credential: {
+      type: 'oauth',
+      access: 'alpha-token',
+      refresh: 'alpha-refresh',
+      expires: NOW + HOUR,
+    },
+  })
+  now += 1
+  reply.resolve(Response.json(usageReply({ available: 5 })))
+  expect(await done).toMatchObject({
+    checkedAt: NOW,
+    counters: { resetCredits: { checkedAt: NOW, value: 5 } },
+  })
+})
+
 describe('OpenCode 2 reset quota re-check and quota view', () => {
   async function polledPool() {
     const pool = files()

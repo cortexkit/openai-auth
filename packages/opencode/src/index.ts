@@ -1274,10 +1274,13 @@ export async function CodexAuthPlugin(
             const credential = request.credential
             if (credential.type !== 'oauth' || !credential.access)
               throw new Error('the row holds no access token to poll with')
+            // A slow poll must not look newer than a refusal of a later send.
+            const checkedAt = Date.now()
             const snapshot = await whamUsageFn({
               accessToken: credential.access,
               fetchImpl: fetch,
               now: Date.now,
+              checkedAt,
               ...(request.identity ? { accountId: request.identity } : {}),
               accountKey: request.id,
               logger: logQ,
@@ -1287,10 +1290,9 @@ export async function CodexAuthPlugin(
             // The in-memory quota cache keeps the whole reading, the way a
             // legacy poll leaves it, for the sidebar's reset credits and the
             // reset-credit routing tie-break.
-            const checkedAt = Date.now()
             const entry = {
               quota: snapshot,
-              refreshAfter: checkedAt + 5 * 60 * 1000,
+              refreshAfter: Date.now() + 5 * 60 * 1000,
               checkedAt,
             }
             if (request.id === 'main') {
@@ -1401,7 +1403,8 @@ export async function CodexAuthPlugin(
               readSidebarState ?? (() => getSidebarState(boundSidebarFile)),
             storageMainAccountId: storage?.mainAccountId,
             isOAuthAccountFn: isOAuthAccount,
-            whamFn: whamUsageFn,
+            whamFn: (request) =>
+              whamUsageFn({ ...request, checkedAt: request.now() }),
             ...(respectBackoff === undefined ? {} : { respectBackoff }),
             ...(skipFresherThanMs === undefined ? {} : { skipFresherThanMs }),
           }

@@ -1976,58 +1976,126 @@ async function withFakeWebSocket(
 }
 
 describe('a mid-stream rate limit on a migrated install', () => {
-  it('fallback-first: the marked row is skipped on the next request', async () => {
-    seedPool('fallback-first', [
-      { id: 'main', quota: healthy() },
-      { id: 'fallback-1', quota: healthy() },
-    ])
-    installWire()
-    const sends: string[] = []
-    await withFakeWebSocket(
-      ({ message, authorization }) => ({
-        send() {
-          sends.push(authorization)
-          if (authorization === bearer('fallback-1')) {
-            message(
-              JSON.stringify({
-                type: 'response.failed',
-                response: {
-                  id: 'resp_failed',
-                  failed: { rate_limit_reached_type: 'primary' },
-                },
-              }),
-            )
-            return
-          }
-          message(
-            JSON.stringify({
-              type: 'response.completed',
-              response: { id: `resp_${sends.length}` },
-            }),
-          )
-        },
-      }),
-      async () => {
-        const fetchOverride = await loadFetch(true)
-        const wsRequest: RequestInit = {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'session-id': 's-ws' },
-          body: JSON.stringify({ model: 'gpt-5.5', input: [], stream: true }),
-        }
-        const first = await fetchOverride(URL_RESPONSES, wsRequest)
-        expect(first.status).toBe(200)
-        await expect(first.text()).rejects.toMatchObject({
-          name: 'ProviderResponseStreamError',
-          isRetryable: true,
+  for (const mode of MODES) {
+    it(`${mode}: the marked row is skipped on the next request`, async () => {
+      const limited = mode === 'fallback-first' ? 'fallback-1' : 'main'
+      const other = limited === 'main' ? 'fallback-1' : 'main'
+      let now = HTTP_NOW - 1
+      const clock = spyOn(Date, 'now').mockImplementation(() => now)
+      const pollStarted = Promise.withResolvers<void>()
+      const pollReply = Promise.withResolvers<Response>()
+      const startupPoll = Promise.withResolvers<{
+        source: PoolAccountSource
+        settled: Promise<void>
+      }>()
+      releasePolls.push(() =>
+        pollReply.resolve(new Response('', { status: 503 })),
+      )
+      const requestReading = PoolAccountSource.prototype.requestReading
+      const reads = spyOn(
+        PoolAccountSource.prototype,
+        'requestReading',
+      ).mockImplementation(function (
+        this: PoolAccountSource,
+        id,
+        force,
+        store,
+      ) {
+        const settled = requestReading.call(this, id, force, store)
+        if (id === limited && settled)
+          startupPoll.resolve({ source: this, settled })
+        return settled
+      })
+      try {
+        seedPool(mode, [
+          { id: 'main', quota: healthy() },
+          { id: 'fallback-1', quota: healthy() },
+        ])
+        now = HTTP_NOW
+        installWire({
+          usage: (authorization) => {
+            if (authorization !== bearer(limited))
+              return new Response('', { status: 503 })
+            pollStarted.resolve()
+            return pollReply.promise
+          },
         })
+        const sends: string[] = []
+        await withFakeWebSocket(
+          ({ message, authorization }) => ({
+            send() {
+              sends.push(authorization)
+              if (authorization === bearer(limited)) {
+                message(
+                  JSON.stringify({
+                    type: 'response.failed',
+                    response: {
+                      id: 'resp_failed',
+                      failed: { rate_limit_reached_type: 'primary' },
+                    },
+                  }),
+                )
+                return
+              }
+              message(
+                JSON.stringify({
+                  type: 'response.completed',
+                  response: { id: `resp_${sends.length}` },
+                }),
+              )
+            },
+          }),
+          async () => {
+            const fetchOverride = await loadFetch(true)
+            // A startup poll dispatched before the refused request cannot prove
+            // recovery, even when its healthy response arrives after the mark.
+            await pollStarted.promise
+            const { source, settled } = await startupPoll.promise
+            now += 1
+            const wsRequest: RequestInit = {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'session-id': 's-ws',
+              },
+              body: JSON.stringify({
+                model: 'gpt-5.5',
+                input: [],
+                stream: true,
+              }),
+            }
+            const first = await fetchOverride(URL_RESPONSES, wsRequest)
+            expect(first.status).toBe(200)
+            await expect(first.text()).rejects.toMatchObject({
+              name: 'ProviderResponseStreamError',
+              isRetryable: true,
+            })
+            expect(source.limitsOwner()?.snapshot()?.marks[0]?.key.window).toBe(
+              'quota:300',
+            )
 
-        const second = await fetchOverride(URL_RESPONSES, wsRequest)
-        expect(second.status).toBe(200)
-        await second.text()
-        expect(sends).toEqual([bearer('fallback-1'), bearer('main')])
-      },
-    )
-  })
+            now += 1
+            pollReply.resolve(new Response(usageBody(25)))
+            await settled
+            const quota = decodeQuotaMap(
+              source.peek().rows.find((row) => row.id === limited)?.quota,
+            )
+            expect(quota?.limits).toContainEqual(
+              expect.objectContaining({ label: 'primary', usedPercent: 25 }),
+            )
+
+            const second = await fetchOverride(URL_RESPONSES, wsRequest)
+            expect(second.status).toBe(200)
+            await second.text()
+            expect(sends).toEqual([bearer(limited), bearer(other)])
+          },
+        )
+      } finally {
+        reads.mockRestore()
+        clock.mockRestore()
+      }
+    })
+  }
 })
 
 // ---------------------------------------------------------------------------
