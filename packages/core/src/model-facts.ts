@@ -34,20 +34,19 @@ type ProcessCache = {
   [CACHE]?: {
     warnings: Set<string>
     unknownEfforts: Set<string>
-    paths: Map<string, ChatGPTModelCatalog | undefined>
   }
 }
 
 // Some hosts can load a new copy of the bundled plugin in the same process.
+// Copies share only which warnings were logged, so each warns once per
+// process. Parsed facts stay per copy: a newer copy may parse the file into
+// a different shape, so it must never read an older copy's result.
 function processCache() {
   const global = globalThis as ProcessCache
-  global[CACHE] ??= {
-    warnings: new Set(),
-    unknownEfforts: new Set(),
-    paths: new Map(),
-  }
+  global[CACHE] ??= { warnings: new Set(), unknownEfforts: new Set() }
   return global[CACHE]
 }
+const parsedByPath = new Map<string, ChatGPTModelCatalog | undefined>()
 
 function warnOnce(message: string) {
   const { warnings } = processCache()
@@ -159,7 +158,7 @@ function parseCatalog(value: unknown): ChatGPTModelCatalog | undefined {
 export function loadChatGPTModelCatalog(): ChatGPTModelCatalog | undefined {
   const path = process.env.CORTEXKIT_MODEL_FACTS
   if (path === undefined) return
-  const { paths: cache } = processCache()
+  const cache = parsedByPath
   if (cache.has(path)) return cache.get(path)
   let catalog: ChatGPTModelCatalog | undefined
   try {
