@@ -187,6 +187,7 @@ export interface WireSample {
   readonly transport: 'http' | 'ws'
   readonly headers: Record<string, string>
   readonly body: unknown
+  readonly bodyText: string
 }
 
 export interface MockCodex {
@@ -381,6 +382,7 @@ export function startMockCodex(
           transport: 'http',
           headers: Object.fromEntries(request.headers),
           body: parse(body),
+          bodyText: body,
         })
       records.push({
         transport: 'http',
@@ -489,8 +491,9 @@ export function startMockCodex(
     websocket: {
       message(socket, message) {
         const { connection, identity, accountHeader, headers } = socket.data
-        const body = parse(String(message))
-        samples.push({ transport: 'ws', headers, body })
+        const bodyText = String(message)
+        const body = parse(bodyText)
+        samples.push({ transport: 'ws', headers, body, bodyText })
         // OpenCode 1 prewarms a socket without generating output. A prewarm
         // must not consume a refusal queued for an owned generation attempt.
         const prewarm =

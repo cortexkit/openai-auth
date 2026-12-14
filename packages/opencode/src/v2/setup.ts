@@ -408,6 +408,16 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
         })
     }
   }
+  type WebSocketTiming = {
+    readyAt: number
+    fields: {
+      sessionID: string
+      kind: SessionHooks['experimental.ws.send']['kind']
+      sequence: number
+      model: string
+    }
+  }
+  let exchangeSequence = 0
   // Receive/retry hooks have no request object to identify the send they answer.
   // They answer the last handshake or send for this session, so remember its
   // bearer. A send using another integration's login is not ours to rewrite.
@@ -419,6 +429,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
       url: string
       headers: Headers
       pending: boolean
+      timing?: WebSocketTiming
       initialPrimary?: () => void
     }
   >()
@@ -469,6 +480,16 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               name === 'experimental.ws.receive'
                 ? (draft as SessionHooks['experimental.ws.receive'])
                 : undefined
+            const receivedSocket =
+              received && sockets.get(`${received.sessionID}:${received.kind}`)
+            if (receivedSocket?.timing) {
+              const { readyAt, fields } = receivedSocket.timing
+              delete receivedSocket.timing
+              log.info?.('first_frame_hook', {
+                ...fields,
+                elapsedMs: Math.round(performance.now() - readyAt),
+              })
+            }
             const receivedTurn = received && wsTurns.get(received.sessionID)
             const sentSocket =
               sent && sockets.get(`${sent.sessionID}:${sent.kind}`)
@@ -587,7 +608,18 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                   () => onPrimarySend?.(sent.sessionID, 'ws'),
                   preparedFrame,
                 )
-              if (socket) await dumps.frame(sent.frame, socket.attempt)
+              if (socket) {
+                await dumps.frame(sent.frame, socket.attempt)
+                // Log when our send hook is ready, not when the host writes.
+                const fields = {
+                  sessionID: sent.sessionID,
+                  kind: sent.kind,
+                  sequence: ++exchangeSequence,
+                  model: sent.model.id,
+                }
+                socket.timing = { readyAt: performance.now(), fields }
+                log.info?.('send_hook_ready', fields)
+              }
             }
             if (request || handshake) {
               const scope = request ?? handshake
@@ -720,6 +752,8 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               }
             } else if (name === 'retry') {
               const retry = draft as SessionHooks['retry']
+              const socket = sockets.get(`${retry.sessionID}:primary`)
+              if (socket) delete socket.timing
               const token = latest.get(retry.sessionID)
               if (token)
                 Object.assign(retry.error, {

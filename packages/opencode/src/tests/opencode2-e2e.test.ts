@@ -262,6 +262,8 @@ async function runCli(
 
 interface ScenarioResult {
   readonly reportedModels: EditableModel[]
+  readonly reportedChunkTimeout?: number | false
+  readonly configDiagnostics: string[]
   readonly routingAsks: Array<Record<string, unknown>>
   readonly billingReports: Array<Record<string, unknown>>
   readonly httpStreams: MockCodex['httpStreams']
@@ -319,6 +321,8 @@ async function runScenario(input: {
   apiKey?: string
   /** Omit the pool bearer to show that importing legacy auth.json does not activate pool routing. */
   preparePoolCredential?: boolean
+  /** An independent project config, layered over the fixture's global config. */
+  projectConfig?: string
   mode?: 'sticky-balanced' | 'fallback-first'
   /** The model every turn uses; `gpt-5.5` by default. */
   model?: string
@@ -500,6 +504,8 @@ async function runScenario(input: {
       2,
     ),
   )
+  if (input.projectConfig !== undefined)
+    writeFileSync(join(project, 'opencode.json'), input.projectConfig)
 
   const port = await freePort()
   const serverURL = `http://127.0.0.1:${port}`
@@ -514,7 +520,7 @@ async function runScenario(input: {
       String(port),
       '--print-logs',
       '--log-level',
-      'info',
+      input.projectConfig === undefined ? 'info' : 'debug',
     ],
     { cwd: project, env, stdout: 'pipe', stderr: 'pipe' },
   )
@@ -527,6 +533,7 @@ async function runScenario(input: {
   const exits: Array<number | null> = []
   let exported = ''
   let reportedModels: EditableModel[] = []
+  let reportedChunkTimeout: number | false | undefined
   try {
     await waitForServer(serverURL, server)
     if (input.poolLogin) {
@@ -678,6 +685,18 @@ async function runScenario(input: {
       )
       reportedModels = data.filter(({ providerID }) => providerID === 'openai')
     }
+    if (input.projectConfig !== undefined) {
+      const response = await fetch(`${serverURL}/api/provider/openai`, {
+        headers: { authorization: `Basic ${btoa(`opencode:${PASSWORD}`)}` },
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok)
+        throw new Error(`/api/provider/openai answered ${response.status}`)
+      const { data } = (await response.json()) as {
+        data: { settings?: { chunkTimeout?: number | false } }
+      }
+      reportedChunkTimeout = data.settings?.chunkTimeout
+    }
   } finally {
     server.kill('SIGTERM')
     const timer = setTimeout(() => server.kill('SIGKILL'), 15_000)
@@ -777,6 +796,10 @@ async function runScenario(input: {
   rmSync(root, { recursive: true, force: true })
   return {
     reportedModels,
+    reportedChunkTimeout,
+    configDiagnostics: serverLog.filter((line) =>
+      line.includes('configuration normalization diagnostic'),
+    ),
     routingAsks,
     billingReports,
     httpStreams: mock.httpStreams,
@@ -920,6 +943,50 @@ describe('limit host readiness', () => {
 })
 
 describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
+  test('legacy OpenAI chunkTimeout config reaches the native WebSocket provider without changing request bytes', async () => {
+    const scenario = {
+      transport: 'websocket',
+      accounts: ['A'],
+      turns: [{}],
+    } satisfies Parameters<typeof runScenario>[0]
+    const baseline = await runScenario({ ...scenario, projectConfig: '{}' })
+    const configured = await runScenario({
+      ...scenario,
+      projectConfig:
+        '{"provider":{"openai":{"options":{"chunkTimeout":300000}}}}',
+    })
+    const wireBytes = (result: ScenarioResult) =>
+      samplesOn(result, 'ws').map(({ bodyText }) =>
+        // Two separate sessions have different local paths, IDs and timestamps.
+        // Normalize only their values, leaving the rest of the wire bytes intact.
+        bodyText
+          .replaceAll(/oai-oc2-e2e-[\w-]+/g, 'oai-oc2-e2e-ROOT')
+          .replaceAll(
+            /("(?:prompt_cache_key|x-codex-installation-id|x-codex-window-id|x-codex-ws-stream-request-start-ms)":")[^"]+/g,
+            '$1value',
+          )
+          .replaceAll(
+            /(\\"(?:session_id|thread_id|turn_id|window_id)\\":\\")[^\\]+/g,
+            '$1value',
+          )
+          .replaceAll(/(\\"turn_started_at_unix_ms\\":)\d+/g, '$1time'),
+      )
+
+    verify(baseline, () => {
+      expect(baseline.exits).toEqual([0])
+      expect(baseline.reportedChunkTimeout).toBeUndefined()
+      expect(samplesOn(baseline, 'ws')).toHaveLength(1)
+      expectOnlyPoolAccountsOnWire(baseline)
+    })
+    verify(configured, () => {
+      expect(configured.exits).toEqual([0])
+      expect(configured.configDiagnostics).toEqual([])
+      expect(configured.reportedChunkTimeout).toBe(300_000)
+      expectOnlyPoolAccountsOnWire(configured)
+      expect(wireBytes(configured)).toEqual(wireBytes(baseline))
+    })
+  }, 240_000)
+
   test('Thalamus routing refuses both the cold primary and title without a send or retry', async () => {
     const result = await runScenario({
       transport: 'http',
