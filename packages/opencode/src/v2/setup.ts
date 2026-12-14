@@ -16,11 +16,11 @@
 //    While the switch is off nothing migrates. An install that is already
 //    migrated is served from its pool as below, without adoptions of later
 //    slot logins (OpenCode 1 runs none either). On one that is not, the
-//    plugin installs only gated hooks to refuse a cached pool placeholder:
-//    no login methods, model rules or vault. That install's accounts live in
-//    OpenCode 1's
-//    `auth.json` and openai-auth's legacy roster, which only OpenCode 1's
-//    request path can serve; OpenCode 2 keeps serving the ChatGPT login in
+//    plugin still sets the OpenAI reply idle default and installs gated hooks
+//    to refuse a cached pool placeholder: no login methods, model rules or
+//    vault. That install's accounts live in OpenCode 1's `auth.json` and
+//    openai-auth's legacy roster, which only OpenCode 1's request path can
+//    serve; OpenCode 2 keeps serving the ChatGPT login in
 //    its own credential table through its built-in OpenAI plugin, and no
 //    credential is read, copied or moved. Real host credentials pass through.
 // 3. This host's Claustrum vault connection (`OpenAiVault` in the core
@@ -178,7 +178,7 @@ const CLEANUP_PHASES = [
   ['migration lifecycle'],
   ['limits and pool'],
   ['sidebar'],
-  ['auth methods', 'model rules'],
+  ['auth methods', 'model rules', 'provider settings'],
   ['migration drain', 'pool drain', 'session saves', 'cache keep'],
   ['settings registration'],
   ['settings snapshot'],
@@ -330,7 +330,7 @@ export interface OpenAIAuthV2Options {
 
 type SetupContext = Pick<
   Plugin.Context,
-  'session' | 'event' | 'integration' | 'model'
+  'session' | 'event' | 'integration' | 'model' | 'provider'
 > &
   Partial<Pick<Plugin.Context, 'command' | 'location'>>
 
@@ -1003,6 +1003,18 @@ async function initializeOpenAIAuth(
   const fetchImpl = options.fetch ?? fetch
   const now = options.now ?? Date.now
   const migrationEnabled = options.poolMigration ?? POOL_MIGRATION_ENABLED
+
+  const providerSettings = await ctx.provider.transform((editor) => {
+    editor.update(OPENAI_PROVIDER_ID, (provider) => {
+      // Match Codex's 300 s stream_idle_timeout_ms. OpenCode can only set the
+      // limit provider-wide, not per credential.
+      if (provider.settings?.chunkTimeout === undefined) {
+        provider.settings ??= {}
+        provider.settings.chunkTimeout = 300_000
+      }
+    })
+  })
+  cleanup.defer('provider settings', () => providerSettings.dispose())
 
   if (!migrationEnabled && !poolMigrated(paths().configPath)) {
     log.info(

@@ -56,6 +56,11 @@ export type FakeModel = {
   variants?: Array<{ id: string; [key: string]: unknown }>
 }
 
+type FakeProvider = {
+  id: string
+  settings?: { chunkTimeout?: number | false; baseURL?: string }
+}
+
 export function fakeOpenCode2Host(
   options: {
     activeCredential?: Credential.Value
@@ -75,6 +80,7 @@ export function fakeOpenCode2Host(
   const hooks: Hook[] = []
   const methods: RegisteredMethod[] = [...(options.methods ?? [])]
   const modelTransforms: Array<(editor: unknown) => void> = []
+  const providerTransforms = new Set<(editor: unknown) => void>()
   // One queue per subscriber, filtered by the requested types the way the
   // host's bus delivers only matching events to a typed subscription.
   const subscribers = new Set<{
@@ -209,6 +215,12 @@ export function fakeOpenCode2Host(
         return registration()
       },
     },
+    provider: {
+      transform: async (callback: (editor: unknown) => void) => {
+        providerTransforms.add(callback)
+        return registration(() => providerTransforms.delete(callback))
+      },
+    },
   }
   return {
     ctx: ctx as never,
@@ -258,6 +270,19 @@ export function fakeOpenCode2Host(
       }
       for (const transform of modelTransforms) transform(editor)
       return models
+    },
+    transformProviders(providers: FakeProvider[]) {
+      const editor = {
+        update: (
+          providerID: string,
+          update: (provider: FakeProvider) => void,
+        ) => {
+          const provider = providers.find(({ id }) => id === providerID)
+          if (provider) update(provider)
+        },
+      }
+      for (const transform of providerTransforms) transform(editor)
+      return providers
     },
     /** Delivers a host event to subscribers and lets them process it. */
     async publish(type: string, data: unknown) {

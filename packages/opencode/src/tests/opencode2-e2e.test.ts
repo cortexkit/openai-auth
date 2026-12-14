@@ -323,6 +323,7 @@ async function runScenario(input: {
   preparePoolCredential?: boolean
   /** An independent project config, layered over the fixture's global config. */
   projectConfig?: string
+  inspectProvider?: boolean
   mode?: 'sticky-balanced' | 'fallback-first'
   /** The model every turn uses; `gpt-5.5` by default. */
   model?: string
@@ -685,7 +686,7 @@ async function runScenario(input: {
       )
       reportedModels = data.filter(({ providerID }) => providerID === 'openai')
     }
-    if (input.projectConfig !== undefined) {
+    if (input.inspectProvider) {
       const response = await fetch(`${serverURL}/api/provider/openai`, {
         headers: { authorization: `Basic ${btoa(`opencode:${PASSWORD}`)}` },
         signal: AbortSignal.timeout(15_000),
@@ -943,17 +944,18 @@ describe('limit host readiness', () => {
 })
 
 describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
-  test('legacy OpenAI chunkTimeout config reaches the native WebSocket provider without changing request bytes', async () => {
+  test('legacy OpenAI chunkTimeout config overrides the default without changing native WebSocket request bytes', async () => {
     const scenario = {
       transport: 'websocket',
       accounts: ['A'],
       turns: [{}],
+      inspectProvider: true,
     } satisfies Parameters<typeof runScenario>[0]
-    const baseline = await runScenario({ ...scenario, projectConfig: '{}' })
+    const baseline = await runScenario(scenario)
     const configured = await runScenario({
       ...scenario,
       projectConfig:
-        '{"provider":{"openai":{"options":{"chunkTimeout":300000}}}}',
+        '{"provider":{"openai":{"options":{"chunkTimeout":120000}}}}',
     })
     const wireBytes = (result: ScenarioResult) =>
       samplesOn(result, 'ws').map(({ bodyText }) =>
@@ -974,14 +976,14 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
 
     verify(baseline, () => {
       expect(baseline.exits).toEqual([0])
-      expect(baseline.reportedChunkTimeout).toBeUndefined()
+      expect(baseline.reportedChunkTimeout).toBe(300_000)
       expect(samplesOn(baseline, 'ws')).toHaveLength(1)
       expectOnlyPoolAccountsOnWire(baseline)
     })
     verify(configured, () => {
       expect(configured.exits).toEqual([0])
       expect(configured.configDiagnostics).toEqual([])
-      expect(configured.reportedChunkTimeout).toBe(300_000)
+      expect(configured.reportedChunkTimeout).toBe(120_000)
       expectOnlyPoolAccountsOnWire(configured)
       expect(wireBytes(configured)).toEqual(wireBytes(baseline))
     })

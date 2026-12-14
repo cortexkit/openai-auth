@@ -1120,6 +1120,29 @@ describe('OpenCode 2 entry: the pool migration', () => {
   }, 30_000)
 })
 
+it('defaults the OpenAI chunkTimeout without overriding explicit values', async () => {
+  const { host, stop } = await start(poolFiles(), { poolMigration: false })
+  expect(host.transformProviders([{ id: 'openai' }, { id: 'other' }])).toEqual([
+    { id: 'openai', settings: { chunkTimeout: 300_000 } },
+    { id: 'other' },
+  ])
+  const baseURL = 'https://example.com/v1'
+  for (const chunkTimeout of [120_000, false] as const) {
+    expect(
+      host.transformProviders([
+        { id: 'openai', settings: { baseURL, chunkTimeout } },
+      ]),
+    ).toEqual([{ id: 'openai', settings: { baseURL, chunkTimeout } }])
+  }
+  expect(
+    host.transformProviders([{ id: 'openai', settings: { baseURL } }]),
+  ).toEqual([{ id: 'openai', settings: { baseURL, chunkTimeout: 300_000 } }])
+  await stop()
+  expect(host.transformProviders([{ id: 'openai' }])).toEqual([
+    { id: 'openai' },
+  ])
+})
+
 describe('OpenCode 2 entry: models', () => {
   it('inherits Sol variants for Terra without replacing Terra overrides', async () => {
     const { host } = await startPool('main-first', [{ id: 'main' }])
