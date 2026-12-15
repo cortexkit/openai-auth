@@ -7,6 +7,11 @@ import {
   type RoutingRefusal,
   reportRouting,
 } from '@cortexkit/common-auth/routing-accessor'
+import {
+  providerLimitDuration,
+  providerResetAt,
+  rateLimitWindowName,
+} from './limit-windows'
 import { windowsFromQuotaMap } from './pool-quota'
 import { type PoolRoutingInput, planOrdered } from './pool-routing'
 import { type RoutingWaitInput, routingHoldWaitMaxS } from './routing-wait'
@@ -311,16 +316,6 @@ function resetFromRetryAfter(
   return Number.isFinite(date) ? date : undefined
 }
 
-function providerResetAt(absolute: unknown, relative: unknown, now: number) {
-  return typeof absolute === 'number' &&
-    Number.isFinite(absolute) &&
-    absolute > 0
-    ? absolute * 1000
-    : typeof relative === 'number' && Number.isFinite(relative) && relative > 0
-      ? now + relative * 1000
-      : undefined
-}
-
 /** Report only classified account exhaustion, never an HTTP status or error text alone. */
 export function reportVaultRoutingLimit(
   sessionId: string | undefined,
@@ -349,32 +344,49 @@ export function reportVaultRoutingLimit(
         : typeof detail?.window === 'string'
           ? detail.window
           : limit.window
-  const snapshot = windowsFromQuotaMap(options.quota)
-  const slot = named === 'primary' || named === 'secondary' ? named : undefined
-  const minutes = slot
-    ? Number(
-        options.headers?.get(`x-codex-${slot}-window-minutes`) ??
-          snapshot?.[slot]?.windowMinutes,
-      )
-    : undefined
-  const window = minutes === 300 ? '5h' : minutes === 10080 ? '7d' : named
-  if (window !== '5h' && window !== '7d') return undefined
-  const headerReset = slot
-    ? Number(options.headers?.get(`x-codex-${slot}-reset-at`)) * 1000
-    : NaN
-  const absolute = detail?.resets_at ?? failed?.resets_at
-  const relative = detail?.resets_in_seconds ?? failed?.resets_in_seconds
   const now = options.now ?? Date.now()
-  const providerReset = providerResetAt(absolute, relative, now)
-  const reset = limit.resetAt ?? providerReset
+  const duration = providerLimitDuration(
+    detail,
+    failed,
+    options.headers,
+    now,
+    named,
+  )
+  const slot = named === 'primary' || named === 'secondary' ? named : undefined
+  const window = duration
+    ? rateLimitWindowName(duration.windowMinutes)
+    : slot
+      ? rateLimitWindowName(
+          Number(
+            options.headers?.get(`x-codex-${slot}-window-minutes`) ??
+              windowsFromQuotaMap(options.quota)?.[slot]?.windowMinutes,
+          ),
+        )
+      : named
+  if (window !== '5h' && window !== '7d') return undefined
+  let reset = duration?.resetAt
+  if (!duration) {
+    reset =
+      (limit.resetAt !== undefined &&
+      Number.isFinite(limit.resetAt) &&
+      limit.resetAt > 0
+        ? limit.resetAt
+        : providerResetAt(
+            detail?.resets_at ?? failed?.resets_at,
+            detail?.resets_in_seconds ?? failed?.resets_in_seconds,
+            now,
+          )) ??
+      (slot
+        ? providerResetAt(
+            Number(options.headers?.get(`x-codex-${slot}-reset-at`)),
+            undefined,
+            now,
+          )
+        : undefined)
+  }
   const resetsAt =
-    reset !== undefined && Number.isFinite(reset) && reset > 0
-      ? reset
-      : Number.isFinite(headerReset) && headerReset > 0
-        ? headerReset
-        : options.headers
-          ? resetFromRetryAfter(options.headers, now)
-          : undefined
+    reset ??
+    (options.headers ? resetFromRetryAfter(options.headers, now) : undefined)
   reportRouting({
     sessionId,
     accountId: receipt.accountIdentity,
@@ -428,19 +440,12 @@ export function reportVaultRouting(
       typeof body.failed.rate_limit_reached_type === 'string'
         ? body.failed.rate_limit_reached_type
         : undefined
-    const provedWindow = frameWindow ?? usage
+    const provedWindow = usage ?? frameWindow
     if (status === 429 && provedWindow) {
-      const named =
-        frameWindow ??
-        (typeof detail?.rate_limit_reached_type === 'string'
-          ? detail.rate_limit_reached_type
-          : typeof detail?.window === 'string'
-            ? detail.window
-            : provedWindow)
       const exhausted = reportVaultRoutingLimit(
         sessionId,
         receipt,
-        { window: named, resetAt: response.limit?.resetAt },
+        { window: provedWindow, resetAt: response.limit?.resetAt },
         { headers, quota: response.quota, now: response.now, body: envelope },
       )
       if (exhausted) return { kind: 'exhausted', exhausted }

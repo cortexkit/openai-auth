@@ -16,6 +16,7 @@ function oc1HttpLimit(body: string, headers: Headers, now: number) {
   const parsed = parseRateLimitSignal(
     { ...(value && typeof value === 'object' ? value : {}), status: 429 },
     now,
+    headers,
   ) ?? { window: RATE_LIMIT_WINDOW }
   // A past positive body reset yields a zero hint, not the header's hint.
   // Preserve the actual reset for the mark resolver's named-cache fallback.

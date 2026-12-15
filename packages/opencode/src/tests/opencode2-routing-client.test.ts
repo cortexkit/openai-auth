@@ -1908,6 +1908,18 @@ test.each([
     next: 'vault:c',
   },
   {
+    name: 'exhausted: seven-day body duration',
+    status: 429,
+    headers: new Headers({
+      'X-Codex-Active-Limit': 'premium',
+      'X-Codex-Primary-Used-Percent': '100',
+      'X-Codex-Primary-Reset-At': '1797653101',
+    }),
+    code: 'usage_limit_reached',
+    next: 'vault:c',
+    bodyReset: 1797653100,
+  },
+  {
     name: 'exhausted: continue pick cannot be authorized',
     status: 429,
     headers: undefined,
@@ -1952,7 +1964,8 @@ test.each([
 ])(
   'OpenCode 2 routed HTTP $name uses the retry hook before another send',
   async (scenario) => {
-    const at = 1_900_000_000_000
+    const bodyReset = 'bodyReset' in scenario ? scenario.bodyReset : undefined
+    const at = bodyReset ? bodyReset * 1000 - 86400_000 : 1_900_000_000_000
     const events: unknown[] = []
     const hold = 'hold' in scenario ? scenario.hold : undefined
     const cannotAuthorize = 'refuseAuthorization' in scenario
@@ -2050,14 +2063,22 @@ test.each([
           ttlMs: hold.cap * 1000,
         })
       const exhausted = scenario.code === 'usage_limit_reached'
-      const payload = scenario.code
+      const payload = bodyReset
         ? {
             error: {
-              code: scenario.code,
-              ...(exhausted ? { window: '5h', resets_in_seconds: 30 } : {}),
+              type: 'usage_limit_reached',
+              limit_window_minutes: 10080,
+              resets_at: bodyReset,
             },
           }
-        : {}
+        : scenario.code
+          ? {
+              error: {
+                code: scenario.code,
+                ...(exhausted ? { window: '5h', resets_in_seconds: 30 } : {}),
+              },
+            }
+          : {}
       if (!('hostOnly' in scenario))
         await host.fire('http.response', {
           ...requestScope,
@@ -2098,8 +2119,8 @@ test.each([
                   account_id: 'account-b',
                   credential_id: 'credential-b',
                   outcome: 'exhausted',
-                  window: '5h',
-                  resets_at: at + 30_000,
+                  window: bodyReset ? '7d' : '5h',
+                  resets_at: bodyReset ? bodyReset * 1000 : at + 30_000,
                 },
               ],
               [
@@ -2111,9 +2132,9 @@ test.each([
                   exhausted: expect.objectContaining({
                     account: 'account-b',
                     credential_id: 'credential-b',
-                    limit_window: 'five_hour',
+                    limit_window: bodyReset ? 'seven_day' : 'five_hour',
                     observed_at_ms: at,
-                    resets_at_ms: at + 30_000,
+                    resets_at_ms: bodyReset ? bodyReset * 1000 : at + 30_000,
                   }),
                   candidates: expect.objectContaining({
                     accounts: expect.arrayContaining([
@@ -2172,6 +2193,21 @@ test.each([
     code: 'rate_limit_exceeded',
   },
   {
+    transport: 'ws',
+    frame: {
+      type: 'response.failed',
+      response: {
+        error: {
+          code: 'usage_limit_reached',
+          limit_window_minutes: 10080,
+          resets_in_seconds: 600_000,
+        },
+      },
+    },
+    code: undefined,
+    resetAfterMs: 600_000_000,
+  },
+  {
     transport: 'sse',
     frame: { type: 'error', error: { code: 'rate_limit_exceeded' } },
     code: 'rate_limit_exceeded',
@@ -2194,7 +2230,7 @@ test.each([
   },
 ])(
   'OC2 $transport classifies statusless $frame.type limits with code $code',
-  async ({ transport, frame, code }) => {
+  async ({ transport, frame, code, resetAfterMs }) => {
     const at = 1_900_000_000_000
     const asks: unknown[] = []
     const reports: Array<Record<string, unknown>> = []
@@ -2285,6 +2321,9 @@ test.each([
               outcome: 'exhausted',
               account_id: 'account-b',
               window: '7d',
+              ...(resetAfterMs !== undefined
+                ? { resets_at: at + resetAfterMs }
+                : {}),
             }),
       ])
     } finally {

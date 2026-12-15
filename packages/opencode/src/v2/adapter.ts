@@ -111,8 +111,10 @@ import {
   openAiResetWait,
   openAiSignalWindows,
   openAiTerminalFacts,
+  type ParsedOpenAiLimit,
   parseJwtClaims,
   placeStickyPin,
+  providerLimitDuration,
   quotaSnapshotPassesPolicy,
   type RoutingMode,
   recordSessionCompletion,
@@ -443,6 +445,7 @@ export interface OpenAILimitSignal extends LimitSignal {
   readonly observedAt: number
   readonly resetAt?: number
   readonly resetSource?: 'provider' | 'retry-after'
+  readonly windowMinutes?: number
 }
 
 export interface CodexEventVerdict extends EventVerdict<CodexQuotaReading> {
@@ -453,7 +456,7 @@ type QuotaReading = ReturnType<typeof windowsFromQuotaMap>
 type LimitReading = QuotaReading | (() => QuotaReading)
 
 function toLimit(
-  signal: { window: string; resetAt?: number },
+  signal: ParsedOpenAiLimit,
   now: number,
   status?: number,
   reading?: LimitReading,
@@ -467,6 +470,9 @@ function toLimit(
       now,
     ),
     observedAt: now,
+    ...(signal.windowMinutes !== undefined
+      ? { windowMinutes: signal.windowMinutes }
+      : {}),
     ...(signal.resetAt !== undefined
       ? { resetAt: signal.resetAt, resetSource: 'provider' as const }
       : {}),
@@ -496,15 +502,28 @@ export function limitOfEvent(
     return signal ? toLimit(signal, now, status, reading) : undefined
   }
   if (!isRecord(event.response)) return undefined
-  const failed = event.response.failed
-  if (isRecord(failed) && typeof failed.rate_limit_reached_type === 'string')
+  const failed = isRecord(event.response.failed)
+    ? event.response.failed
+    : undefined
+  const error = event.response.error
+  const named = failed?.rate_limit_reached_type
+  if (typeof named === 'string')
     return toLimit(
-      { window: failed.rate_limit_reached_type },
+      {
+        window: named,
+        ...(named === 'primary' || named === 'secondary'
+          ? providerLimitDuration(
+              isRecord(error) ? error : event.response,
+              failed,
+              undefined,
+              now,
+            )
+          : undefined),
+      },
       now,
       undefined,
       reading,
     )
-  const error = event.response.error
   if (isRecord(error)) {
     const code =
       typeof error.code === 'string'
@@ -518,7 +537,17 @@ export function limitOfEvent(
         { error: { ...error, type: code }, status },
         now,
       )
-      return toLimit(parsed ?? { window: code }, now, status, reading)
+      return toLimit(
+        {
+          ...(parsed ?? { window: code }),
+          ...(code === 'usage_limit_reached'
+            ? providerLimitDuration(error, failed, undefined, now)
+            : undefined),
+        },
+        now,
+        status,
+        reading,
+      )
     }
   }
   return undefined
@@ -564,6 +593,7 @@ function routedFrameLimit(
   event: Record<string, unknown>,
   observedAt: number,
   reading: LimitReading,
+  headers: () => Headers,
 ): OpenAILimitSignal | undefined {
   if (event.type !== 'error' && !vaultRoutingStreamFailed(event))
     return undefined
@@ -576,10 +606,10 @@ function routedFrameLimit(
     (value): value is string =>
       typeof value === 'string' && ROUTED_LIMIT_CODES.has(value),
   )
+  const failed = isRecord(response.failed) ? response.failed : undefined
   const named =
-    isRecord(response.failed) &&
-    typeof response.failed.rate_limit_reached_type === 'string'
-      ? response.failed.rate_limit_reached_type
+    typeof failed?.rate_limit_reached_type === 'string'
+      ? failed.rate_limit_reached_type
       : undefined
   if (status !== 429 && !code && !named) return undefined
   // Streaming transports can report a limit after HTTP 200, with no status in the frame.
@@ -591,6 +621,11 @@ function routedFrameLimit(
     {
       window: named ?? parsed?.window ?? RATE_LIMIT_WINDOW,
       resetAt: parsed?.resetAt,
+      ...(code === 'usage_limit_reached' ||
+      named === 'primary' ||
+      named === 'secondary'
+        ? providerLimitDuration(error, failed, headers(), observedAt, named)
+        : undefined),
     },
     observedAt,
     429,
@@ -2807,6 +2842,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           status,
         },
         receivedAt ?? at,
+        headers,
       )
       let feedback: VaultRoutingFeedback | undefined
       if (attempt.data?.kind === 'vault' && hasVaultRoutingAccessor()) {
@@ -2934,7 +2970,18 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         hasVaultRoutingAccessor() &&
         isRecord(event)
       ) {
-        const limit = routedFrameLimit(event, observedAt, readQuota)
+        let headers: Headers | undefined
+        const readHeaders = () =>
+          (headers ??= frameRoutingHeaders(
+            routingResponses.get(attempt)?.headers,
+            event,
+          ))
+        const limit = routedFrameLimit(
+          event,
+          observedAt,
+          readQuota,
+          readHeaders,
+        )
         if (limit) {
           verdict = { ...verdict, outputStarted: false, limit }
           if (!routingLimitsHandled?.has(attempt)) {
@@ -2943,10 +2990,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               attempt.data.receipt,
               {
                 status: limit.status ?? 429,
-                headers: frameRoutingHeaders(
-                  routingResponses.get(attempt)?.headers,
-                  event,
-                ),
+                headers: readHeaders(),
                 body: event,
                 limit: { window: limit.reason, resetAt: limit.resetAt },
                 quota: vault
@@ -3278,6 +3322,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             (limit.retryAfterMs !== undefined
               ? at + limit.retryAfterMs
               : undefined),
+          windowMinutes: signal.windowMinutes,
         },
         reading: quotaFor(accountId, fromVault),
         now: at,

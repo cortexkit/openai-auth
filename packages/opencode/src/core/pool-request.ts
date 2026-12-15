@@ -441,7 +441,7 @@ async function afterLimit(
       ? classifyOpenAiLimitBody({
           account,
           status: response.status,
-          headers: feedback ? undefined : response.headers,
+          headers: response.headers,
           body: feedback?.body ?? (await response.clone().text()),
           now: feedback?.observedAt ?? ctx.now(),
           reading,

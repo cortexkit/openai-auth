@@ -2145,9 +2145,14 @@ export async function CodexAuthPlugin(
                 )
               },
               // WS quota exhaustion is authoritative without a quota-API call.
-              // Admission errors supply their own reset; response.failed uses
-              // the cached named-window reset or the bounded default.
-              onRateLimitReached: (window, accountId, explicitResetAt) => {
+              // If the refusal carries no reset, use the cached named-window
+              // reset or a bounded default for the local mark.
+              onRateLimitReached: (
+                window,
+                accountId,
+                explicitResetAt,
+                windowMinutes,
+              ) => {
                 if (!accountId) {
                   // The loader always sets the internal quota-account header,
                   // so this should never fire today — but a future call site
@@ -2182,6 +2187,7 @@ export async function CodexAuthPlugin(
                     parsed: {
                       window,
                       resetAt: explicitResetAt,
+                      windowMinutes,
                     },
                     reading: rateLimitQuota(accountKey, true),
                     now,
@@ -2209,9 +2215,10 @@ export async function CodexAuthPlugin(
                 quotaManager.markRateLimited(
                   accountKey,
                   resetAt,
-                  named && freshQuotaEvidence(named.checkedAt, now)
-                    ? named.windowMinutes
-                    : undefined,
+                  windowMinutes ??
+                    (named && freshQuotaEvidence(named.checkedAt, now)
+                      ? named.windowMinutes
+                      : undefined),
                 )
                 logQ.debug('mid-stream rate limit mark', {
                   pid: process.pid,

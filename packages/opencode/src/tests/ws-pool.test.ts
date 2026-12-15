@@ -575,12 +575,13 @@ describe('createWebSocketFetch', () => {
     )
   })
 
-  test('marks an admission-time usage limit with the provider reset before rejecting the stream', async () => {
+  test('marks an admission-time usage limit with the provider reset and duration before rejecting the stream', async () => {
     const resetAtSeconds = 1_784_958_366
     const rateLimitCalls: Array<{
       window: string
       accountId?: string
       resetAt?: number
+      windowMinutes?: number
     }> = []
     await withFakeWebSocket(
       ({ message }) => ({
@@ -592,6 +593,7 @@ describe('createWebSocketFetch', () => {
                 type: 'usage_limit_reached',
                 message: 'The usage limit has been reached',
                 plan_type: 'team',
+                limit_window_minutes: 10080,
                 resets_at: resetAtSeconds,
                 eligible_promo: null,
                 resets_in_seconds: 514_504,
@@ -603,15 +605,9 @@ describe('createWebSocketFetch', () => {
       async () => {
         const websocketFetch = createWebSocketFetch({
           url: 'https://example.test/backend-api/codex/responses',
-          onRateLimitReached: ((
-            window: string,
-            accountId: string | undefined,
-            resetAt: number | undefined,
-          ) => {
-            rateLimitCalls.push({ window, accountId, resetAt })
-          }) as NonNullable<
-            Parameters<typeof createWebSocketFetch>[0]
-          >['onRateLimitReached'],
+          onRateLimitReached: (window, accountId, resetAt, windowMinutes) => {
+            rateLimitCalls.push({ window, accountId, resetAt, windowMinutes })
+          },
         })
 
         const response = await websocketFetch(
@@ -635,6 +631,7 @@ describe('createWebSocketFetch', () => {
             window: 'usage_limit_reached',
             accountId: 'main',
             resetAt: resetAtSeconds * 1000,
+            windowMinutes: 10080,
           },
         ])
         websocketFetch.close()

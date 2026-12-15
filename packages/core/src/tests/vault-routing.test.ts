@@ -702,6 +702,113 @@ function captureReports() {
   return reports
 }
 
+test('a proved seven-day usage limit reports exhaustion instead of backoff', () => {
+  const reports = captureReports()
+  const feedback = reportVaultRouting('session', receipt, {
+    status: 429,
+    body: {
+      error: {
+        type: 'usage_limit_reached',
+        limit_window_minutes: 10080,
+        resets_at: 1797653100,
+      },
+    },
+    headers: new Headers({
+      'X-Codex-Active-Limit': 'premium',
+      'X-Codex-Primary-Used-Percent': '100',
+      'X-Codex-Primary-Reset-At': '1797653101',
+    }),
+    backoff: true,
+  })
+
+  expect(reports).toEqual([
+    {
+      account_id: 'account-b',
+      credential_id: 'credential-b',
+      outcome: 'exhausted',
+      window: '7d',
+      resets_at: 1797653100000,
+    },
+  ])
+  expect(feedback).toMatchObject({
+    kind: 'exhausted',
+    exhausted: { limitWindow: 'seven_day', resetsAtMs: 1797653100000 },
+  })
+})
+
+test('body window minutes beat a named slot and use the relative provider reset', () => {
+  const reports = captureReports()
+  reportVaultRouting('session', receipt, {
+    status: 429,
+    headers: new Headers({
+      'x-codex-primary-window-minutes': '10080',
+      'x-codex-primary-reset-at': '1900000100',
+    }),
+    body: {
+      type: 'response.failed',
+      response: {
+        failed: {
+          rate_limit_reached_type: 'primary',
+          limit_window_minutes: 300,
+          resets_in_seconds: 30,
+        },
+      },
+    },
+    now: 1_900_000_000_000,
+    backoff: true,
+  })
+  expect(reports).toEqual([
+    {
+      account_id: 'account-b',
+      credential_id: 'credential-b',
+      outcome: 'exhausted',
+      window: '5h',
+      resets_at: 1_900_000_030_000,
+    },
+  ])
+})
+
+test.each([
+  { minutes: undefined, primary: '99.9', window: '5h' },
+  { minutes: 240, primary: '99.9' },
+  { minutes: undefined, primary: '100' },
+])(
+  'a proved limit with body minutes $minutes and primary usage $primary',
+  ({ minutes, primary, window }) => {
+    const reports = captureReports()
+    reportVaultRouting('session', receipt, {
+      status: 429,
+      headers: new Headers({
+        'x-codex-primary-used-percent': primary,
+        'x-codex-primary-window-minutes': '10080',
+        'x-codex-primary-reset-at': '1900000400',
+        'x-codex-secondary-used-percent': '100.0',
+        'x-codex-secondary-window-minutes': '300',
+        'x-codex-secondary-reset-at': '1900000100',
+        'retry-after': '7',
+      }),
+      body: {
+        error: { type: 'usage_limit_reached', limit_window_minutes: minutes },
+      },
+      now: 1_900_000_000_000,
+      backoff: true,
+    })
+    expect(reports).toEqual([
+      {
+        account_id: 'account-b',
+        credential_id: 'credential-b',
+        ...(window
+          ? { outcome: 'exhausted', window, resets_at: 1_900_000_100_000 }
+          : {
+              kind: 'transient_backoff',
+              provider_code: 'usage_limit_reached',
+              retry_at_ms: 1_900_000_007_000,
+            }),
+      },
+    ])
+  },
+)
+
 test('classified exhaustion resolves slot minutes and keeps parsed-reset precedence', () => {
   const reports = captureReports()
   reportVaultRoutingLimit(

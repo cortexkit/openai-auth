@@ -14,6 +14,11 @@ import {
   windowRouter,
 } from '@cortexkit/common-auth/limits'
 import { getFallbackStatuses, type OAuthQuotaSnapshot } from './accounts'
+import {
+  providerLimitDuration,
+  providerResetAt,
+  rateLimitWindowName,
+} from './limit-windows'
 import { isRecord } from './util/record'
 
 export const QUOTA_STALENESS_MS = 15 * 60_000
@@ -118,6 +123,7 @@ export function confirmedQuotaWindows(
 export interface ParsedOpenAiLimit {
   window: string
   resetAt?: number
+  windowMinutes?: number
 }
 
 /** Only named failed frames and usage_limit_reached prove exhaustion. */
@@ -127,6 +133,19 @@ export function openAiSignalWindows(
   reading: OAuthQuotaSnapshot | undefined,
   now: number,
 ): LimitWindow[] {
+  const duration = rateLimitWindowName(parsed.windowMinutes)
+  if (duration) {
+    return [
+      {
+        window: duration,
+        confirmed: true,
+        confirmedByReading: false,
+        resetAt: parsed.resetAt,
+        observedAt,
+        provenance: parsed.resetAt === undefined ? 'unproven' : 'provider',
+      },
+    ]
+  }
   const named = parsed.window === 'primary' || parsed.window === 'secondary'
   const window = named
     ? reading?.[parsed.window as 'primary' | 'secondary']
@@ -184,9 +203,8 @@ export function classifyOpenAiLimitBody(input: {
     : isRecord(root.error)
       ? root.error
       : root
-  const label = isRecord(failed?.failed)
-    ? failed.failed.rate_limit_reached_type
-    : undefined
+  const failure = isRecord(failed?.failed) ? failed.failed : undefined
+  const label = failure?.rate_limit_reached_type
   const type = typeof detail.type === 'string' ? detail.type : undefined
   const code = typeof detail.code === 'string' ? detail.code : undefined
   const reason =
@@ -209,22 +227,23 @@ export function classifyOpenAiLimitBody(input: {
     reason !== 'rate_limit_exceeded'
   )
     return undefined
-  const absolute = detail.resets_at
-  const relative = detail.resets_in_seconds
-  const resetAt =
-    typeof absolute === 'number' && Number.isFinite(absolute) && absolute > 0
-      ? absolute * 1000
-      : typeof relative === 'number' &&
-          Number.isFinite(relative) &&
-          relative > 0
-        ? input.now + relative * 1000
-        : undefined
+  const duration =
+    reason === 'usage_limit_reached' ||
+    reason === 'primary' ||
+    reason === 'secondary'
+      ? providerLimitDuration(detail, failure, input.headers, input.now, reason)
+      : undefined
   const confirms = failed || reason === 'usage_limit_reached'
   const windows = confirms
     ? openAiSignalWindows(
         {
           window: reason ?? 'rate_limit',
-          resetAt,
+          resetAt: providerResetAt(
+            detail.resets_at,
+            detail.resets_in_seconds,
+            input.now,
+          ),
+          ...duration,
         },
         input.now,
         input.reading,

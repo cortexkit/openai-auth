@@ -62,6 +62,7 @@ export interface CreateWebSocketFetchOptions {
     window: string,
     accountId: string | undefined,
     resetAt?: number,
+    windowMinutes?: number,
   ) => void
   /** Clean main-response completion only; prewarms and synthetic terminals do not count. */
   onComplete?: (
@@ -296,8 +297,8 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
     // history, even when it uses the same session, account and model.
     const key = `${sessionID}:${acctDisc}:${auxiliary ? `auxiliary:${turn.agent}` : 'conversation'}`
     const requestOnRateLimitReached = onRateLimitReached
-      ? (window: string, resetAt?: number) =>
-          onRateLimitReached(window, requestAccountId, resetAt)
+      ? (window: string, resetAt?: number, ...duration: [number?]) =>
+          onRateLimitReached(window, requestAccountId, resetAt, ...duration)
       : undefined
 
     const entry = pool.get(key) ?? {
@@ -507,6 +508,9 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
         requestOnRateLimitReached?.(
           admissionRateLimit.window,
           admissionRateLimit.resetAt,
+          ...(admissionRateLimit.windowMinutes === undefined
+            ? []
+            : ([admissionRateLimit.windowMinutes] as const)),
         )
       }
 
@@ -732,7 +736,11 @@ async function prewarm(
     sessionID?: string
     url?: string
     headers?: HeadersInit
-    onRateLimitReached?: (window: string, resetAt?: number) => void
+    onRateLimitReached?: (
+      window: string,
+      resetAt?: number,
+      windowMinutes?: number,
+    ) => void
     onDispatch?: () => void
   },
 ) {

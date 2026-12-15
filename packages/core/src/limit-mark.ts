@@ -61,9 +61,10 @@ export function openAiRateLimitCommand(input: {
       // Older builds don't recognize duration keys. If a probe is still
       // refused, the older build records its own account-wide mark.
       window: rateLimitWindowKey(
-        named && freshQuotaEvidence(named.checkedAt, input.now)
-          ? named.windowMinutes
-          : undefined,
+        input.parsed.windowMinutes ??
+          (named && freshQuotaEvidence(named.checkedAt, input.now)
+            ? named.windowMinutes
+            : undefined),
       ),
       cause: 'rate-limit',
       until: expiry,

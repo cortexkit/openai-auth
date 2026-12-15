@@ -6,6 +6,9 @@ import {
   isRecord,
   logInputTransformations,
   normalizeWsFrame,
+  type ParsedOpenAiLimit,
+  providerLimitDuration,
+  providerResetAt,
 } from '@cortexkit/openai-auth-core/internal'
 import { APICallError } from 'ai'
 import { DUMP_SESSION_HEADER } from './dump'
@@ -113,7 +116,11 @@ export interface StreamResponsesWebSocketOptions {
   /** Push per-turn quota from a codex.rate_limits in-band frame. */
   onQuota?: (s: Record<string, unknown>, frame: Record<string, unknown>) => void
   /** Called when the transport reports quota exhaustion for the current connection. */
-  onRateLimitReached?: (window: string, resetAt?: number) => void
+  onRateLimitReached?: (
+    window: string,
+    resetAt?: number,
+    windowMinutes?: number,
+  ) => void
 }
 
 export interface WrappedError {
@@ -586,6 +593,9 @@ export function streamResponsesWebSocket(
       options.onRateLimitReached?.(
         admissionRateLimit.window,
         admissionRateLimit.resetAt,
+        ...(admissionRateLimit.windowMinutes === undefined
+          ? []
+          : ([admissionRateLimit.windowMinutes] as const)),
       )
       options.onTerminal?.(event)
       options.onFirstEvent?.()
@@ -711,18 +721,26 @@ export function streamResponsesWebSocket(
     // this account; same-turn reroute there needs an upstream fix. The message
     // stays human-readable regardless.
     if (isRecord(event) && event.type === 'response.failed') {
-      const failed = isRecord(event.response)
-        ? (event.response as Record<string, unknown>).failed
-        : undefined
-      const label = isRecord(failed)
-        ? (failed as Record<string, unknown>).rate_limit_reached_type
-        : undefined
+      const response = isRecord(event.response) ? event.response : undefined
+      const failed = isRecord(response?.failed) ? response.failed : undefined
+      const detail = isRecord(response?.error) ? response.error : response
+      const label = failed?.rate_limit_reached_type
       if (typeof label === 'string') {
         completed = true
         cleanup()
         // Always mark the account (route future turns away from it), attributed
         // to THIS connection via the captured callback.
-        options.onRateLimitReached?.(label)
+        const duration =
+          label === 'primary' || label === 'secondary'
+            ? providerLimitDuration(detail, failed, undefined, Date.now())
+            : undefined
+        if (duration)
+          options.onRateLimitReached?.(
+            label,
+            duration.resetAt,
+            duration.windowMinutes,
+          )
+        else options.onRateLimitReached?.(label)
         options.onTerminal?.(event)
         const outcome = outputShape()
         if (outcome !== 'none') {
@@ -1029,55 +1047,38 @@ function parseWrappedError(
 export function parseRateLimitSignal(
   value: unknown,
   at = Date.now(),
-):
-  | {
-      window: string
-      resetAt?: number
-    }
-  | undefined {
+  headers?: Headers,
+): ParsedOpenAiLimit | undefined {
   if (typeof value === 'string') {
     try {
-      return parseRateLimitSignal(JSON.parse(value), at)
+      return parseRateLimitSignal(JSON.parse(value), at, headers)
     } catch {
       return undefined
     }
   }
   if (!isRecord(value)) return undefined
 
-  const causeSignal = parseRateLimitSignal(value.cause, at)
+  const causeSignal = parseRateLimitSignal(value.cause, at, headers)
   if (causeSignal) return causeSignal
-  const bodySignal = parseRateLimitSignal(value.body, at)
+  const bodySignal = parseRateLimitSignal(value.body, at, headers)
   if (bodySignal) return bodySignal
 
   const detail = isRecord(value.error) ? value.error : value
   const type = typeof detail.type === 'string' ? detail.type : undefined
+  const code = typeof detail.code === 'string' ? detail.code : undefined
   const status = value.status ?? value.status_code
   if (type !== 'usage_limit_reached' && status !== 429) return undefined
 
-  const resetsAtSeconds = detail.resets_at
-  const resetsInSeconds = detail.resets_in_seconds
-  const resetAt =
-    typeof resetsAtSeconds === 'number' &&
-    Number.isFinite(resetsAtSeconds) &&
-    resetsAtSeconds > 0
-      ? resetsAtSeconds * 1000
-      : typeof resetsInSeconds === 'number' &&
-          Number.isFinite(resetsInSeconds) &&
-          resetsInSeconds > 0
-        ? at + resetsInSeconds * 1000
-        : undefined
-
-  // The window names the limit for the mark's expiry. Only a `response.failed`
-  // frame names a quota window (`primary`, `secondary`); a 429 body names its
-  // error type or code instead. Codex's own client treats only
-  // `usage_limit_reached` (and the quota codes) as the account's usage limit,
-  // and every other 429 (`turn_rate_limit_exceeded`, `rate_limit_exceeded`, a
-  // body with no type) as a short rate limit retried after `Retry-After`. So a
-  // 429 never reports a quota window it doesn't name: if it did, its mark
-  // would take that window's cached reset, hours away, instead of its own
-  // `Retry-After` or the short default.
-  const code = typeof detail.code === 'string' ? detail.code : undefined
-  return { window: type ?? code ?? RATE_LIMIT_WINDOW, resetAt }
+  // A generic 429 must not borrow a quota window or its reset.
+  const duration =
+    type === 'usage_limit_reached' || code === 'usage_limit_reached'
+      ? providerLimitDuration(detail, undefined, headers, at)
+      : undefined
+  return {
+    window: type ?? code ?? RATE_LIMIT_WINDOW,
+    resetAt: providerResetAt(detail.resets_at, detail.resets_in_seconds, at),
+    ...duration,
+  }
 }
 
 /** The window of a 429 that names neither an error type nor a code. */

@@ -2055,51 +2055,68 @@ describe('refresh', () => {
 })
 
 describe('routing', () => {
-  test('OC1 vault HTTP writes the 429 mark under the served route for another owner', async () => {
-    await startDaemon({ 'oauth:openai:vault': vaultLogin('chatgpt-vault') })
-    enroll()
-    installWire()
-    const wire = globalThis.fetch
-    const sent: (string | null)[] = []
-    globalThis.fetch = (async (input, init) => {
-      if (!String(input).includes('/responses')) return wire(input, init)
-      sent.push(new Headers(init?.headers).get('authorization'))
-      return new Response('vault limited', {
-        status: 429,
-        headers: { 'retry-after': '1.5' },
-      })
-    }) as typeof fetch
-    const now = Date.now()
-    const time = spyOn(Date, 'now').mockReturnValue(now)
-    const { vault } = await plugin()
-    const send = await fetchOverride()
-    const pool = new PoolAccountSource({
-      paths: () => ({
-        configPath: files.configFile,
-        statePath: files.stateFile,
+  test.each([
+    { body: 'vault limited', window: 'account', delay: 1500 },
+    {
+      body: JSON.stringify({
+        error: {
+          type: 'usage_limit_reached',
+          limit_window_minutes: 10080,
+          resets_in_seconds: 600_000,
+        },
       }),
-      refreshProvider: async () => {
-        throw new Error('vault must not refresh the pool')
-      },
-      pullQuota: async () => {
-        throw new Error('vault must not poll the pool')
-      },
-    })
-    const reader = new OpenCodeLimitSource({ pool, vault })
-    try {
-      await reader.forRequest()
-      const [route] = vault.routes()
-      expect(route).toBeDefined()
-      const response = await request(send)
-      expect(response.status).toBe(429)
-      expect(await response.text()).toBe('vault limited')
-      expect(sent).toEqual([`Bearer ${VAULT_ACCESS}`])
-      expect(reader.marks()).toEqual(new Map([[route!.id, now + 1500]]))
-    } finally {
-      await reader.dispose()
-      time.mockRestore()
-    }
-  })
+      window: 'quota:10080',
+      delay: 600_000_000,
+    },
+  ])(
+    'OC1 vault HTTP writes the 429 mark $window under the served route for another owner',
+    async ({ body, window, delay }) => {
+      await startDaemon({ 'oauth:openai:vault': vaultLogin('chatgpt-vault') })
+      enroll()
+      installWire()
+      const wire = globalThis.fetch
+      const sent: (string | null)[] = []
+      globalThis.fetch = (async (input, init) => {
+        if (!String(input).includes('/responses')) return wire(input, init)
+        sent.push(new Headers(init?.headers).get('authorization'))
+        return new Response(body, {
+          status: 429,
+          headers: { 'retry-after': '1.5' },
+        })
+      }) as typeof fetch
+      const now = Date.now()
+      const time = spyOn(Date, 'now').mockReturnValue(now)
+      const { vault } = await plugin()
+      const send = await fetchOverride()
+      const pool = new PoolAccountSource({
+        paths: () => ({
+          configPath: files.configFile,
+          statePath: files.stateFile,
+        }),
+        refreshProvider: async () => {
+          throw new Error('vault must not refresh the pool')
+        },
+        pullQuota: async () => {
+          throw new Error('vault must not poll the pool')
+        },
+      })
+      const reader = new OpenCodeLimitSource({ pool, vault })
+      try {
+        await reader.forRequest()
+        const [route] = vault.routes()
+        expect(route).toBeDefined()
+        const response = await request(send)
+        expect(response.status).toBe(429)
+        expect(await response.text()).toBe(body)
+        expect(sent).toEqual([`Bearer ${VAULT_ACCESS}`])
+        expect(reader.marks()).toEqual(new Map([[route!.id, now + delay]]))
+        expect(reader.owner()?.snapshot()?.marks[0]?.key.window).toBe(window)
+      } finally {
+        await reader.dispose()
+        time.mockRestore()
+      }
+    },
+  )
 
   test('OC1 vault HTTP SSE forwards a quota frame under the response receipt', async () => {
     await startDaemon({ 'oauth:openai:vault': vaultLogin('chatgpt-vault') })

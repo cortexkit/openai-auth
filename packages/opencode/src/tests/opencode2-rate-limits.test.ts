@@ -829,7 +829,19 @@ describe('OC2 policy facts and numeric-only Retry-After', () => {
       }
     }
 
-  for (const [name, headers, error, hint, until] of [
+  for (const [name, headers, error, hint, until, window = 'account'] of [
+    [
+      'weekly usage duration and provider reset',
+      { 'retry-after': '5' },
+      {
+        type: 'usage_limit_reached',
+        limit_window_minutes: 10080,
+        resets_in_seconds: 600_000,
+      },
+      600_000_000,
+      T0 + 600_000_000,
+      'quota:10080',
+    ],
     [
       'absolute wins both fields and header',
       { 'retry-after': '5' },
@@ -918,7 +930,7 @@ describe('OC2 policy facts and numeric-only Retry-After', () => {
       })
       const snapshot = f.limits.owner()!.snapshot()!
       expect(snapshot.marks).toHaveLength(1)
-      expect(snapshot.marks[0]!.key.window).toBe('account')
+      expect(snapshot.marks[0]!.key.window).toBe(window)
       expect(snapshot.marks[0]!.entries[0]!.until).toBe(until)
       expect(snapshot.marks[0]!.entries[0]!.cause).toBe('rate-limit')
       await f.limits.owner()!.flush()

@@ -575,6 +575,89 @@ describe('Pi and the Claustrum vault', () => {
     })
   }
 
+  test.each([
+    { minutes: 10080, window: '7d', wireWindow: 'seven_day' },
+    { minutes: 300, window: '5h', wireWindow: 'five_hour' },
+  ])(
+    'Thalamus continues after a raw Pi 429 reporting $minutes minutes',
+    async ({ minutes, window, wireWindow }) => {
+      const asks: Record<string, unknown>[] = []
+      const reports = observeRouting((ask) => {
+        expect(codexTokens).toEqual([chatgptAccessToken('chatgpt-a')])
+        expect(
+          reports.filter((report) => report.outcome === 'exhausted'),
+        ).toHaveLength(1)
+        asks.push(ask)
+        return { account_id: 'chatgpt-b' }
+      })
+      daemon = await startMockDaemon({
+        directory: dir,
+        credentials: {
+          'oauth:openai:a': vaultLogin('chatgpt-a'),
+          'oauth:openai:b': vaultLogin('chatgpt-b'),
+        },
+      })
+      enroll()
+      const target = vault()
+      const runtime = runtimeWith(target, false, { now: () => 1797566700000 })
+      try {
+        await target.refresh()
+        await target.pollStale(0)
+        codexStatus = () => (codexTokens.length === 1 ? 429 : 200)
+        codexErrorBody = JSON.stringify({
+          error: {
+            type: 'usage_limit_reached',
+            limit_window_minutes: minutes,
+            resets_at: 1797653100,
+          },
+        })
+        codexReplyHeaders = {
+          'X-Codex-Active-Limit': 'premium',
+          'X-Codex-Primary-Used-Percent': '100',
+          'X-Codex-Primary-Reset-At': '1797653101',
+        }
+        const events = await send(runtime, {
+          sessionId: 'session-1',
+          maxRetries: 0,
+        })
+
+        expect(asks).toEqual([
+          expect.objectContaining({
+            mode: 'continue',
+            exhausted: expect.objectContaining({
+              account: 'chatgpt-a',
+              credential_id: 'oauth:openai:a',
+              limit_window: wireWindow,
+              resets_at_ms: 1797653100000,
+            }),
+          }),
+        ])
+        expect(
+          reports.filter(
+            (report) =>
+              report.outcome === 'exhausted' ||
+              report.kind === 'transient_backoff',
+          ),
+        ).toEqual([
+          {
+            account_id: 'chatgpt-a',
+            credential_id: 'oauth:openai:a',
+            outcome: 'exhausted',
+            window,
+            resets_at: 1797653100000,
+          },
+        ])
+        expect(codexTokens).toEqual(
+          ['chatgpt-a', 'chatgpt-b'].map((id) => chatgptAccessToken(id)),
+        )
+        expect(events.at(-1)?.type).toBe('done')
+      } finally {
+        await target.dispose()
+        await runtime.pool.dispose()
+      }
+    },
+  )
+
   for (const start of ['toolcall_start', 'text_delta'] as const) {
     test(`Thalamus reports a limit after ${start} without another routing action`, async () => {
       const asks: unknown[] = []
