@@ -145,8 +145,7 @@ export function orderedPlacement(
 
 /** Existing callbacks may return a promise for an in-progress quota poll. */
 export type QuotaReadingRequest =
-  | ((id: string) => void)
-  | ((id: string) => Promise<unknown> | undefined)
+  ((id: string) => void) | ((id: string) => Promise<unknown> | undefined)
 
 export interface PoolRoutingInput {
   /** OAuth rows openai-auth can send with, in roster order. */

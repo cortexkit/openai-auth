@@ -129,8 +129,7 @@ export interface ResetLocalAmbiguousOutcome {
 }
 
 export type ResetRedemptionOutcome =
-  | ResetConsumeOutcome
-  | ResetLocalAmbiguousOutcome
+  ResetConsumeOutcome | ResetLocalAmbiguousOutcome
 
 export type ResetSelectedCredit = ResetCredit | { id: string }
 

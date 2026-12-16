@@ -210,10 +210,7 @@ export function isValidApiBaseURL(value: string | undefined) {
  * written only from that menu, which needs a migrated install.
  */
 export type RoutingMode =
-  | 'ordered'
-  | 'main-first'
-  | 'fallback-first'
-  | 'sticky-balanced'
+  'ordered' | 'main-first' | 'fallback-first' | 'sticky-balanced'
 
 export type KillswitchThresholds = Partial<
   Record<QuotaWindowName | '5h' | '1w', number>

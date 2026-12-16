@@ -91,8 +91,7 @@ type RoutingChange = {
 }
 
 type Publication =
-  | RoutingChange
-  | { replayPins: ReadonlyMap<string, StickyPin> }
+  RoutingChange | { replayPins: ReadonlyMap<string, StickyPin> }
 
 class SidebarPublisher {
   private readonly producers = new Set<Producer>()

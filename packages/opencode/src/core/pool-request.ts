@@ -177,10 +177,7 @@ export interface PoolVaultRoutes {
 }
 
 export type NoCredentialCause =
-  | 'no-accounts'
-  | 'unusable'
-  | 'missing-main'
-  | VaultModeRefusal
+  'no-accounts' | 'unusable' | 'missing-main' | VaultModeRefusal
 
 // Keep these texts unchanged: OpenCode decides whether to retry a failed
 // request by matching the error message, so a reworded message could change

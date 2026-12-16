@@ -342,12 +342,7 @@ export interface PoolMigrationDeps {
 }
 
 export type SlotNothingKind =
-  | 'api'
-  | 'placeholder'
-  | 'empty'
-  | 'tombstone'
-  | 'slot-absent'
-  | 'declined'
+  'api' | 'placeholder' | 'empty' | 'tombstone' | 'slot-absent' | 'declined'
 
 type TransferWriteStep =
   | 'pool-initialize'

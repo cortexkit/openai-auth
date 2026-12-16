@@ -28,9 +28,7 @@ type Fields = Record<string, unknown>
 export type PreparedMirrorFrame = { text: string; body: Fields }
 
 type InvalidationReason =
-  | 'output-incomplete'
-  | 'provider-transformed'
-  | 'fields-changed'
+  'output-incomplete' | 'provider-transformed' | 'fields-changed'
 type Diagnostic = InvalidationReason | 'reasoning-reencrypted'
 type DoneItem = { index?: number; item?: Fields }
 type Head = {

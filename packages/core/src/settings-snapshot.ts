@@ -38,9 +38,7 @@ export interface SettingsSnapshot {
 }
 
 type ListSetting =
-  | 'killswitch_account_floors'
-  | 'quota_minimum_remaining'
-  | 'cache_keep_window'
+  'killswitch_account_floors' | 'quota_minimum_remaining' | 'cache_keep_window'
 
 const protectedSettings = [
   'killswitch_enabled',

@@ -128,8 +128,7 @@ export interface SettingsFenceBlocker {
 }
 
 export type SettingsFenceResult =
-  | { open: true }
-  | { open: false; blockers: SettingsFenceBlocker[] }
+  { open: true } | { open: false; blockers: SettingsFenceBlocker[] }
 
 export interface SettingsFenceOptions {
   stateHome?: string

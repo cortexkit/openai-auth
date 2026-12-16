@@ -298,8 +298,8 @@ async function useThalamusVault() {
     }
   }
   expect(await runtime.readAuthority()).toBe('host')
-  await runtime['vault'].refresh()
-  await runtime['vault'].pollStale(0)
+  await runtime.vault.refresh()
+  await runtime.vault.pollStale(0)
 }
 
 function setRoutingAccessor(accessor: unknown) {
@@ -373,6 +373,7 @@ async function httpRequest(
 }
 
 async function tickAtWarmLead(id = sessionId) {
+  // biome-ignore lint/complexity/useLiteralKeys: bracket access reaches the private cacheKeep member, which dot access cannot name
   const manager = runtime['cacheKeep'].manager
   const status = manager.status()
   const target = status.targets.find(({ sessionKey }) => sessionKey === id)
@@ -1396,6 +1397,7 @@ test.each(['sse', 'websocket-cached'] as const)(
       await openPiSettings({ cache_keep_enabled: { pi: true } }),
     )
     const id = `${sessionId}-transformed-${transport}`
+    // biome-ignore lint/complexity/useLiteralKeys: bracket access reaches the private cacheKeep member, which dot access cannot name
     const manager = runtime['cacheKeep'].manager
     const events = (turn: number) =>
       turn === 2
@@ -1751,9 +1753,11 @@ test('Pi keeps Lite warm at the configured HTTP endpoint with a fresh same-accou
   )
   expect(foreground.headers.get(liteHeader)).toBe('true')
   expect(JSON.parse(foreground.json).max_output_tokens).toBe(19)
+  // biome-ignore lint/complexity/useLiteralKeys: bracket access reaches the private cacheKeep member, which dot access cannot name
   await runtime['cacheKeep'].manager.tick()
   expect(warmRequests).toHaveLength(0)
   await tickAtWarmLead()
+  // biome-ignore lint/complexity/useLiteralKeys: bracket access reaches the private cacheKeep member, which dot access cannot name
   await runtime['cacheKeep'].manager.tick()
   expect(warmRequests).toHaveLength(1)
   const warm = warmRequests[0]!
@@ -1920,6 +1924,7 @@ test.each(['tool_waits', 'no wait', 'auto'] as const)(
     }))
     try {
       const foreground = await httpRequest({ sessionId })
+      // biome-ignore lint/complexity/useLiteralKeys: bracket access reaches the private cacheKeep member, which dot access cannot name
       const manager = runtime['cacheKeep'].manager
       const tickDue = async () => {
         const [target] = manager.status().targets
@@ -2005,6 +2010,7 @@ test.each(['account', 'identity', 'identity before first warm'])(
           chatgptAccessToken('another-login')
       await tickAtWarmLead()
       expect(warmRequests).toHaveLength(warmed ? 1 : 0)
+      // biome-ignore lint/complexity/useLiteralKeys: bracket access reaches the private cacheKeep member, which dot access cannot name
       expect(runtime['cacheKeep'].manager.status().tracked).toBe(0)
       expect(
         cacheReports.filter(

@@ -49,8 +49,7 @@ export interface VersionFenceBlocker {
 }
 
 export type VersionFenceResult =
-  | { open: true }
-  | { open: false; blockers: VersionFenceBlocker[] }
+  { open: true } | { open: false; blockers: VersionFenceBlocker[] }
 
 export interface VersionFenceOptions {
   /** The XDG state base; defaults to `$XDG_STATE_HOME` or `~/.local/state`. */

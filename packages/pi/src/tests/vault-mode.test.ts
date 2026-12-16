@@ -2105,9 +2105,11 @@ test('Pi skips local warming after enrollment and bills vault HTTP warms', async
     return NATIVE_ACCESS
   }
   const tick = async () => {
+    // biome-ignore lint/complexity/useLiteralKeys: bracket access reaches the private cacheKeep member, which dot access cannot name
     const { targets } = runtime['cacheKeep'].manager.status()
     expect(targets).toHaveLength(1)
     now = targets[0]!.cacheExpiresAt - 10_000
+    // biome-ignore lint/complexity/useLiteralKeys: bracket access reaches the private cacheKeep member, which dot access cannot name
     await runtime['cacheKeep'].manager.tick()
   }
   try {

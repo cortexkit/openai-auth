@@ -13,8 +13,7 @@ export type Parsed = {
 }
 export type Normalized = { name: string; data: Parsed }
 export type RetryDecision =
-  | { message: string; action?: Record<string, unknown> }
-  | undefined
+  { message: string; action?: Record<string, unknown> } | undefined
 
 const directory = join(import.meta.dir, 'opencode1-error-policy')
 const retry = readFileSync(join(directory, 'retry.ts.txt'), 'utf8')
