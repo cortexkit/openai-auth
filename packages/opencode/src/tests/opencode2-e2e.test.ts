@@ -59,7 +59,7 @@ import {
 import { installPackedPlugin, PACKAGE_NAME } from './fixtures/opencode2-pack'
 
 const ENABLED = process.env.OPENAI_AUTH_OPENCODE2_E2E === '1'
-export const OPENCODE_CLI_VERSION = '2.6.1'
+export const OPENCODE_CLI_VERSION = '2.6.3'
 const PLACEHOLDER = placeholderSecret('openai')
 const PASSWORD = 'openai-auth-e2e-loopback-only'
 const HOUR = 3600_000
@@ -1000,7 +1000,7 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
       inspectModels: true,
     })
     try {
-      // OpenCode 2.6.1 picks the first eligible Luna model for titles. Without
+      // OpenCode picks the first eligible Luna model for titles. Without
       // the filter it used gpt-6-luna-healthcare, which ChatGPT refuses.
       const titleModel = 'gpt-6-luna'
       expect(result.routingAsks.map((ask) => ask.modelId).sort()).toEqual([
