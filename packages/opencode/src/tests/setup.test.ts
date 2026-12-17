@@ -508,6 +508,8 @@ describe('setup', () => {
                     recordVersion: 1,
                     operations: ['read'],
                     createdAtMs: null,
+                    chargeBasis: 'unknown' as const,
+                    chargeBasisSource: 'unknown' as const,
                   },
                 ]
               : [],

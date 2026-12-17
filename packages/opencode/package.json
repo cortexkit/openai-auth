@@ -66,15 +66,15 @@
   },
   "devDependencies": {
     "@ai-sdk/openai": "3.0.88",
-    "@cortexkit/common-auth": "^0.71.0",
+    "@cortexkit/common-auth": "^0.71.1",
     "@cortexkit/openai-auth-core": "workspace:*",
     "@cortexkit/opencode-sidebar": "0.3.0",
     "@opencode/plugin": "2.5.1"
   },
   "dependencies": {
-    "@cortexkit/claustrum-client": "^0.27.0",
+    "@cortexkit/claustrum-client": "^0.27.1",
     "@cortexkit/private-files": "^0.2.2",
-    "@cortexkit/subc-client": "^0.28.0",
+    "@cortexkit/subc-client": "^0.29.0",
     "@opentui/core": ">=0.9.13",
     "@opentui/solid": ">=0.9.13",
     "ai": "^7.1.5",

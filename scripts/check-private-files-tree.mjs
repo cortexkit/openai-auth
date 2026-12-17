@@ -99,10 +99,10 @@ if (
 if (
   requireSubc &&
   (subc.size !== 1 ||
-    !Bun.semver.satisfies([...subc.values()][0] ?? '', '^0.28.0'))
+    !Bun.semver.satisfies([...subc.values()][0] ?? '', '^0.29.0'))
 ) {
   console.error(
-    'Expected exactly one physical @cortexkit/subc-client satisfying ^0.28.0',
+    'Expected exactly one physical @cortexkit/subc-client satisfying ^0.29.0',
   )
   console.error([...subc.entries()])
   process.exit(1)
