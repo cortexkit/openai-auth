@@ -38,6 +38,10 @@ import {
   waitForPi,
 } from '@cortexkit/common-auth/limits'
 import type { PiSlot } from '@cortexkit/common-auth/pi-slot'
+import {
+  SELECTION_WAIT_ENDED_MESSAGE,
+  SIGN_IN_REQUIRED_MESSAGE,
+} from '@cortexkit/common-auth/routing-accessor'
 import type { PoolRow, PoolStore } from '@cortexkit/common-auth/store'
 import type { ResetCreditsDeps } from '@cortexkit/openai-auth-core'
 import {
@@ -75,6 +79,7 @@ import {
   quotaSnapshotPassesPolicy,
   RESPONSES_LITE_HEADER,
   type RefreshAllQuotaResult,
+  ROUTING_WAIT_MESSAGES,
   type RoutingMode,
   recordSessionCompletion,
   redactCredentialError,
@@ -96,6 +101,7 @@ import {
   type VaultBillingChain,
   VaultBillingChainHistory,
   type VaultModeRefusal,
+  type VaultRoute,
   type VaultRoutingFeedback,
   vaultAccountName,
   vaultLimitsNamespace,
@@ -116,6 +122,8 @@ import {
   POOL_QUOTA_UNKNOWN_RETRY_SECONDS,
   type PoolBlock,
   type PoolRoutingInput,
+  planOrdered,
+  poolKillswitchVerdicts,
   vaultMainRouteId,
 } from '@cortexkit/openai-auth-core/pool-routing'
 import type {
@@ -155,6 +163,7 @@ import {
   type RouteAttempt,
   routablePoolRows,
   routePiRequest,
+  sendPiVaultTarget,
 } from './pool-request.ts'
 import { PiPoolSource, settleWithinBudget } from './pool-source.ts'
 import { piQuotaStatusText } from './quota-status.ts'
@@ -174,6 +183,7 @@ export const FIRST_READING_WAIT_MS = FIRST_QUOTA_READING_WAIT_MS
 /** Longest a request waits for a lock-free re-read of the account settings. */
 const STORAGE_READ_BUDGET_MS = 500
 const MAX_EFFORT_SESSIONS = 1024
+const PLACEMENT_WAIT_CAP_MS = 600_000
 const routingLog = createLogger('routing')
 
 type StreamSimple = (
@@ -248,6 +258,26 @@ interface PiRouteExecution {
 
 function piRequestKind(options: SimpleStreamOptions | undefined) {
   return options?.cacheRetention === 'none' ? 'generate' : 'primary'
+}
+
+function vaultPlacementInput(
+  routes: readonly VaultRoute[],
+  settings: AccountStorage | null,
+  now: number,
+): PoolRoutingInput {
+  // An absent or stale reading does not establish a floor breach.
+  const floorSettings = settings && {
+    ...settings,
+    quota: { ...settings.quota, failClosedOnUnknownQuota: false },
+  }
+  return {
+    rows: routes,
+    now,
+    killswitch: poolKillswitchVerdicts(routes, floorSettings, now),
+    rateLimitMarks: new Map(),
+    refreshBackoff: new Map(),
+    requestPull: () => {},
+  }
 }
 
 function isPiOutput(event: AssistantMessageEvent): boolean {
@@ -1127,6 +1157,97 @@ export class PiOpenAIRuntime {
     return outer
   }
 
+  private async chooseVaultPlacement(
+    modelId: string,
+    sessionId: string,
+    settings: AccountStorage | null,
+    requestSignal?: AbortSignal,
+  ) {
+    const routes = this.vault.routes().filter((route) => route.kind === 'oauth')
+    const routing = vaultPlacementInput(routes, settings, this.now())
+    if (
+      !routes.some(
+        ({ id, identity, credentialId }) =>
+          identity && credentialId && routing.killswitch.get(id) !== false,
+      )
+    )
+      return undefined
+
+    const deadline = new AbortController()
+    const signal = requestSignal
+      ? AbortSignal.any([requestSignal, deadline.signal])
+      : deadline.signal
+    let waitingForSelection = false
+    const timer = setTimeout(() => {
+      deadline.abort(
+        new Error(
+          waitingForSelection
+            ? SELECTION_WAIT_ENDED_MESSAGE
+            : VAULT_ROUTING_REFUSAL_MESSAGE,
+        ),
+      )
+    }, PLACEMENT_WAIT_CAP_MS)
+    timer.unref()
+    try {
+      const answer = await chooseVaultRouting({
+        vaultMode: true,
+        fresh: true,
+        sessionId,
+        request: { modelId, kind: 'primary', step: 'main' },
+        routes,
+        routing,
+        signal,
+        waitsForSelection: true,
+        capacityWait: {
+          now: this.now,
+          sleep: async (delayMs, signal, { reason }) => {
+            waitingForSelection = reason === 'selection'
+            const at = this.now()
+            const end = startVaultRoutingWait({
+              sessionId,
+              reason: 'account_free',
+              now: at,
+              nextMs: at + delayMs,
+            })
+            const setWorkingMessage = this.setWorkingMessage
+            try {
+              await (this.deps.waitForPi ?? waitForPi)(delayMs, {
+                signal,
+                setWorkingMessage: (message) =>
+                  setWorkingMessage?.(
+                    message && ROUTING_WAIT_MESSAGES.account_free,
+                  ),
+              })
+              signal?.throwIfAborted()
+              end?.('resumed')
+            } catch (error) {
+              end?.(requestSignal?.aborted ? 'cancelled' : 'abandoned')
+              throw error
+            } finally {
+              try {
+                setWorkingMessage?.()
+              } catch {}
+            }
+          },
+        },
+      })
+      signal.throwIfAborted()
+      if (answer === undefined) return undefined
+      if (typeof answer === 'string') {
+        const selected = routes.find((route) => route.id === answer)
+        if (selected?.identity && selected.credentialId) return selected
+        throw new Error(vaultModeRefusalText('vault-refused', this.vault.name))
+      }
+      throw new Error(
+        'refused' in answer && answer.refused.routingCode === 'auth_required'
+          ? SIGN_IN_REQUIRED_MESSAGE
+          : VAULT_ROUTING_REFUSAL_MESSAGE,
+      )
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   private async route(
     model: Model<Api>,
     context: Context,
@@ -1166,6 +1287,54 @@ export class PiOpenAIRuntime {
       if (!execution.wake) this.main.observeToken(options?.apiKey)
       await this.pool.current()
       await this.pool.prepareTokens(this.pool.peek().rows, settings)
+    }
+    // Pi labels its uncached helper streams, but does not mark turn boundaries.
+    const sessionId = options?.sessionId
+    let placement: VaultRoute | undefined
+    if (
+      authority === 'host' &&
+      !vaultRetry &&
+      !execution.wake &&
+      sessionId &&
+      piRequestKind(options) === 'primary' &&
+      hasVaultRoutingAccessor()
+    ) {
+      try {
+        placement = await this.chooseVaultPlacement(
+          model.id,
+          sessionId,
+          settings,
+          options?.signal,
+        )
+      } catch (error) {
+        if (options?.signal?.aborted) return { kind: 'vault-refused' }
+        throw error
+      }
+    }
+    const admitPlacement = (settings: AccountStorage | null) => {
+      if (!placement) return undefined
+      const live = this.vault
+        .routes()
+        .find((route) => route.id === placement.id)
+      if (
+        live?.kind !== 'oauth' ||
+        live.identity !== placement.identity ||
+        live.credentialId !== placement.credentialId
+      )
+        return undefined
+      const routing = vaultPlacementInput([live], settings, this.now())
+      if (routing.killswitch.get(live.id) === false) return undefined
+      const account: RouteAccount = { ...live, token: undefined, vault: true }
+      // Local quota classifies billing, but cannot veto or replace the pick.
+      const plan = planOrdered({
+        ...routing,
+        placement: 'roster',
+        mainId: null,
+      })
+      return {
+        account: { ...account, accountKey: this.accountKey(account) },
+        tier: plan.kind === 'send' ? plan.tiers[account.id] : undefined,
+      }
     }
     const mode: RoutingMode = settings?.routing?.mode ?? 'main-first'
     let vaultRefused = false
@@ -1229,16 +1398,30 @@ export class PiOpenAIRuntime {
                   vaultUnreachable = true
                 },
                 tier === 'free',
-                vaultRetry &&
+                (placement || vaultRetry) &&
                   (async (receipt) => {
                     const authority = await this.readAuthority()
                     unreadableDuringRetry = authority === 'unreadable'
+                    if (placement) {
+                      if (
+                        authority !== 'host' ||
+                        options?.signal?.aborted ||
+                        receipt.credentialId !== placement.credentialId ||
+                        receipt.accountIdentity !== placement.identity
+                      )
+                        return false
+                      const admitted = admitPlacement(
+                        this.settings(await this.storage()),
+                      )
+                      return admitted ? admitted.tier : false
+                    }
                     return (
+                      !!vaultRetry &&
                       (authority === 'host' || authority === 'vault') &&
                       !options?.signal?.aborted &&
                       receipt.credentialId === vaultRetry.credentialId &&
                       receipt.accountIdentity === vaultRetry.identity &&
-                      admitPiVaultRetry(route, vaultRetry)?.tier
+                      (admitPiVaultRetry(route, vaultRetry)?.tier ?? false)
                     )
                   }),
               ).then((attempt) => {
@@ -1345,7 +1528,13 @@ export class PiOpenAIRuntime {
         info: (message, data) => routingLog.info(message, data),
       },
     }
-    const result = await routePiRequest(route, vaultRetry)
+    const admitted =
+      placement && admitPlacement(this.settings(await this.storage()))
+    const result = placement
+      ? admitted
+        ? await sendPiVaultTarget(route, admitted.account, admitted.tier)
+        : { kind: 'vault-refused' as const }
+      : await routePiRequest(route, vaultRetry)
     if (result.kind === 'vault-refused' && unreadableDuringRetry)
       return unreadableRefusal
     const unreachableRefusal =
@@ -1357,6 +1546,16 @@ export class PiOpenAIRuntime {
         kind: 'blocked',
         block: { reason: 'no-credential' },
         refusal: unreachableRefusal,
+      }
+    if (
+      result.kind === 'vault-refused' &&
+      placement &&
+      (!admitted || vaultRefused)
+    )
+      return {
+        kind: 'blocked',
+        block: { reason: 'no-credential' },
+        refusal: 'vault-refused',
       }
     if (result.kind === 'blocked') {
       // Vault mode never falls back to a local account: a request no vault
@@ -1929,7 +2128,7 @@ export class PiOpenAIRuntime {
       async (token, attempt) => {
         if (revalidate) {
           const tier = await revalidate(attempt)
-          if (!tier) {
+          if (tier === false) {
             last = undefined
             return new Response(null, { status: 200 })
           }

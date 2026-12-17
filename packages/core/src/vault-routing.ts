@@ -21,6 +21,7 @@ export interface VaultRoutingRequest {
   modelId: string
   kind: string
   retry?: boolean
+  step?: AskRoutingInput['step']
 }
 
 interface VaultRoutingRoute {
@@ -146,7 +147,6 @@ async function askUntilCapacity<Candidate extends RoutingCandidate>(
 /**
  * Placement offers every eligible vault login that passes the user's floors.
  * A continue still uses the local plan to find alternatives to the exhausted account.
- * Pi asks only on continuation; its stream has no marker for a new user turn.
  */
 export async function chooseVaultRouting(input: {
   vaultMode: boolean
@@ -253,6 +253,7 @@ export async function chooseVaultRouting(input: {
           {
             ...ask,
             requestId: crypto.randomUUID(),
+            ...(request.step ? { step: request.step } : {}),
             ...(input.waitsForSelection ? { waitsForSelection: true } : {}),
           },
           input.capacityWait,

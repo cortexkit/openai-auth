@@ -21,6 +21,7 @@ import type { PolicyFacts } from '@cortexkit/common-auth/limits'
 import { projectQuota } from '@cortexkit/common-auth/quota'
 import {
   type AccountPaths,
+  KILLSWITCH_FLOORS_SCHEMA,
   mutateAccounts,
   OpenAiVault,
   type RoutingMode,
@@ -36,7 +37,11 @@ import {
   type SimpleStreamOptions,
 } from '@earendil-works/pi-ai'
 import { closeOpenAICodexWebSocketSessions } from '@earendil-works/pi-ai/api/openai-codex-responses'
-import { streamSimple } from '@earendil-works/pi-ai/compat'
+import {
+  isRetryableAssistantError,
+  streamSimple,
+} from '@earendil-works/pi-ai/compat'
+import { installVaultRelay } from '../../../core/src/tests/fixtures/host-vault.ts'
 import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import {
   chatgptAccessToken,
@@ -90,12 +95,12 @@ function sseOk(): Response {
   })
 }
 
-function whamOk(): Response {
+function whamOk(used = 10): Response {
   const resetAt = Math.floor((Date.now() + 7_200_000) / 1000)
   return Response.json({
     rate_limit: {
       primary_window: {
-        used_percent: 10,
+        used_percent: used,
         limit_window_seconds: 18_000,
         reset_at: resetAt,
       },
@@ -113,6 +118,7 @@ let paths: AccountPaths
 let stateDir: string
 let daemon: MockDaemon
 let codexTokens: string[]
+let codexBodies: (BodyInit | null | undefined)[]
 let codexStatus: (token: string) => number
 let codexReplyHeaders: Record<string, string>
 let codexErrorBody: string
@@ -126,6 +132,7 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     ''
   if (url === CODEX_URL) {
     codexTokens.push(token)
+    codexBodies.push(init?.body)
     const status = codexStatus(token)
     const response =
       status === 200 ? sseOk() : new Response(codexErrorBody, { status })
@@ -133,7 +140,8 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       response.headers.set(name, value)
     return response
   }
-  if (url === WHAM_URL) return whamOk()
+  if (url === WHAM_URL)
+    return whamOk(token === chatgptAccessToken('chatgpt-below-floor') ? 75 : 10)
   return new Response('unexpected', { status: 500 })
 }) as typeof fetch
 
@@ -145,6 +153,7 @@ beforeEach(() => {
   }
   stateDir = join(dir, 'vault')
   codexTokens = []
+  codexBodies = []
   codexStatus = () => 200
   codexReplyHeaders = {}
   codexErrorBody = '{}'
@@ -239,6 +248,270 @@ function errorMessage(events: AssistantMessageEvent[]) {
   const event = events.at(-1)
   return event?.type === 'error' ? event.error.errorMessage : undefined
 }
+
+const placementOptions = { sessionId: 'session-1', maxRetries: 0 }
+const placementAsk = expect.objectContaining({
+  provider: 'openai',
+  modelId: MODEL.id,
+  step: 'main',
+  refusals: true,
+  waits_for_selection: true,
+  waits_for_capacity: true,
+})
+
+async function withHostedPlacement(
+  run: (runtime: PiOpenAIRuntime, target: OpenAiVault) => Promise<void>,
+  extras: typeof daemon.credentials = {},
+  deps: Partial<PiOpenAIRuntimeDeps> = {},
+) {
+  daemon = await startMockDaemon({
+    directory: dir,
+    credentials: {
+      'chatgpt:openai': vaultLogin('chatgpt-main'),
+      'chatgpt:openai:live': vaultLogin('chatgpt-live'),
+      ...extras,
+    },
+  })
+  const relay = await installVaultRelay(daemon.connectionFile)
+  const target = vault()
+  const runtime = runtimeWith(target, false, deps)
+  try {
+    expect(await runtime.readAuthority()).toBe('host')
+    await target.refresh()
+    await target.pollStale(0)
+    await run(runtime, target)
+  } finally {
+    await runtime.dispose()
+    await relay.close()
+  }
+}
+
+describe('Pi Thalamus placement', () => {
+  test('the first send uses the routing pick instead of vault order', async () => {
+    const asks: unknown[] = []
+    const sentAtAsk: number[] = []
+    const reports = observeRouting((ask) => {
+      asks.push(ask)
+      sentAtAsk.push(codexTokens.length)
+      return { account_id: 'chatgpt-live' }
+    })
+    await withHostedPlacement(async (runtime) => {
+      expect((await send(runtime, placementOptions)).at(-1)?.type).toBe('done')
+      expect(asks).toEqual([placementAsk])
+      expect(sentAtAsk).toEqual([0])
+      expect(codexTokens).toEqual([chatgptAccessToken('chatgpt-live')])
+      expect(reports).toContainEqual(
+        expect.objectContaining({
+          outcome: 'served',
+          account_id: 'chatgpt-live',
+        }),
+      )
+    })
+  })
+
+  test('a second step in the same session asks again and keeps the routing pick', async () => {
+    const asks: unknown[] = []
+    observeRouting((ask) => {
+      asks.push(ask)
+      return { account_id: 'chatgpt-live' }
+    })
+    await withHostedPlacement(async (runtime) => {
+      await setMode('sticky-balanced')
+      await send(runtime, placementOptions)
+      await send(runtime, placementOptions)
+      expect(asks).toEqual([placementAsk, placementAsk])
+      expect(codexTokens).toEqual(
+        Array(2).fill(chatgptAccessToken('chatgpt-live')),
+      )
+    })
+  })
+
+  test.each([
+    {
+      routingCode: 'other',
+      message: 'Thalamus routing declined this request, so it was not sent.',
+    },
+    {
+      routingCode: 'auth_required',
+      message:
+        'The account for this agent needs a new sign-in. Sign in again, then send the message again.',
+    },
+  ])(
+    'the $routingCode refusal stops without triggering Pi retry',
+    async ({ routingCode, message }) => {
+      const asks: unknown[] = []
+      observeRouting((ask) => {
+        asks.push(ask)
+        return {
+          refused: {
+            code: 'account_selection_refused',
+            routing_code: routingCode,
+            retry_after_secs: 1,
+            message: '503 rate limit for private account',
+          },
+        }
+      })
+      await withHostedPlacement(async (runtime) => {
+        const event = (await send(runtime, placementOptions)).at(-1)
+        expect(event?.type === 'error' && event.error.errorMessage).toBe(
+          message,
+        )
+        if (event?.type !== 'error') throw new Error('Expected Pi stream error')
+        expect(isRetryableAssistantError(event.error)).toBe(false)
+        expect(
+          isRetryableAssistantError({
+            ...event.error,
+            errorMessage: '503 rate limit',
+          }),
+        ).toBe(true)
+        expect(asks).toEqual([placementAsk])
+        expect(codexTokens).toEqual([])
+      })
+    },
+  )
+
+  test('candidates omit a vault-declined login and a login below an enabled floor', async () => {
+    const asks: Record<string, unknown>[] = []
+    observeRouting((ask) => {
+      asks.push(ask)
+      return { account_id: 'chatgpt-live' }
+    })
+    await mutateAccounts((settings) => {
+      settings.killswitch = {
+        enabled: true,
+        schema: KILLSWITCH_FLOORS_SCHEMA,
+        defaults: { primary: 50 },
+      }
+      settings.quota = { enabled: true, failClosedOnUnknownQuota: true }
+      return settings
+    }, paths)
+    await withHostedPlacement(
+      async (runtime, target) => {
+        daemon.credentials['chatgpt:openai:unread'] =
+          vaultLogin('chatgpt-unread')
+        await target.refresh()
+        await send(runtime, placementOptions)
+        expect(asks).toHaveLength(1)
+        const candidates = asks[0]?.candidates as
+          | { accounts: { account_id: string; credential_id: string }[] }
+          | undefined
+        expect(
+          candidates?.accounts.toSorted((a, b) =>
+            a.account_id.localeCompare(b.account_id),
+          ),
+        ).toEqual([
+          { account_id: 'chatgpt-live', credential_id: 'chatgpt:openai:live' },
+          { account_id: 'chatgpt-main', credential_id: 'chatgpt:openai' },
+          {
+            account_id: 'chatgpt-unread',
+            credential_id: 'chatgpt:openai:unread',
+          },
+        ])
+        expect(codexTokens).toEqual([chatgptAccessToken('chatgpt-live')])
+      },
+      {
+        'chatgpt:openai:declined': {
+          ...vaultLogin('chatgpt-declined'),
+          state: 'declined',
+        },
+        'chatgpt:openai:floor': vaultLogin('chatgpt-below-floor'),
+      },
+    )
+  })
+
+  test('a routing pick that left the vault roster is not replaced', async () => {
+    await withHostedPlacement(async (runtime, target) => {
+      observeRouting(async () => {
+        delete daemon.credentials['chatgpt:openai:live']
+        await target.refresh()
+        return { account_id: 'chatgpt-live' }
+      })
+      expect(errorMessage(await send(runtime, placementOptions))).toBe(
+        'Request refused locally: the credential vault did not authorize an account, and local accounts are not used while this host is connected to it. Check the accounts in the vault, or disconnect this host from the vault.',
+      )
+      expect(codexTokens).toEqual([])
+    })
+  })
+
+  test.each(['silence', 'deadline'] as const)(
+    'selection wait followed by %s does not send',
+    async (end) => {
+      let expire: (() => void) | undefined
+      const setTimer = globalThis.setTimeout
+      const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((
+        callback: () => void,
+        delay?: number,
+        ...args: unknown[]
+      ) => {
+        if (delay === 600_000) expire = callback
+        return setTimer(callback, delay, ...args)
+      }) as typeof setTimeout)
+      let asks = 0
+      let waits = 0
+      observeRouting(() => {
+        asks++
+        return asks === 1
+          ? {
+              refused: {
+                code: 'account_selection_refused',
+                routing_code: 'account_selection_unavailable',
+                retry_after_secs: 3,
+              },
+            }
+          : undefined
+      })
+      try {
+        await withHostedPlacement(
+          async (runtime) => {
+            const event = (await send(runtime, placementOptions)).at(-1)
+            expect(event?.type === 'error' && event.error.errorMessage).toBe(
+              end === 'deadline'
+                ? 'No account is available yet. The wait for an account ended; send the message again to keep waiting.'
+                : 'Thalamus routing declined this request, so it was not sent.',
+            )
+            if (event?.type !== 'error')
+              throw new Error('Expected Pi stream error')
+            expect(isRetryableAssistantError(event.error)).toBe(false)
+            expect(waits).toBe(1)
+            expect(asks).toBe(end === 'deadline' ? 1 : 2)
+            expect(codexTokens).toEqual([])
+          },
+          {},
+          {
+            waitForPi: async (delay) => {
+              expect(delay).toBe(3_000)
+              waits++
+              if (end === 'deadline') expire?.()
+              return end === 'deadline' ? 'aborted' : 'elapsed'
+            },
+          },
+        )
+      } finally {
+        timer.mockRestore()
+      }
+    },
+  )
+
+  test('no accessor keeps vault order, and routing silence sends the same result', async () => {
+    Reflect.deleteProperty(globalThis, routingKey)
+    await withHostedPlacement(async (runtime) => {
+      const first = (await send(runtime, placementOptions)).at(-1)
+      expect(first?.type === 'done' && first.message.content).toMatchObject([
+        { type: 'text', text: 'hi' },
+      ])
+      observeRouting(() => undefined)
+      const silent = (await send(runtime, placementOptions)).at(-1)
+      expect(silent?.type === 'done' && silent.message.content).toEqual(
+        first?.type === 'done' && first.message.content,
+      )
+      expect(codexTokens).toEqual(
+        Array(2).fill(chatgptAccessToken('chatgpt-main')),
+      )
+      expect(typeof codexBodies[0]).toBe('string')
+      expect(codexBodies[1]).toBe(codexBodies[0])
+    })
+  })
+})
 
 function flushCacheTouches() {
   // Cache touches use a deferred timer; queue another timer behind them.

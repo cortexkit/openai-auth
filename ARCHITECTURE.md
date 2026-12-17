@@ -127,7 +127,7 @@ Hosted mode follows `vaultAuthority` from common-auth. When the environment has 
 
 The ordered modes try the next admitted account on a configured fallback status (default 401, 403 and 429). Sticky-balanced keeps a session on its pin until the account is confirmed unable to serve. It places a new session on the account with the least quota pressure, including pending placements (`packages/core/src/pool-session-pins.ts`). OpenCode 2 selects before it sees the request body, so it counts placements in equal units rather than measuring input bytes. Pins live in `sidebar-state.json` for seven days on OpenCode 1. OpenCode 2 keeps them in memory (`v2/pins.ts`) and only projects them to the sidebar file. Pi keeps them in memory for the process.
 
-On OpenCode 2 in vault mode, when Thalamus's routing accessor (`globalThis[Symbol.for('cortexkit.routing')]`) is present, routing decides which vault account serves (`packages/core/src/vault-routing.ts`, `v2/adapter.ts`). OpenCode 1 doesn't ask, because Thalamus never starts an OpenCode 1 host. Pi doesn't ask, because its requests carry no marker of what they are for.
+On OpenCode 2 in vault mode, when Thalamus's routing accessor (`globalThis[Symbol.for('cortexkit.routing')]`) is present, routing decides which vault account serves (`packages/core/src/vault-routing.ts`, `v2/adapter.ts`). OpenCode 1 doesn't ask, because Thalamus never starts an OpenCode 1 host.
 
 - **Placement:** a session's first request of any kind asks, and so does the first primary request of every user turn, offering every vault account the vault serves and the user's killswitch floors allow, including accounts with no quota reading. A title asks but never records its account. Tool steps and other requests in the turn follow the turn's account without asking.
 - **Final pick:** routing's answer is the account used, whatever the plugin's own quota plan says. If the vault won't authorize it, the request stops with the fixed vault-mode refusal instead of falling back to the local order. A routing refusal stops it too. With no answer, the session keeps its account, or the plugin chooses when it has none.
@@ -135,6 +135,7 @@ On OpenCode 2 in vault mode, when Thalamus's routing accessor (`globalThis[Symbo
 - **Proved 5h/7d limits:** reported as `exhausted`, then asked again with `mode: 'continue'`. Routing answers with another account, a hold on this one within openai-auth's own wait cap, or a refusal. A hold longer than the cap stops the request.
 - **Refused bodies:** a vault-served 403/429 body is read at most 64 KiB within 2 s. Past either bound the host gets a fixed diagnostic text instead of a cut body.
 - **No accessor:** nothing changes and nothing is parsed.
+- **Pi:** when Thalamus owns the vault connection, Pi asks before every primary stream because Pi does not mark user-turn boundaries. Explicitly uncached helper streams do not ask for placement. Pi offers the vault's usable subscription logins except those below the minimum remaining quota enforced by an enabled killswitch. It uses routing's pick without falling back to a local pin or order. An initial missing answer keeps Pi's own placement; a routing refusal ends the request. Continuation after a proved usage limit still uses `mode: 'continue'`.
 
 ## Limits and same-account waits
 

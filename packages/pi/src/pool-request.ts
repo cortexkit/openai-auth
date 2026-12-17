@@ -546,6 +546,23 @@ async function afterVaultLimit<A extends RouteAttempt>(
     )
 }
 
+/** A routing pick may get a continuation, but never a local fallback. */
+export async function sendPiVaultTarget<A extends RouteAttempt>(
+  ctx: PiRouteContext<A>,
+  account: RouteAccount,
+  tier?: AdmissionTier,
+): Promise<PiRouteResult<A>> {
+  const attempt = await ctx.send(account, tier)
+  if (!attempt) return { kind: 'vault-refused' }
+  return (
+    (await afterVaultLimit(ctx, account, attempt)) ?? {
+      kind: 'sent',
+      attempt,
+      accountId: account.id,
+    }
+  )
+}
+
 /** Routes one request and sends it with the chosen account(s). */
 export async function routePiRequest<A extends RouteAttempt>(
   ctx: PiRouteContext<A>,
@@ -554,16 +571,7 @@ export async function routePiRequest<A extends RouteAttempt>(
   if (vaultRetry) {
     const admitted = admitPiVaultRetry(ctx, vaultRetry)
     if (!admitted) return { kind: 'vault-refused' }
-    const { account, tier } = admitted
-    const attempt = await ctx.send(account, tier)
-    if (!attempt) return { kind: 'vault-refused' }
-    return (
-      (await afterVaultLimit(ctx, account, attempt)) ?? {
-        kind: 'sent',
-        attempt,
-        accountId: account.id,
-      }
-    )
+    return sendPiVaultTarget(ctx, admitted.account, admitted.tier)
   }
   let accounts = ctx.accounts()
   const firstReading = waitForFirstQuotaReading(
