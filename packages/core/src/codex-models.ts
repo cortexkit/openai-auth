@@ -29,20 +29,31 @@ export const DISALLOWED_MODELS = new Set([
   'gpt-6.3',
 ])
 
+// OpenAI's API-only healthcare and cyber variants returned HTTP 400 on the
+// ChatGPT backend on 2026-12-17: "not supported when using Codex with a ChatGPT account".
+const CHATGPT_REFUSED_MODEL_SUFFIXES = new Set(['healthcare', 'cyber'])
+
 /**
  * Whether a model (by its API id) is offered on a ChatGPT login: the allow
- * list, else not the deny list and a GPT version above 5.4. The caller drops
- * `pro` reasoning variants itself. Shared by the OpenCode 1 models hook and
- * the OpenCode 2 model transform.
+ * list, else not the deny list, not a refused variant, and a named GPT
+ * version above 5.4. Allow-list entries bypass the version and variant
+ * checks. The caller drops `pro` reasoning variants itself. Shared by the
+ * OpenCode 1 models hook and the OpenCode 2 model transform.
  */
 export function codexOAuthModelListed(apiId: string): boolean {
   if (ALLOWED_MODELS.has(apiId)) return true
   if (DISALLOWED_MODELS.has(apiId)) return false
-  // The minor is optional: a major-only id like gpt-6-astra carries no
-  // decimal, and requiring one silently dropped it from the catalogue even
-  // though the backend serves it.
+  if (
+    CHATGPT_REFUSED_MODEL_SUFFIXES.has(apiId.slice(apiId.lastIndexOf('-') + 1))
+  )
+    return false
   const version = gptModelVersion(apiId)
-  return version ? parseFloat(version) > 5.4 : false
+  if (!version || parseFloat(version) <= 5.4) return false
+  const variant = apiId.slice('gpt-'.length + version.length)
+  // Every bare GPT id probed (5.6, 6, 6.1, 6.2 and 6.3) was refused. Do not
+  // assume an unmeasured bare major like gpt-7 is served; require a name like
+  // -astra. A numeric suffix like -2 in gpt-6-2 is not a variant name.
+  return /^-[a-z]/.test(variant) || (variant === '' && version.includes('.'))
 }
 
 /**

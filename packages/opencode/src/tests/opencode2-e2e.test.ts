@@ -324,6 +324,7 @@ async function runScenario(input: {
   /** An independent project config, layered over the fixture's global config. */
   projectConfig?: string
   inspectProvider?: boolean
+  inspectModels?: boolean
   mode?: 'sticky-balanced' | 'fallback-first'
   /** The model every turn uses; `gpt-5.5` by default. */
   model?: string
@@ -666,10 +667,9 @@ async function runScenario(input: {
       stdout.push(result.stdout)
       clientLog.push(`--- turn ${index + 1} stderr ---\n${result.stderr}`)
     }
-    if (input.modelFacts) {
-      // Serve can report an empty catalog during startup. The turn uses a
-      // variant supplied by the transform, so completing it proves the host
-      // has used the transformed catalog for this project.
+    if (input.modelFacts || input.inspectModels) {
+      // Serve can report an empty catalog during startup, so inspect it only
+      // after the host has attempted a turn with the transformed catalog.
       const response = await fetch(`${serverURL}/api/model`, {
         headers: { authorization: `Basic ${btoa(`opencode:${PASSWORD}`)}` },
         signal: AbortSignal.timeout(15_000),
@@ -997,12 +997,19 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
       vault: true,
       plugin: vaultPlugin,
       routingRefusal: true,
+      inspectModels: true,
     })
     try {
+      // OpenCode 2.6.0 picks the first eligible Luna model for titles. Without
+      // the filter it used gpt-6-luna-healthcare, which ChatGPT refuses.
+      const titleModel = 'gpt-6-luna'
       expect(result.routingAsks.map((ask) => ask.modelId).sort()).toEqual([
         'gpt-5.5',
-        'gpt-6-luna-healthcare',
+        titleModel,
       ])
+      expect(
+        result.reportedModels.find(({ id }) => id === titleModel)?.enabled,
+      ).toBe(true)
       expect(result.routingAsks.every((ask) => ask.refusals === true)).toBe(
         true,
       )
