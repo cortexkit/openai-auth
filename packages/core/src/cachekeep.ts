@@ -643,6 +643,7 @@ export function createOpenAICacheKeepAdapter(
         const response = await options.vault.send(target.accountId, dispatch, {
           site: 'cachekeep',
           signal,
+          refreshRetry: false,
         })
         if (!response)
           throw new Error(`vault refused warm for ${target.accountId}`)

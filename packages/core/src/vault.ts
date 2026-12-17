@@ -13,10 +13,10 @@
  * read are the only accounts the host routes (`routes()`): no local pool row,
  * login slot or native login is used, refreshed or polled until the host
  * disconnects. A vault row never holds a token: while the vault is
- * reachable each send asks it for one (`send`), deliberately without a
- * cache, so a revoked enrollment or a changed record takes effect on the
- * next request. Only while the vault cannot be reached does the shared
- * consumer reuse the token it last served each account, in memory. A 401 on a
+ * reachable, sends ask it for one so a revoked enrollment or a changed
+ * record takes effect on the next request. The shared consumer keeps the
+ * last usable receipt in memory for an unreachable vault or, unless the
+ * caller opts out, a transient vault refresh failure. A 401 on a
  * served credential is reported to the vault with the exact record version
  * that send used; nothing else is reported. Vault quota lives in the roster
  * file next to the token, not in the account store.
@@ -36,6 +36,7 @@ import {
   type ClaustrumFamily,
   type ClaustrumRequestedGrant,
   type ClaustrumScopedAttempt,
+  type ClaustrumScopedAuthorizeOptions,
   type ClaustrumScopedClient,
   ClaustrumUnreachableError,
   type ClaustrumWatchState,
@@ -305,6 +306,11 @@ export interface OpenAiVaultOptions {
    * deleted, for host-specific cleanup of other enrollment files.
    */
   afterDisconnect?: () => Promise<void>
+}
+
+type VaultAuthorizeOptions = ClaustrumScopedAuthorizeOptions & {
+  signal?: AbortSignal
+  onUnreachable?: () => void
 }
 
 type VaultInsulaQuota = NonNullable<
@@ -648,7 +654,7 @@ export class OpenAiVault {
 
   /**
    * Whether any account is being served the last token the vault gave it
-   * because the vault cannot be reached, without any I/O.
+   * after a vault outage or transient refresh failure, without any I/O.
    */
   keptReceiptState(): KeptReceiptState {
     return this.#consumer.keptReceiptState()
@@ -724,7 +730,7 @@ export class OpenAiVault {
       token: string,
       attempt: ClaustrumScopedAttempt,
     ) => Promise<Response>,
-    options: { site: string; signal?: AbortSignal; onUnreachable?: () => void },
+    { onUnreachable, ...options }: VaultAuthorizeOptions & { site: string },
   ): Promise<Response | undefined> {
     let dispatched = false
     try {
@@ -734,15 +740,12 @@ export class OpenAiVault {
           dispatched = true
           return dispatch(attempt.accessToken, attempt)
         },
-        {
-          site: options.site,
-          ...(options.signal ? { signal: options.signal } : {}),
-        },
+        options,
       )
     } catch (error) {
       if (dispatched) throw error
       this.#fail('vault refused to serve an account', error)
-      if (error instanceof ClaustrumUnreachableError) options.onUnreachable?.()
+      if (error instanceof ClaustrumUnreachableError) onUnreachable?.()
       return undefined
     }
   }
@@ -754,18 +757,18 @@ export class OpenAiVault {
    * against (`reportFailure`). Undefined when the vault refused (not
    * enrolled, declined, cold, unreachable): the caller treats the account
    * like a row with no token. `onUnreachable` distinguishes a transport
-   * failure from an answered refusal. Authorize again for every send; a
-   * receipt is never reused.
+   * failure from an answered refusal. Authorize again for every send so the
+   * consumer decides whether a kept receipt can be used.
    */
   async authorize(
     routeId: string,
-    options: { signal?: AbortSignal; onUnreachable?: () => void } = {},
+    { signal, onUnreachable, ...options }: VaultAuthorizeOptions = {},
   ): Promise<ClaustrumScopedAttempt | undefined> {
     try {
-      return await this.#consumer.authorize(routeId, options.signal)
+      return await this.#consumer.authorize(routeId, signal, options)
     } catch (error) {
       this.#fail('vault refused to serve an account', error)
-      if (error instanceof ClaustrumUnreachableError) options.onUnreachable?.()
+      if (error instanceof ClaustrumUnreachableError) onUnreachable?.()
       return undefined
     }
   }
@@ -977,7 +980,9 @@ export class OpenAiVault {
           throw error
         }
       },
-      { site: 'quota' },
+      // Quota reads should refuse without a retry, even when a cold request
+      // is briefly waiting for its first reading.
+      { site: 'quota', refreshRetry: false },
     ).catch((error: unknown) => {
       failure = errorMessage(error)
       return undefined

@@ -117,6 +117,29 @@ test('projects the vault account identity onto its credential route', async () =
   expect(row?.identity).toBe('account-a')
 })
 
+test('background and cold-start quota sends opt out of refresh retry while model sends keep the default', async () => {
+  const { vault, wham } = await setup()
+  const id = route(vault)
+  const coldId = route(vault, 'account-b')
+  const send = spyOn(ClaustrumConsumer.prototype, 'send')
+  try {
+    expect(await vault.pollQuota(id)).toEqual({ ok: true })
+    await vault.requestReading(coldId)
+    expect(wham).toEqual(['account-a', 'account-b'])
+    const response = await vault.send(id, async () => new Response('model'), {
+      site: 'model',
+    })
+    expect(await response?.text()).toBe('model')
+    expect(send.mock.calls.map(([, , options]) => options)).toEqual([
+      { site: 'quota', refreshRetry: false },
+      { site: 'quota', refreshRetry: false },
+      { site: 'model' },
+    ])
+  } finally {
+    send.mockRestore()
+  }
+})
+
 test('forwards the send cancellation signal to vault authorization', async () => {
   const { vault } = await setup()
   const id = route(vault)
