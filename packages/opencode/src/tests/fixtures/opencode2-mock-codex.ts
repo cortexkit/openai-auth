@@ -16,7 +16,34 @@ export const MOCK_ACCOUNTS = {
   // The account the mock Claustrum vault serves: its token is a JWT naming
   // the account, as the vault's OpenAI logins are.
   V: { token: chatgptAccessToken('acct-V'), id: 'acct-V', used: 21 },
+  // Two people with seats in one ChatGPT workspace: both send the workspace
+  // id as `chatgpt-account-id`, and only their tokens name the seat.
+  S1: {
+    token: chatgptSeatToken('user-s1', 'acct-W'),
+    id: 'acct-W',
+    seat: 'user-s1__acct-W',
+    used: 33,
+  },
+  S2: {
+    token: chatgptSeatToken('user-s2', 'acct-W'),
+    id: 'acct-W',
+    seat: 'user-s2__acct-W',
+    used: 55,
+  },
 } as const
+
+/** An access token of `person`'s seat in `workspace`, shaped like OpenAI's. */
+function chatgptSeatToken(person: string, workspace: string): string {
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString('base64url')
+  return `${encode({ alg: 'none' })}.${encode({
+    'https://api.openai.com/auth': {
+      chatgpt_account_id: workspace,
+      chatgpt_user_id: person,
+      chatgpt_account_user_id: `${person}__${workspace}`,
+    },
+  })}.signature`
+}
 
 export type MockAccount = keyof typeof MOCK_ACCOUNTS
 export type Identity = MockAccount | 'none'

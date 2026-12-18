@@ -2493,6 +2493,63 @@ test.each([
   },
 )
 
+test('billing WebSocket cache chain: a seat change within one workspace is an account change', async () => {
+  // Two people of one ChatGPT workspace: the vault names both by the
+  // workspace id, and only the served tokens name the seat.
+  const seatToken = (person: string) =>
+    `e30.${Buffer.from(
+      JSON.stringify({
+        'https://api.openai.com/auth': {
+          chatgpt_account_id: 'workspace-shared',
+          chatgpt_user_id: person,
+          chatgpt_account_user_id: `${person}__workspace-shared`,
+        },
+      }),
+    ).toString('base64url')}.sig`
+  let credential = 'credential-a'
+  const env = await billingFixture(true, true, 'ordered', async () => ({
+    account_id: 'workspace-shared',
+    credential_id: credential,
+  }))
+  for (const route of env.routes) route.identity = 'workspace-shared'
+  env.accessTokens.set('vault:a', seatToken('user-a'))
+  env.accessTokens.set('vault:b', seatToken('user-b'))
+  const send = async (frame: Record<string, unknown>) => {
+    const request = scope(env.request.sessionID, 'primary')
+    await env.host.fire('experimental.ws.handshake', {
+      ...request,
+      url: 'wss://codex.test/responses',
+      headers: { authorization: `Bearer ${placeholderSecret('openai')}` },
+    })
+    await env.host.fire('experimental.ws.send', {
+      ...request,
+      frame: JSON.stringify(frame),
+    })
+    await env.host.fire('experimental.ws.receive', {
+      ...request,
+      frame: JSON.stringify(billingTerminal()),
+    })
+  }
+  try {
+    await send(fullBillingFrame)
+    credential = 'credential-b'
+    env.openai.beginTurn(env.request.sessionID)
+    await send({ ...fullBillingFrame, model: 'gpt-6.1-sol' })
+    expect(env.reports.map(({ credential_id }) => credential_id)).toEqual([
+      'credential-a',
+      'credential-b',
+    ])
+    expect(
+      env.reports.map(({ cache }) => (cache as { chain?: unknown }).chain),
+    ).toEqual([
+      { continued: false, reason: 'first' },
+      { continued: false, reason: 'account_changed' },
+    ])
+  } finally {
+    await env.installation.dispose()
+  }
+})
+
 test.each(['response.completed', 'response.incomplete'])(
   'billing HTTP %s reports exact vault usage once after body end',
   async (type) => {

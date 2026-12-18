@@ -145,9 +145,16 @@ function seedPool(
       },
     ],
   })
-  // Row ids: A is `main`, the others are named by their account id. A starts
-  // with the most room so sticky placement puts a session there.
-  const rowId = (account: MockAccount) => (account === 'A' ? 'main' : account)
+  // Row ids: A (or S1, the first seat) is `main`, the others are named by
+  // their account id. Main starts with the most room so sticky placement puts
+  // a session there.
+  const isMain = (account: MockAccount) => account === 'A' || account === 'S1'
+  const rowId = (account: MockAccount) => (isMain(account) ? 'main' : account)
+  // A seat row records the seat; every other row its workspace id.
+  const identity = (account: MockAccount) => {
+    const entry: { id: string; seat?: string } = MOCK_ACCOUNTS[account]
+    return entry.seat ?? entry.id
+  }
   writeFileSync(
     join(configDir, 'openai-auth.json'),
     JSON.stringify({
@@ -159,7 +166,7 @@ function seedPool(
         type: 'oauth',
         label: account,
         enabled: true,
-        accountId: MOCK_ACCOUNTS[account].id,
+        accountId: identity(account),
         addedAt: 1,
       })),
       commonAuthPool: {
@@ -170,7 +177,7 @@ function seedPool(
             {
               credentialEpoch: 1,
               needsFirstReading: false,
-              quota: quota(account === 'A' ? 5 : 40),
+              quota: quota(isMain(account) ? 5 : 40),
             },
           ]),
         ),
@@ -1919,6 +1926,40 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
       expect(result.stdout[0]).toContain('-B')
       expect(result.stdout[0]).not.toContain('-A')
       expect(usedOn(result, 'B')).toBe(MOCK_ACCOUNTS.B.used)
+    })
+  }, 180_000)
+
+  test('websocket: a move between two seats of one workspace opens a new socket with the new seat', async () => {
+    // Both seats send the same `chatgpt-account-id` (the workspace id); the
+    // host must not carry the first seat's socket over to the second.
+    const result = await runScenario({
+      transport: 'websocket',
+      accounts: ['S1', 'S2'],
+      turns: [{ reject: { account: 'S1', mode: 'usage-limit' } }],
+    })
+    verify(result, () => {
+      expect(result.exits).toEqual([0])
+      expectOnlyPoolAccountsOnWire(result)
+      // The mock names each frame by the bearer its socket's handshake sent.
+      const frames = primaries(result.wire)
+      expect(pick(frames, 'identity', 'rejected')).toEqual([
+        'S1:usage-limit',
+        'S2:',
+      ])
+      const [first, second] = frames
+      expect(second?.connection).not.toBe(first?.connection)
+      const handshake = result.wire.find(
+        (record) =>
+          record.action === 'handshake' &&
+          record.connection === second?.connection,
+      )
+      expect(handshake?.identity).toBe('S2')
+      // Both seats sent the workspace id, as before seats were recorded.
+      expect(new Set(pick(result.wire, 'accountHeader'))).toEqual(
+        new Set(['acct-W']),
+      )
+      expect(result.stdout[0]).toContain('-S2')
+      expect(usedOn(result, 'S2')).toBe(MOCK_ACCOUNTS.S2.used)
     })
   }, 180_000)
 

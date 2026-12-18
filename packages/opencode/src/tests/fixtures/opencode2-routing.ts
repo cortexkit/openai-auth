@@ -138,6 +138,8 @@ export function fixture(
   const readRoutes = mock(() => routes)
   const refused = new Set<string>()
   const authorized: string[] = []
+  // The token a route's receipt serves, by route id; `<id>-token` by default.
+  const accessTokens = new Map<string, string>()
   const reportUsage = mock<
     NonNullable<OpenAIAdapterDeps['vault']>['reportUsage']
   >(() => {})
@@ -169,7 +171,7 @@ export function fixture(
           credentialType: 'oauth',
           accountIdentity: route.identity,
           accountIdentitySource: 'asserted',
-          accessToken: `${id}-token`,
+          accessToken: accessTokens.get(id) ?? `${id}-token`,
           recordVersion: 1,
           expiresAtMs: null,
         } satisfies ClaustrumScopedAttempt
@@ -198,6 +200,7 @@ export function fixture(
     readRoutes,
     refused,
     authorized,
+    accessTokens,
     request,
     source,
     reportUsage,

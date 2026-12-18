@@ -1727,6 +1727,69 @@ describe('createWebSocketFetch', () => {
     )
   })
 
+  test('never shares a socket between two seats of one ChatGPT workspace', async () => {
+    // Two people of one workspace send the same `chatgpt-account-id` header
+    // (the workspace id), but they are two accounts with separate allowances
+    // and continuation chains. Only the bearer tells them apart.
+    const jwt = (auth: Record<string, string>, nonce: string) =>
+      `e30.${Buffer.from(
+        JSON.stringify({ nonce, 'https://api.openai.com/auth': auth }),
+      ).toString('base64url')}.sig`
+    const seat = (person: string) => ({
+      chatgpt_account_id: 'workspace-shared',
+      chatgpt_user_id: person,
+      chatgpt_account_user_id: `${person}__workspace-shared`,
+    })
+    const sent: Array<Record<string, unknown>> = []
+    let sockets = 0
+    await withFakeWebSocket(
+      ({ message }) => {
+        sockets++
+        return {
+          send(data) {
+            const parsed = JSON.parse(data) as Record<string, unknown>
+            sent.push(parsed)
+            message(
+              JSON.stringify({
+                type: 'response.completed',
+                response: { id: `resp_${sent.length}` },
+              }),
+            )
+          },
+        }
+      },
+      async () => {
+        const websocketFetch = createWebSocketFetch({
+          url: 'https://example.test/backend-api/codex/responses',
+        })
+        const turn = (bearer: string) => ({
+          method: 'POST',
+          headers: {
+            'session-id': 'sess-seats',
+            authorization: `Bearer ${bearer}`,
+            'chatgpt-account-id': 'workspace-shared',
+            'x-openai-auth-quota-account': 'main',
+          },
+          body: JSON.stringify({
+            stream: true,
+            input: [
+              { role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+            ],
+          }),
+        })
+        const url = 'https://example.test/backend-api/codex/responses'
+
+        await websocketFetch(url, turn(jwt(seat('user-a'), 'a1')))
+        await websocketFetch(url, turn(jwt(seat('user-b'), 'b1')))
+        expect(sockets).toBe(2)
+        // A refreshed token of the first seat goes back to that seat's socket.
+        await websocketFetch(url, turn(jwt(seat('user-a'), 'a2')))
+        expect(sockets).toBe(2)
+        websocketFetch.close()
+      },
+    )
+  })
+
   test('isolates two identity-less accounts that share the internal quota key', async () => {
     // Guards the fallback branch specifically. The internal quota key is the
     // literal 'main' for whichever account is primary, so it cannot stand in
