@@ -9,6 +9,7 @@
 import type { OAuthQuotaSnapshot } from './accounts.ts'
 import { parseRetryAfter } from './backoff.ts'
 import { createLogger } from './logger.ts'
+import { chatgptWorkspaceOf } from './oauth.ts'
 import { normalizeWham } from './quota-normalize.ts'
 import { assertNotTombstoneRefresh } from './tombstone.ts'
 import { errorMessage } from './util/error.ts'
@@ -182,7 +183,9 @@ export async function whamUsageFn(input: {
       signal: AbortSignal.timeout(15_000),
       headers: {
         authorization: `Bearer ${input.accessToken}`,
-        'chatgpt-account-id': input.accountId ?? '',
+        // A pool row's identity may be its seat; the header takes the
+        // workspace id.
+        'chatgpt-account-id': chatgptWorkspaceOf(input.accountId) ?? '',
         'oai-client-platform': 'web',
         'oai-client-version': '0',
         'x-openai-target-path': '/backend-api/wham/usage',

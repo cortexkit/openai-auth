@@ -46,6 +46,7 @@ import {
   CACHE_KEEP_CAPS,
   type CacheKeepWindow,
   cacheKeepSettings,
+  chatgptSeatOfToken,
   createCacheKeepManager,
   getCacheKeepWindow,
   hasVaultRoutingAccessor,
@@ -625,6 +626,10 @@ export function acquireCacheKeep(
       reclaim()
       send.session.latest = send.sent
       const chatgptAccountId = headers.get('chatgpt-account-id') ?? undefined
+      const bearer = headers.get('authorization')
+      const chatgptSeat = bearer?.startsWith('Bearer ')
+        ? chatgptSeatOfToken(bearer.slice('Bearer '.length))
+        : undefined
       owned.track({
         sessionKey: input.sessionID,
         bodyText,
@@ -634,6 +639,7 @@ export function acquireCacheKeep(
           replayHeaders: replayHeadersOf(headers),
           ...(modelHint !== undefined ? { modelHint } : {}),
           ...(chatgptAccountId ? { chatgptAccountId } : {}),
+          ...(chatgptSeat ? { chatgptSeat } : {}),
           routingSessionId: input.sessionID,
           url: request.url,
           credentialMode,

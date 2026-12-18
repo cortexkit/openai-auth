@@ -20,6 +20,7 @@ import type {
 } from './accounts.ts'
 import { buildQuotaOperationError, quotaBackoffActive } from './backoff.ts'
 import { quotaRecoveryAt, rateLimitWindowKey } from './limit-windows.ts'
+import { chatgptIdentityParts, sameChatgptAccount } from './oauth.ts'
 import { PRIMARY, type ProviderQuotaFn, SECONDARY } from './provider.ts'
 import { isTombstoned } from './tombstone.ts'
 
@@ -33,6 +34,19 @@ const nativeSetTimeout = globalThis.setTimeout
 // ---------------------------------------------------------------------------
 
 const DEFAULT_QUOTA_CHECK_INTERVAL_MINUTES = 5
+
+/**
+ * The identity to bind a reading to. A workspace id alone (from a header, or
+ * saved before seats were recorded) never overwrites a known seat of that
+ * workspace, so a later reading from another person still shows as a switch.
+ */
+function keepSeat(previous: string | null | undefined, next: string): string {
+  return previous &&
+    chatgptIdentityParts(next).person === undefined &&
+    sameChatgptAccount(previous, next)
+    ? previous
+    : next
+}
 
 function getQuotaCheckIntervalMs(storage: AccountStorage | null) {
   const minutes =
@@ -326,11 +340,12 @@ export class QuotaManager {
     if (
       accountId &&
       this.mainQuotaAccountId &&
-      this.mainQuotaAccountId !== accountId
+      !sameChatgptAccount(this.mainQuotaAccountId, accountId)
     ) {
       this.clearRateLimited('main')
     }
-    if (accountId) this.mainQuotaAccountId = accountId
+    if (accountId)
+      this.mainQuotaAccountId = keepSeat(this.mainQuotaAccountId, accountId)
     this.main = entry
     this.clearRecoveredRateLimit('main', entry)
   }
@@ -351,7 +366,7 @@ export class QuotaManager {
     if (
       accountId &&
       this.mainQuotaAccountId &&
-      this.mainQuotaAccountId !== accountId
+      !sameChatgptAccount(this.mainQuotaAccountId, accountId)
     ) {
       return null
     }
@@ -374,7 +389,11 @@ export class QuotaManager {
     identity?: string,
   ): QuotaEntry | null {
     const entry = this.fallbacks.get(accountId) ?? null
-    if (identity && entry?.accountId && entry.accountId !== identity) {
+    if (
+      identity &&
+      entry?.accountId &&
+      !sameChatgptAccount(entry.accountId, identity)
+    ) {
       return null
     }
     return entry
@@ -395,10 +414,16 @@ export class QuotaManager {
     // identity's mid-stream mark; an unknown incoming identity preserves the
     // prior binding rather than falsely claiming a switch.
     const previousIdentity = this.fallbacks.get(accountId)?.accountId
-    if (identity && previousIdentity && identity !== previousIdentity) {
+    if (
+      identity &&
+      previousIdentity &&
+      !sameChatgptAccount(previousIdentity, identity)
+    ) {
       this.clearRateLimited(accountId)
     }
-    const boundIdentity = identity ?? previousIdentity
+    const boundIdentity = identity
+      ? keepSeat(previousIdentity, identity)
+      : previousIdentity
     this.fallbacks.set(accountId, { ...entry, accountId: boundIdentity })
     if (accessToken) {
       this.fallbackTokenFps.set(accountId, tokenFingerprint(accessToken))
@@ -642,11 +667,14 @@ export class QuotaManager {
       // mid-process with a live mark present.
       if (
         this.mainQuotaAccountId &&
-        this.mainQuotaAccountId !== storage.mainAccountId
+        !sameChatgptAccount(this.mainQuotaAccountId, storage.mainAccountId)
       ) {
         this.clearRateLimited('main')
       }
-      this.mainQuotaAccountId = storage.mainAccountId
+      this.mainQuotaAccountId = keepSeat(
+        this.mainQuotaAccountId,
+        storage.mainAccountId,
+      )
     }
   }
 

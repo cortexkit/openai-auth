@@ -8,6 +8,7 @@ import {
   supportsResponsesLite,
 } from './codex-lite'
 import { DUMP_SESSION_HEADER } from './dump'
+import { chatgptWorkspaceOf } from './oauth'
 import { matchesJsonInputPrefix } from './util/canonical-input'
 import { isRecord } from './util/record'
 import { uuidV7 } from './util/uuid-v7'
@@ -131,7 +132,9 @@ export function applyCodexClientHeaders(
   for (const [name, value] of Object.entries(CODEX_CLIENT_HEADERS))
     input.headers.set(name, value)
   input.headers.set('x-codex-beta-features', CODEX_BETA_FEATURES)
-  if (input.accountId) input.headers.set('chatgpt-account-id', input.accountId)
+  // The header takes the workspace id, even when the caller holds a seat.
+  if (input.accountId)
+    input.headers.set('chatgpt-account-id', chatgptWorkspaceOf(input.accountId))
   if (input.websocket) {
     // A Codex WebSocket upgrade has neither Accept nor Content-Type.
     input.headers.delete('accept')

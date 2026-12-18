@@ -3,6 +3,7 @@ import {
   canonicalLimitsPath,
   type IdentityBinding,
 } from '@cortexkit/common-auth/limits'
+import { chatgptWorkspaceOf } from './oauth'
 
 export function poolLimitsNamespace(
   configPath: string,
@@ -46,8 +47,16 @@ export function poolLimitsBinding(
   row: { id: string; credentialEpoch?: number; identity?: string },
 ): IdentityBinding | undefined {
   const account = limitAccountKey(namespace, { kind: 'pool', ...row })
+  // Marks are keyed by row and credential epoch, so two seats of one
+  // workspace already keep separate marks, and a new credential starts a new
+  // epoch. The identity fence uses the workspace id so the in-place rewrite of
+  // a saved workspace id to its seat keeps the row's marks.
   return account
-    ? { account, credentialEpoch: account.incarnation, identity: row.identity }
+    ? {
+        account,
+        credentialEpoch: account.incarnation,
+        identity: chatgptWorkspaceOf(row.identity),
+      }
     : undefined
 }
 

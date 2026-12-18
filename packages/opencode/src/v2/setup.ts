@@ -57,7 +57,7 @@ import {
   beginAccountLogin,
   codexRefreshFn,
   deferSessionCacheResponseTouch,
-  extractAccountId,
+  extractChatgptSeat,
   hasVaultRoutingAccessor,
   loadAccountSettings,
   loadAccounts,
@@ -1122,7 +1122,9 @@ async function initializeOpenAIAuth(
         fetchImpl,
         now,
       })
-      const identity = extractAccountId({
+      // The seat: a row saved with only its workspace id matches it and is
+      // restamped to it once the refresh is stored.
+      const identity = extractChatgptSeat({
         id_token: '',
         access_token: tokens.access,
         refresh_token: tokens.refresh,

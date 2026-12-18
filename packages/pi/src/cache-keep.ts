@@ -7,6 +7,7 @@ import {
   BILLING_NOT_CHAINED,
   CACHE_KEEP_CAPS,
   cacheKeepSettings,
+  chatgptSeatOfToken,
   createCacheKeepManager,
   createLogger,
   getCacheKeepWindow,
@@ -71,7 +72,10 @@ export class PiCacheKeep {
     this.manager = createCacheKeepManager({
       ...CACHE_KEEP_CAPS,
       host: 'pi',
-      credentialIdentity: piCodexAccountId,
+      // The seat, so a warm never goes to another person of the workspace
+      // the captured request was sent to.
+      credentialIdentity: (token) =>
+        chatgptSeatOfToken(token) ?? piCodexAccountId(token),
       logger: this.log,
       now: options.now,
       toolWait: sessionToolWait,

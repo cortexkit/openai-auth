@@ -62,7 +62,12 @@ export interface IdTokenClaims {
   chatgpt_account_id?: string
   email?: string
   organizations?: Array<{ id: string }>
-  'https://api.openai.com/auth'?: { chatgpt_account_id?: string }
+  'https://api.openai.com/auth'?: {
+    chatgpt_account_id?: string
+    chatgpt_account_user_id?: string
+    chatgpt_user_id?: string
+    user_id?: string
+  }
 }
 
 export function parseJwtClaims(token: string): IdTokenClaims | undefined {
@@ -134,6 +139,155 @@ export function extractAccountId(tokens: TokenResponse): string | undefined {
     return claims ? extractAccountIdFromClaims(claims) : undefined
   }
   return undefined
+}
+
+// ---------------------------------------------------------------------------
+// ChatGPT seat identity
+// ---------------------------------------------------------------------------
+//
+// A ChatGPT workspace (the `chatgpt_account_id` claim, sent to OpenAI as the
+// `chatgpt-account-id` header) can hold several people, each with their own
+// seat and their own Codex allowance. openai-auth therefore compares and keys
+// ChatGPT accounts by seat: OpenAI's own seat id `chatgpt_account_user_id`,
+// which has the form `<chatgpt_user_id>__<chatgpt_account_id>`. The header
+// stays the workspace id; `chatgptWorkspaceOf` recovers it from a seat.
+
+/** Separates the person from the workspace in a ChatGPT seat identity. */
+export const CHATGPT_SEAT_SEPARATOR = '__'
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+/**
+ * The ChatGPT seat a token's claims sign in as: OpenAI's
+ * `chatgpt_account_user_id` when present, else
+ * `<chatgpt_user_id>__<workspace id>` (`user_id` is accepted for the person),
+ * else the workspace id alone, the identity older versions recorded.
+ */
+export function extractChatgptSeatFromClaims(
+  claims: IdTokenClaims,
+): string | undefined {
+  const nested = claims['https://api.openai.com/auth']
+  const auth =
+    nested && typeof nested === 'object' && !Array.isArray(nested)
+      ? nested
+      : undefined
+  const seat = nonEmptyString(auth?.chatgpt_account_user_id)
+  if (seat) return seat
+  const workspace = extractAccountIdFromClaims(claims)
+  if (!workspace) return undefined
+  const person =
+    nonEmptyString(auth?.chatgpt_user_id) ?? nonEmptyString(auth?.user_id)
+  return person ? `${person}${CHATGPT_SEAT_SEPARATOR}${workspace}` : workspace
+}
+
+/** The ChatGPT seat one JWT signs in as, or undefined for a non-JWT value. */
+export function chatgptSeatOfToken(
+  token: string | undefined,
+): string | undefined {
+  if (!token) return undefined
+  const claims = parseJwtClaims(token)
+  return claims ? extractChatgptSeatFromClaims(claims) : undefined
+}
+
+/**
+ * The ChatGPT seat a sign-in's tokens name. Either token may carry the
+ * person, so a seat with a person wins over a workspace id alone; with no
+ * person anywhere this is `extractAccountId`'s workspace id.
+ */
+export function extractChatgptSeat(tokens: TokenResponse): string | undefined {
+  for (const token of [tokens.id_token, tokens.access_token]) {
+    const seat = chatgptSeatOfToken(token)
+    if (seat && chatgptIdentityParts(seat).person !== undefined) return seat
+  }
+  return extractAccountId(tokens)
+}
+
+/**
+ * Splits a ChatGPT identity into its person and workspace. An identity
+ * without the separator (a workspace id recorded by an older version, or a
+ * vault account) has no person.
+ */
+export function chatgptIdentityParts(identity: string): {
+  person?: string
+  workspace: string
+} {
+  const at = identity.lastIndexOf(CHATGPT_SEAT_SEPARATOR)
+  if (at <= 0 || at + CHATGPT_SEAT_SEPARATOR.length >= identity.length)
+    return { workspace: identity }
+  return {
+    person: identity.slice(0, at),
+    workspace: identity.slice(at + CHATGPT_SEAT_SEPARATOR.length),
+  }
+}
+
+/**
+ * The workspace id of a ChatGPT identity: the value OpenAI expects in the
+ * `chatgpt-account-id` header. A workspace id is returned unchanged.
+ */
+export function chatgptWorkspaceOf(identity: string): string
+export function chatgptWorkspaceOf(
+  identity: string | undefined,
+): string | undefined
+export function chatgptWorkspaceOf(
+  identity: string | undefined,
+): string | undefined {
+  return identity === undefined
+    ? undefined
+    : chatgptIdentityParts(identity).workspace
+}
+
+/**
+ * Whether two observations of a ChatGPT identity name the same account: they
+ * are equal, or they share a workspace and one of them does not know the
+ * person yet (a workspace id saved before seats were recorded). Two different
+ * people never match. Synchronous and pure, because common-auth calls it as
+ * the pool store's `sameAccount` hook under the store locks.
+ */
+export function sameChatgptAccount(
+  recorded: string,
+  observed: string,
+): boolean {
+  if (recorded === observed) return true
+  const a = chatgptIdentityParts(recorded)
+  const b = chatgptIdentityParts(observed)
+  if (a.workspace !== b.workspace) return false
+  return a.person === undefined || b.person === undefined
+}
+
+/**
+ * `sameChatgptAccount` for optional values: two unknown identities agree, and
+ * a known identity never matches an unknown one.
+ */
+export function sameChatgptIdentity(
+  a: string | undefined,
+  b: string | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return a === b
+  return sameChatgptAccount(a, b)
+}
+
+/**
+ * The seat a stored row signs in as. A row saved before seats were recorded
+ * holds only its workspace id until its next refresh restamps it; when the
+ * access token it holds names the person in that workspace, that seat is the
+ * row's identity already. Anything else is the recorded identity.
+ */
+export function chatgptRowIdentity(row: {
+  identity?: string
+  credential?: { type: string; access?: string } | undefined
+}): string | undefined {
+  const recorded = row.identity
+  const access =
+    row.credential?.type === 'oauth' ? row.credential.access : undefined
+  const seat = chatgptSeatOfToken(access)
+  if (recorded === undefined || seat === undefined) return recorded
+  return chatgptIdentityParts(recorded).person === undefined &&
+    chatgptIdentityParts(seat).person !== undefined &&
+    sameChatgptAccount(recorded, seat)
+    ? seat
+    : recorded
 }
 
 export function isReservedAccountId(value: string | undefined): boolean {
@@ -850,7 +1004,8 @@ export async function beginAccountLogin(
     const completion = (async (): Promise<IngestAccount> => {
       const tokens = await completeDeviceAuth(deviceData, version, signal)
       const now = Date.now()
-      const accountId = extractAccountId(tokens)
+      // The seat, so two people of one workspace become two accounts.
+      const accountId = extractChatgptSeat(tokens)
       return {
         id: assertFallbackAccountIdAllowed(
           label || accountId || crypto.randomUUID(),
@@ -886,7 +1041,8 @@ export async function beginAccountLogin(
       }
       const tokens = await waitForOAuthCallback(pkce, state, undefined, signal)
       const now = Date.now()
-      const accountId = extractAccountId(tokens)
+      // The seat, so two people of one workspace become two accounts.
+      const accountId = extractChatgptSeat(tokens)
       return {
         id: assertFallbackAccountIdAllowed(
           label || accountId || crypto.randomUUID(),

@@ -53,6 +53,8 @@ import {
   BILLING_NOT_CHAINED,
   buildOpenAiQuotaRefusal,
   type CodexEffortState,
+  chatgptSeatOfToken,
+  chatgptWorkspaceOf,
   chooseVaultRouting,
   classifyOpenAiLimitBody,
   codexRefreshFn,
@@ -60,7 +62,7 @@ import {
   createSessionActivityStore,
   DEFAULT_CODEX_API_ENDPOINT,
   deferSessionCacheResponseTouch,
-  extractAccountId,
+  extractChatgptSeat,
   type FrameTurnRecord,
   FrameTurnState,
   hasVaultRoutingAccessor,
@@ -458,7 +460,9 @@ export class PiOpenAIRuntime {
           fetchImpl: fetchImpl(),
           now: this.now,
         })
-        const identity = extractAccountId({
+        // The seat: a row saved with only its workspace id matches it and
+        // is restamped to it once the refresh is stored.
+        const identity = extractChatgptSeat({
           id_token: '',
           access_token: tokens.access,
           refresh_token: tokens.refresh,
@@ -869,9 +873,13 @@ export class PiOpenAIRuntime {
     const mainToken = this.main.currentToken()
     const mainIdentity = this.main.currentIdentity()
     const vaultIdentities = this.vault.identities()
+    // The vault names accounts by workspace; Pi's login names its seat.
     if (
       mainToken &&
-      !(mainIdentity !== undefined && vaultIdentities.has(mainIdentity))
+      !(
+        mainIdentity !== undefined &&
+        vaultIdentities.has(chatgptWorkspaceOf(mainIdentity))
+      )
     ) {
       const quota = this.main.quotaMap()
       out.push({
@@ -2042,6 +2050,9 @@ export class PiOpenAIRuntime {
                     ...(identity !== undefined
                       ? { chatgptAccountId: identity }
                       : { effectiveAccountId }),
+                    ...(chatgptSeatOfToken(token) !== undefined
+                      ? { chatgptSeat: chatgptSeatOfToken(token) }
+                      : {}),
                     routingSessionId: cacheSessionId,
                     url: endpoint,
                     credentialMode: receipt ? 'vault' : 'local',

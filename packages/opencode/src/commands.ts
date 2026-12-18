@@ -42,6 +42,7 @@ import {
   type AccountPaths,
   type beginAccountLogin,
   cacheKeepSettings,
+  chatgptRowIdentity,
   formatDumpBytes,
   getDumpDirectorySize,
   type loadAccounts,
@@ -643,7 +644,11 @@ export function createOpenCodeMenu(ctx: OpenCodeMenuContext) {
             mainIdentity: async () => {
               const load = await ctx.store().read()
               if (load.status !== 'ready') return undefined
-              return load.rows.find((row) => row.id === 'main')?.identity
+              const main = load.rows.find((row) => row.id === 'main')
+              // A main row saved with only its workspace id counts as the
+              // seat its token names, so another person of that workspace
+              // may still be added.
+              return main ? chatgptRowIdentity(main) : undefined
             },
           },
         }

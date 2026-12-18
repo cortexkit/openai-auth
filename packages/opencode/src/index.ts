@@ -23,6 +23,8 @@ import {
   buildUserAgent,
   type CodexSessionMetadata,
   cacheKeepSettings,
+  chatgptSeatOfToken,
+  chatgptWorkspaceOf,
   codexOAuthModelLimit,
   codexOAuthModelListed,
   codexOAuthModelVariantListed,
@@ -32,6 +34,7 @@ import {
   errorMessage,
   extractAccountId,
   extractAccountIdFromClaims,
+  extractChatgptSeat,
   type FallbackAccount,
   FallbackAccountManager,
   formatRefreshBackoffMessage,
@@ -1263,7 +1266,9 @@ export async function CodexAuthPlugin(
               fetchImpl: fetch,
               now: Date.now,
             })
-            const identity = extractAccountId({
+            // The seat: a row saved with only its workspace id matches it and
+            // is restamped to it once the refresh is stored.
+            const identity = extractChatgptSeat({
               id_token: '',
               access_token: tokens.access,
               refresh_token: tokens.refresh,
@@ -2712,7 +2717,9 @@ export async function CodexAuthPlugin(
           headers.delete('api-key')
           headers.set('authorization', `Bearer ${accessToken}`)
           if (accountId) {
-            headers.set('ChatGPT-Account-Id', accountId)
+            // A pool row's identity may be its seat; OpenAI's header takes the
+            // workspace id.
+            headers.set('ChatGPT-Account-Id', chatgptWorkspaceOf(accountId))
           }
           // Thread the internal quota STORAGE key ('main' or a fallback id) so the
           // WS pool attributes codex.rate_limits frames to the right bucket instead
@@ -2994,6 +3001,9 @@ export async function CodexAuthPlugin(
                       effectiveAccountId:
                         resolveCacheKeepAccountIdentity(accessToken),
                     }
+                  : {}),
+                ...(chatgptSeatOfToken(accessToken) !== undefined
+                  ? { chatgptSeat: chatgptSeatOfToken(accessToken) }
                   : {}),
                 routingSessionId: sessionID,
               },

@@ -8,6 +8,7 @@ import {
   type ResetAccountState,
   type ResetInFlight,
 } from './accounts.ts'
+import { chatgptWorkspaceOf, sameChatgptIdentity } from './oauth.ts'
 
 const RESET_CREDITS_PATH = '/backend-api/wham/rate-limit-reset-credits'
 const RESET_CREDITS_URL = `https://chatgpt.com${RESET_CREDITS_PATH}`
@@ -236,7 +237,10 @@ function whamHeaders(
 ): Record<string, string> {
   return {
     authorization: `Bearer ${token}`,
-    ...(accountId ? { 'chatgpt-account-id': accountId } : {}),
+    // The header takes the workspace id, even when the caller holds a seat.
+    ...(accountId
+      ? { 'chatgpt-account-id': chatgptWorkspaceOf(accountId) }
+      : {}),
     'oai-client-platform': 'web',
     'oai-client-version': '0',
     'x-openai-target-path': targetPath,
@@ -330,7 +334,7 @@ function mayReplaceExpiredPair(
 ): boolean {
   return (
     (pair.chatgptAccountId !== undefined &&
-      pair.chatgptAccountId !== chatgptAccountId) ||
+      !sameChatgptIdentity(pair.chatgptAccountId, chatgptAccountId)) ||
     pair.rejectedStatus !== undefined
   )
 }
@@ -345,7 +349,7 @@ function assertPairBelongsTo(
 ): void {
   if (
     pair.chatgptAccountId !== undefined &&
-    pair.chatgptAccountId !== chatgptAccountId
+    !sameChatgptIdentity(pair.chatgptAccountId, chatgptAccountId)
   ) {
     throw new ResetRedemptionError(
       'pair_identity_mismatch',
@@ -947,7 +951,13 @@ export async function runResetCreditRedemption(
     )
   }
   const target = await deps.resolveTarget(input.accountKey)
-  if (target.chatgptAccountId !== input.expectedChatgptAccountId) {
+  // A saved workspace id restamped to its seat meanwhile is the same account.
+  if (
+    !sameChatgptIdentity(
+      target.chatgptAccountId,
+      input.expectedChatgptAccountId,
+    )
+  ) {
     throw new ResetRedemptionError(
       'identity_mismatch',
       'the resolved ChatGPT account identity changed before redemption',

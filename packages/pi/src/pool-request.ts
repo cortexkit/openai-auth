@@ -44,6 +44,8 @@ import {
 } from '@cortexkit/common-auth/routing'
 import {
   type AccountStorage,
+  chatgptRowIdentity,
+  chatgptWorkspaceOf,
   decideOpenAiLimit,
   decideOpenAiTerminal,
   getFallbackStatuses,
@@ -59,6 +61,7 @@ import {
   quotaSnapshotPassesPolicy,
   type RoutingMode,
   type StickyPinPlacement,
+  sameChatgptAccount,
   startVaultRoutingWait,
   type VaultRoutingFeedback,
 } from '@cortexkit/openai-auth-core/internal'
@@ -226,7 +229,7 @@ export function routablePoolRows<
     candidate: boolean
     identity?: string
     quota?: unknown
-    credential?: { type: 'oauth' | 'api'; refresh?: string }
+    credential?: { type: 'oauth' | 'api'; refresh?: string; access?: string }
   },
 >(
   rows: readonly R[],
@@ -241,8 +244,17 @@ export function routablePoolRows<
     if (isTombstoned(row.credential)) return false
     // Pi's login is routed as `main`; a pool row may not take its id.
     if (row.id === FORMER_MAIN_ID) return false
-    if (mainIdentity && row.identity === mainIdentity) return false
-    if (row.identity !== undefined && vaultIdentities.has(row.identity))
+    // A row saved with only its workspace id counts as the seat its token
+    // names; with no person known it stays clear of main's workspace.
+    const identity = chatgptRowIdentity(row)
+    if (mainIdentity && identity && sameChatgptAccount(mainIdentity, identity))
+      return false
+    // The vault names accounts by workspace, so every seat of a workspace the
+    // vault holds is the vault's, as before seats were recorded.
+    if (
+      row.identity !== undefined &&
+      vaultIdentities.has(chatgptWorkspaceOf(row.identity))
+    )
       return false
     return quotaSnapshotPassesPolicy(
       windowsFromQuotaMap(row.quota),

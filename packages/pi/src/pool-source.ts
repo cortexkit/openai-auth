@@ -55,6 +55,9 @@ import {
   poolRefreshBackoffFor,
   refreshBeforeExpiryMs,
   rememberPoolObservation,
+  restampChatgptSeat,
+  sameChatgptAccount,
+  sameChatgptIdentity,
 } from '@cortexkit/openai-auth-core/internal'
 import {
   observationFromSnapshot,
@@ -253,6 +256,9 @@ export class PiPoolSource {
       configPath: paths.configPath,
       statePath: paths.statePath,
       quota: quotaCodec,
+      // A row saved with only its workspace id is the same account as a seat
+      // of that workspace until a refresh restamps it.
+      sameAccount: sameChatgptAccount,
       coalesceQuota: !persistQuota,
       now: this.now,
       pull: (request) => this.coalescedPull(request),
@@ -482,7 +488,7 @@ export class PiPoolSource {
     if (
       row &&
       row.credentialEpoch === request.credentialEpoch &&
-      row.identity === request.identity
+      sameChatgptIdentity(row.identity, request.identity)
     ) {
       this.polledSnapshots.set(request.id, {
         credentialEpoch: row.credentialEpoch,
@@ -524,7 +530,7 @@ export class PiPoolSource {
     const tokenIdentity = identityOfToken(accessToken)
     const belongs =
       tokenIdentity && row.identity
-        ? tokenIdentity === row.identity
+        ? sameChatgptAccount(row.identity, tokenIdentity)
         : oauthAccess(row)?.access === accessToken
     if (!belongs) return
     const observation = observationFromSnapshot(snapshot, this.now(), complete)
@@ -566,10 +572,16 @@ export class PiPoolSource {
    */
   rowForToken(accessToken: string): PoolRow | undefined {
     const identity = identityOfToken(accessToken)
-    return this.snapshot.rows.find((row) =>
-      identity && row.identity
-        ? row.identity === identity
-        : oauthAccess(row)?.access === accessToken,
+    const rows = this.snapshot.rows
+    // An exact seat wins; a row saved with only its workspace id matches a
+    // seat of that workspace until a refresh restamps it.
+    return (
+      (identity && rows.find((row) => row.identity === identity)) ||
+      rows.find((row) =>
+        identity && row.identity
+          ? sameChatgptAccount(row.identity, identity)
+          : oauthAccess(row)?.access === accessToken,
+      )
     )
   }
 
@@ -648,12 +660,18 @@ export class PiPoolSource {
   private async runRefresh(id: string): Promise<void> {
     const before = this.snapshot.rows.find((row) => row.id === id)
     const refreshToken = before ? oauthAccess(before)?.refresh : undefined
+    // The epoch of the row the store actually refreshed, read under its
+    // locks. A rotation keeps it, so the rotated credential belongs to it.
+    let refreshedEpoch: number | undefined
+    const provider: ProviderRefresh = (credential, row) => {
+      refreshedEpoch = row.credentialEpoch
+      return this.deps.refreshProvider(credential, row)
+    }
     try {
-      const outcome = await this.storeFor(this.deps.paths()).refresh(
-        id,
-        this.deps.refreshProvider,
-        { refuse: () => (this.setAside() ? 'vault-mode' : undefined) },
-      )
+      const paths = this.deps.paths()
+      const outcome = await this.storeFor(paths).refresh(id, provider, {
+        refuse: () => (this.setAside() ? 'vault-mode' : undefined),
+      })
       if (this.setAside()) return
       if (outcome.status === 'rotated') {
         this.backoff.delete(id)
@@ -665,6 +683,7 @@ export class PiPoolSource {
             ? { identity: outcome.identity }
             : {}),
         }))
+        await this.restampSeat(id, outcome, refreshedEpoch, paths)
         return
       }
       if (outcome.status === 'identity-contradicted') {
@@ -687,6 +706,42 @@ export class PiPoolSource {
       this.recordRefreshFailure(id, refreshToken, new Error(outcome.reason))
     } catch (error) {
       this.recordRefreshFailure(id, refreshToken, error)
+    }
+  }
+
+  /**
+   * Rewrites a row saved with only its workspace id to the seat its refreshed
+   * token names. A failure only logs: the row keeps serving under its old
+   * identity, which still matches the seat, and the next refresh tries again.
+   */
+  private async restampSeat(
+    id: string,
+    outcome: { identity?: string; credential: { type: string } },
+    credentialEpoch: number | undefined,
+    paths: AccountPaths,
+  ): Promise<void> {
+    const access =
+      outcome.credential.type === 'oauth'
+        ? (outcome.credential as { access?: string }).access
+        : undefined
+    try {
+      const seat = await restampChatgptSeat(this.storeFor(paths), id, {
+        recorded: outcome.identity,
+        access,
+        credentialEpoch,
+      })
+      if (seat === undefined) return
+      this.replaceRow(id, (row) =>
+        row.identity !== outcome.identity ? row : { ...row, identity: seat },
+      )
+      this.log.info('pool row identity now names its ChatGPT seat', {
+        rowId: id,
+      })
+    } catch (error) {
+      this.log.warn('pool row seat identity not recorded', {
+        rowId: id,
+        error: error instanceof Error ? error.message : String(error),
+      })
     }
   }
 

@@ -24,9 +24,8 @@ import {
   type QuotaObservation,
 } from '@cortexkit/common-auth/quota'
 import {
-  extractAccountIdFromClaims,
+  chatgptSeatOfToken,
   type OAuthQuotaSnapshot,
-  parseJwtClaims,
 } from '@cortexkit/openai-auth-core/internal'
 
 import {
@@ -51,11 +50,12 @@ export interface PiMainAccountDeps {
   log?: { warn(message: string, meta?: Record<string, unknown>): void }
 }
 
-/** The ChatGPT account a token belongs to, read from its JWT claims. */
+/**
+ * The ChatGPT seat a token belongs to, read from its JWT claims: two people of
+ * one workspace are two accounts.
+ */
 export function identityOfToken(token: string | undefined): string | undefined {
-  if (!token) return undefined
-  const claims = parseJwtClaims(token)
-  return claims ? extractAccountIdFromClaims(claims) : undefined
+  return chatgptSeatOfToken(token)
 }
 
 /** How one quota poll of Pi's login ended, for the `/openai` quota check. */

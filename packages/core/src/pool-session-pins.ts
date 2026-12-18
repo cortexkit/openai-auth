@@ -8,6 +8,7 @@ import {
   type StickyPin,
   type StickySelection,
 } from '@cortexkit/common-auth/routing'
+import { sameChatgptAccount } from './oauth'
 
 /** One sticky placement decision for a session. */
 export interface StickyPinPlacement {
@@ -19,7 +20,7 @@ export interface StickyPinPlacement {
   excludeAccountIds: readonly string[]
   /** Each account's quota reading time, which the pending-byte count is keyed to. */
   quotaCheckedAtByAccount: Readonly<Record<string, number | undefined>>
-  /** Each account's ChatGPT identity, so a pin never follows a row to another account. */
+  /** Each account's ChatGPT seat identity, so a pin never follows a row to another seat. */
   wireAccountIdByAccount: Readonly<Record<string, string | undefined>>
   /** Chooses an account for an unpinned session, weighed by other sessions' bytes. */
   select: (
@@ -37,10 +38,21 @@ export function placeStickyPin(
 ): { accountId: string } | undefined {
   const pin = pins.get(placement.sessionId)
   const valid = new Set(placement.validPinnedAccountIds)
+  const current = pin
+    ? placement.wireAccountIdByAccount[pin.accountId]
+    : undefined
+  // A pin recorded with a workspace id alone (before seats were recorded)
+  // still holds on a seat of that workspace; two different seats never match.
+  const comparedIdentity =
+    pin?.wireIdentity !== undefined &&
+    current !== undefined &&
+    sameChatgptAccount(pin.wireIdentity, current)
+      ? pin.wireIdentity
+      : current
   if (
     pin &&
     !placement.excludeAccountIds.includes(pin.accountId) &&
-    isPinValid(pin, valid, placement.wireAccountIdByAccount[pin.accountId])
+    isPinValid(pin, valid, comparedIdentity)
   ) {
     if (placement.persist) {
       const quotaCheckedAt = placement.quotaCheckedAtByAccount[pin.accountId]

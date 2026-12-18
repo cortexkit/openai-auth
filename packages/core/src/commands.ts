@@ -43,7 +43,11 @@ import {
   KILLSWITCH_FLOORS_SCHEMA,
 } from './accounts'
 import { createLogger } from './logger'
-import type { IngestAccount } from './oauth'
+import {
+  chatgptRowIdentity,
+  type IngestAccount,
+  sameChatgptAccount,
+} from './oauth'
 import { whamUsageFn } from './provider'
 import type { QuotaManager } from './quota-manager'
 import type { RefreshAllQuotaResult } from './refresh-all-quota'
@@ -359,8 +363,10 @@ export function withAccountRules(
     const load = await store.read()
     const rows = load.status === 'ready' ? load.rows : []
     const oauth = rows.filter((row) => row.type === 'oauth' && !row.invalid)
+    // A row saved with only its workspace id counts as the seat its own token
+    // names, so another person's login never replaces it.
     const sameAccount = input.identity
-      ? oauth.find((row) => row.identity === input.identity)
+      ? oauth.find((row) => chatgptRowIdentity(row) === input.identity)
       : undefined
     if (sameAccount?.id === MAIN_ROW_ID)
       throw new CommandError('main-account', MAIN_ACCOUNT_REFUSAL)
@@ -647,7 +653,9 @@ export function menuLogin(
         const main = await deps.mainIdentity?.()
         if (
           account.id === MAIN_ROW_ID ||
-          (account.accountId && main && account.accountId === main)
+          (account.accountId &&
+            main &&
+            sameChatgptAccount(main, account.accountId))
         ) {
           // The internal id only: the ChatGPT identity is sensitive.
           log.warn('account add rejected (main identity)', { id: account.id })

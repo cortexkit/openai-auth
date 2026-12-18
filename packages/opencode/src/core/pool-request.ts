@@ -53,6 +53,7 @@ import type { PoolRow } from '@cortexkit/common-auth/store'
 import {
   type AccountStorage,
   buildOpenAiQuotaRefusal,
+  chatgptWorkspaceOf,
   classifyOpenAiLimitBody,
   decideOpenAiLimit,
   decideOpenAiTerminal,
@@ -713,8 +714,13 @@ export function routableRows(
     if (!row.enabled || !row.candidate || row.type !== 'oauth') return false
     if (row.credential?.type !== 'oauth') return false
     if (isTombstoned(row.credential)) return false
-    // The vault owns this ChatGPT account; its vault route serves it.
-    if (row.identity !== undefined && vaultIdentities.has(row.identity))
+    // The vault owns this ChatGPT account; its vault route serves it. The
+    // vault names accounts by workspace, so every seat of that workspace is
+    // the vault's, as before seats were recorded.
+    if (
+      row.identity !== undefined &&
+      vaultIdentities.has(chatgptWorkspaceOf(row.identity))
+    )
       return false
     if (row.id === FORMER_MAIN_ID) return true
     if (isShieldedMainRow(storage, { accountId: row.identity })) return false

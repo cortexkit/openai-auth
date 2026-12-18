@@ -7,7 +7,10 @@ import {
   quotaWindowName,
 } from '@cortexkit/common-auth/quota'
 import { orderForPlacement } from '@cortexkit/common-auth/routing'
-import type { OAuthQuotaSnapshot } from '@cortexkit/openai-auth-core/internal'
+import {
+  type OAuthQuotaSnapshot,
+  sameChatgptAccount,
+} from '@cortexkit/openai-auth-core/internal'
 import {
   creditsUsable,
   orderedPlacement,
@@ -996,10 +999,13 @@ function hasStickyIdentityMismatch(
   // change would place sessions again for no reason and throw those caches
   // away — worse than leaving a rare wrong pin in place until real evidence
   // arrives.
+  //
+  // A pin recorded with a workspace id alone (before seats were recorded)
+  // still matches a seat of that workspace; two different seats never match.
   return (
     typeof assignment.wireAccountId === 'string' &&
     typeof wireAccountId === 'string' &&
-    assignment.wireAccountId !== wireAccountId
+    !sameChatgptAccount(assignment.wireAccountId, wireAccountId)
   )
 }
 

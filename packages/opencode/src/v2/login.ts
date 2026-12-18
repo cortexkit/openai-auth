@@ -40,12 +40,13 @@ import {
   type AccountPaths,
   type BeginAccountLoginOptions,
   type BeginAccountLoginResult,
-  extractAccountIdFromClaims,
+  chatgptRowIdentity,
+  chatgptSeatOfToken,
   type IngestAccount,
   isTombstoned,
   type OpenAiVault,
   POOL_MAIN_ROW_ID,
-  parseJwtClaims,
+  sameChatgptAccount,
   VAULT_PLUGIN_NAME,
 } from '@cortexkit/openai-auth-core/internal'
 import {
@@ -161,10 +162,16 @@ export function isLeftoverCredential(value: {
   )
 }
 
+/**
+ * The ChatGPT seat a login signs in as. A login that names only its workspace
+ * (an imported host login) takes the seat its access token names there.
+ */
 function identityOf(login: PoolLoginResult): string | undefined {
-  if (login.accountId) return login.accountId
-  const claims = login.access ? parseJwtClaims(login.access) : undefined
-  return claims ? extractAccountIdFromClaims(claims) : undefined
+  const seat = chatgptSeatOfToken(login.access)
+  if (!login.accountId) return seat
+  return seat !== undefined && sameChatgptAccount(login.accountId, seat)
+    ? seat
+    : login.accountId
 }
 
 const LOGIN_WRITE_ATTEMPTS = 3
@@ -209,7 +216,7 @@ export async function writeLoginToPool(
     if (options.origin === 'import') {
       const held = load.rows.find(
         (row) =>
-          (identity !== undefined && row.identity === identity) ||
+          (identity !== undefined && chatgptRowIdentity(row) === identity) ||
           (row.credential?.type === 'oauth' &&
             row.credential.refresh === login.refresh),
       )
@@ -218,8 +225,10 @@ export async function writeLoginToPool(
     const oauth = load.rows.filter(
       (row) => row.type === 'oauth' && !row.invalid,
     )
+    // A row saved with only its workspace id counts as the seat its own token
+    // names, so another person's login never replaces it.
     const holder = identity
-      ? oauth.find((row) => row.identity === identity)
+      ? oauth.find((row) => chatgptRowIdentity(row) === identity)
       : undefined
     const main = load.rows.find((row) => row.id === POOL_MAIN_ROW_ID)
     const emptyMain =

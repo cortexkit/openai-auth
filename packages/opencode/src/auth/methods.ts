@@ -30,6 +30,7 @@ import {
   beginAccountLogin,
   beginDeviceAuth,
   buildAuthorizeUrl,
+  chatgptRowIdentity,
   completeDeviceAuth,
   extractAccountId,
   flowCleanup,
@@ -40,6 +41,7 @@ import {
   type OpenAiVault,
   openUrl,
   POOL_MAIN_ROW_ID,
+  sameChatgptAccount,
   startOAuthServer,
   type VaultWaitOptions,
   vaultApprovalInstructions,
@@ -318,11 +320,18 @@ export function createAuthMethods({
           if (vault && (await vault.authority()) !== 'local')
             throw new Error(VAULT_LOCAL_ACTION_REFUSAL)
           const load = await store.read()
-          const main =
+          const mainRow =
             load.status === 'ready'
-              ? load.rows.find((row) => row.id === POOL_MAIN_ROW_ID)?.identity
+              ? load.rows.find((row) => row.id === POOL_MAIN_ROW_ID)
               : undefined
-          if (account.accountId && main && account.accountId === main)
+          // A main row saved with only its workspace id counts as the seat
+          // its token names; with no person known it covers its workspace.
+          const main = mainRow ? chatgptRowIdentity(mainRow) : undefined
+          if (
+            account.accountId &&
+            main &&
+            sameChatgptAccount(main, account.accountId)
+          )
             throw new Error(
               'that account is already the OpenCode main credential',
             )

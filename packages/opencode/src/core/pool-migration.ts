@@ -158,7 +158,9 @@ import {
 import {
   type AccountPaths,
   type AccountStorage,
-  extractAccountIdFromClaims,
+  chatgptRowIdentity,
+  chatgptWorkspaceOf,
+  extractChatgptSeatFromClaims,
   FALLBACK_REFRESH_LOCK_TTL_MS,
   fallbackRefreshLockName,
   hashRefreshToken,
@@ -166,6 +168,8 @@ import {
   loadAccounts,
   type OAuthQuotaSnapshot,
   parseJwtClaims,
+  sameChatgptAccount,
+  sameChatgptIdentity,
   saveAccountState,
   tokenFingerprint,
 } from '@cortexkit/openai-auth-core/internal'
@@ -585,6 +589,9 @@ function context(deps: PoolMigrationDeps): Context {
       configPath: deps.paths.configPath,
       statePath: deps.paths.statePath,
       quota: quotaCodec,
+      // A row saved with only its workspace id is the same account as a seat
+      // of that workspace until a refresh restamps it.
+      sameAccount: sameChatgptAccount,
       now,
       ...deps.store,
       onStep: async (step, info) => {
@@ -1001,9 +1008,10 @@ function writeBookkeeping(
 // Slot
 // ---------------------------------------------------------------------------
 
+/** The ChatGPT seat the slot's access token signs in as. */
 function identityOf(access: string): string | undefined {
   const claims = access ? parseJwtClaims(access) : undefined
-  return claims ? extractAccountIdFromClaims(claims) : undefined
+  return claims ? extractChatgptSeatFromClaims(claims) : undefined
 }
 
 function realView(credential: SlotCredential): SlotView {
@@ -1203,7 +1211,9 @@ function resolveTarget(
         !row.invalid &&
         row.type === 'oauth' &&
         row.enabled &&
-        row.identity === slot.identity,
+        // A row saved with only its workspace id counts as the seat its own
+        // token names, so another person's login never replaces it.
+        chatgptRowIdentity(row) === slot.identity,
     )
     if (holder)
       return {
@@ -1585,7 +1595,9 @@ async function writeRecord(
 ): Promise<void> {
   await updateTransferConfig(ctx, 'record-write', (config) => {
     const book = readPoolMigrationBookkeeping(config)
-    if (record.identity) config.mainAccountId = record.identity
+    // The shield is read by older builds, which know only workspace ids.
+    if (record.identity)
+      config.mainAccountId = chatgptWorkspaceOf(record.identity)
     writeBookkeeping(config, { ...book, pending: record })
     return true
   })
@@ -1691,7 +1703,7 @@ async function finishUnderMainLock(
     current.kind === 'real' &&
     current.fingerprint !== record.slotFingerprint &&
     record.identity !== undefined &&
-    current.identity === record.identity
+    sameChatgptIdentity(current.identity, record.identity)
   ) {
     // A new token of the same account. It may be the result of a refresh
     // of the very token just copied into the row, by a process that does

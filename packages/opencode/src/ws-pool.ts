@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import {
+  chatgptSeatOfToken,
   type FrameTurn,
   isRecord,
   orderCodexBody,
@@ -122,14 +123,20 @@ const CONNECTION_LIMIT_REACHED_CODE = 'websocket_connection_limit_reached'
 /**
  * Derive a short, stable per-account discriminator for the pool key.
  *
- * Prefer the ChatGPT account identity: it survives an OAuth token refresh, so
+ * Prefer the ChatGPT seat identity: it survives an OAuth token refresh, so
  * a refresh no longer changes the key. That matters because a changed key
  * hands the next turn a cold socket, and continuation state is connection
  * scoped (see `invalidate`), so the whole `previous_response_id` chain is lost
  * and the prompt cache goes cold on an event that happens on a routine
  * refresh cadence.
  *
- * Fall back to the bearer token only when the wire identity is absent. Do NOT
+ * The seat comes from the bearer, not the `chatgpt-account-id` header: the
+ * header names only the workspace, and two people of one workspace must never
+ * share a socket. A bearer that names no person keys by the workspace id, as
+ * before seats were recorded; a bearer that is not a JWT falls back to the
+ * header.
+ *
+ * Fall back to the bearer token only when no identity is known. Do NOT
  * fall back to the internal quota key: that value is the literal 'main' for
  * whichever account is currently primary, so keying on it would let a
  * re-login to a DIFFERENT ChatGPT account reuse the previous account's
@@ -148,7 +155,8 @@ function accountDiscriminator(headers: Record<string, string>): string {
     headers.authorization.startsWith('Bearer ')
       ? headers.authorization.slice('Bearer '.length)
       : ''
-  const source = accountId ? `acct:${accountId}` : `tok:${bearer}`
+  const identity = chatgptSeatOfToken(bearer) ?? accountId
+  const source = identity ? `acct:${identity}` : `tok:${bearer}`
   // A short hash is sufficient — we only need stable equality, not secrecy.
   return createHash('sha256').update(source).digest('hex').slice(0, 12)
 }

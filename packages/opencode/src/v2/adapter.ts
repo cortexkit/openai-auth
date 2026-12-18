@@ -86,6 +86,8 @@ import {
   BILLING_NOT_CHAINED,
   buildOpenAiQuotaRefusal,
   CODEX_CLIENT_HEADERS,
+  chatgptSeatOfToken,
+  chatgptWorkspaceOf,
   chooseVaultRouting,
   codexRequestURL,
   decideOpenAiLimit,
@@ -122,6 +124,7 @@ import {
   reportVaultRouting,
   reportVaultRoutingLimit,
   type SessionDispatch,
+  sameChatgptIdentity,
   startVaultRoutingWait,
   ttlForModel,
   VAULT_ROUTING_REFUSAL_MESSAGE,
@@ -749,9 +752,13 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       })
       loggedEncryptedRefusals.delete(attempt)
       transformationLogs?.delete(attempt)
+      // The billing chain compares seats, so a move between two people of
+      // one workspace is a changed account. A vault receipt names only the
+      // workspace; the served token names the seat.
       const identity =
         attempt.data?.kind === 'vault'
-          ? attempt.data.receipt.accountIdentity
+          ? (chatgptSeatOfToken(attempt.data.receipt.accessToken) ??
+            attempt.data.receipt.accountIdentity)
           : attempt.data?.identity
       const chain = websocket
         ? billingChains.observe(
@@ -2590,7 +2597,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         })
         throw refuse()
       }
-      const identity = row.identity ?? identityOfToken(token)
+      // The row's seat identity; OpenAI's header takes its workspace id.
+      const identity = row.identity ?? chatgptSeatOfToken(token)
       const data: OpenAIAttemptData = {
         kind: 'pool',
         token,
@@ -2604,7 +2612,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           ...CODEX_CLIENT_HEADERS,
           'session-id': request.sessionID,
           authorization: `Bearer ${token}`,
-          'chatgpt-account-id': identity ?? null,
+          'chatgpt-account-id': chatgptWorkspaceOf(identity) ?? null,
         },
         attempt: data,
       }
@@ -2680,8 +2688,12 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         if (data?.kind !== 'pool') return undefined
         const token = source.usableToken(target.row)
         const identity =
-          target.row.identity ?? (token && identityOfToken(token))
-        if (!token || !data.identity || identity !== data.identity)
+          target.row.identity ?? (token && chatgptSeatOfToken(token))
+        if (
+          !token ||
+          !data.identity ||
+          !sameChatgptIdentity(identity || undefined, data.identity)
+        )
           return undefined
       } else {
         if (data?.kind !== 'vault' || !vault) return undefined

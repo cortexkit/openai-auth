@@ -17,6 +17,7 @@ import {
 import {
   type AccountPaths,
   POOL_MAIN_ROW_ID,
+  sameChatgptAccount,
 } from '@cortexkit/openai-auth-core/internal'
 import { MAIN_REFRESH_LOCK_NAME } from './host-slot'
 import {
@@ -50,6 +51,9 @@ export function openAccountPool(
     configPath: paths.configPath,
     statePath: paths.statePath,
     quota: quotaCodec,
+    // A row saved with only its workspace id is the same account as a seat of
+    // that workspace until a refresh restamps it.
+    sameAccount: sameChatgptAccount,
     ...options,
   })
 }

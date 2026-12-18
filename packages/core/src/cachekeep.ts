@@ -32,7 +32,12 @@ import {
   inputTransformationsOf,
   logInputTransformations,
 } from './input-transformations'
-import { extractAccountIdFromClaims, parseJwtClaims } from './oauth'
+import {
+  chatgptSeatOfToken,
+  chatgptWorkspaceOf,
+  sameChatgptAccount,
+  sameChatgptIdentity,
+} from './oauth'
 import { normalizeQuotaHeaders } from './quota-normalize'
 import {
   is30MinCacheSupportedModel,
@@ -73,6 +78,12 @@ export interface OpenAICacheKeepMeta {
   chatgptAccountId?: string
   /** Identity from the sent bearer when the host did not send an account header. */
   effectiveAccountId?: string
+  /**
+   * The ChatGPT seat the sent bearer signs in as. The account header names
+   * only the workspace, so a warm compares this to tell two people of one
+   * workspace apart.
+   */
+  chatgptSeat?: string
   /**
    * The session id the router keyed this request's routing by. It can differ
    * from the target's session key: the captured body is the prepared request,
@@ -205,8 +216,12 @@ export function buildKeepwarmRequest(input: {
       headers.set(name, value)
   }
   headers.set('authorization', `Bearer ${input.credential.token}`)
+  // OpenAI's header takes the workspace id, never the seat.
   if (input.credential.identity)
-    headers.set('chatgpt-account-id', input.credential.identity)
+    headers.set(
+      'chatgpt-account-id',
+      chatgptWorkspaceOf(input.credential.identity),
+    )
   // The HTTP transport sets its own Accept and Content-Type and translates
   // any WebSocket Lite flag into the corresponding HTTP header.
   const request = {
@@ -449,13 +464,20 @@ export type CacheKeepLocalCredentialOptions =
 export type OpenAICacheKeepAdapterOptions = OpenAICacheKeepAdapterBaseOptions &
   CacheKeepLocalCredentialOptions
 
+/**
+ * The ChatGPT seat a warm's credential signs in as. A known identity wins over
+ * the token's, as it always has, except that a known workspace id alone gives
+ * way to the token's seat in that workspace.
+ */
 export function resolveCacheKeepAccountIdentity(
   token: string,
   knownIdentity?: string,
 ): string | undefined {
-  if (knownIdentity !== undefined) return knownIdentity
-  const claims = parseJwtClaims(token)
-  return claims ? extractAccountIdFromClaims(claims) : undefined
+  const seat = chatgptSeatOfToken(token)
+  if (knownIdentity === undefined) return seat
+  return seat !== undefined && sameChatgptAccount(knownIdentity, seat)
+    ? seat
+    : knownIdentity
 }
 
 export function createOpenAICacheKeepAdapter(
@@ -503,8 +525,12 @@ export function createOpenAICacheKeepAdapter(
         await options.verifyCredential?.(check)
         signal.throwIfAborted()
         const capturedIdentity =
-          target.meta.chatgptAccountId ?? target.meta.effectiveAccountId
-        if (check.identity !== capturedIdentity) {
+          target.meta.chatgptSeat ??
+          target.meta.chatgptAccountId ??
+          target.meta.effectiveAccountId
+        // A capture or credential that names only the workspace still matches
+        // a seat of it; two different seats never match.
+        if (!sameChatgptIdentity(check.identity, capturedIdentity)) {
           dropTarget?.(
             target.sessionKey,
             'the account signs in as another login now',

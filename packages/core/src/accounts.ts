@@ -13,7 +13,7 @@ import {
   refreshBackoffActive,
 } from './backoff.ts'
 import { createLogger } from './logger.ts'
-import { extractAccountId } from './oauth'
+import { extractAccountId, sameChatgptAccount } from './oauth'
 import {
   ACCOUNT_FILE_NAME,
   ACCOUNT_STATE_FILE_NAME,
@@ -2233,10 +2233,12 @@ export function isShieldedMainRow(
   storage: Pick<AccountStorage, 'mainAccountId'> | null | undefined,
   account: Pick<OAuthAccount, 'accountId'>,
 ): boolean {
+  // The shield names main's workspace id (older builds read it), so a seat
+  // of that workspace whose person it cannot rule out stays shielded.
   return Boolean(
     storage?.mainAccountId &&
       account.accountId &&
-      account.accountId === storage.mainAccountId,
+      sameChatgptAccount(storage.mainAccountId, account.accountId),
   )
 }
 
