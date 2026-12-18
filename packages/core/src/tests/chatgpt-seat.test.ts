@@ -80,6 +80,44 @@ describe('reading a ChatGPT seat', () => {
     ).toBe('ws')
   })
 
+  test('distrusts a seat id that disagrees with the workspace of its own token', () => {
+    // The seat names another workspace: compose from the person and the
+    // token's own chatgpt_account_id instead.
+    const disagreeing = {
+      [AUTH]: {
+        chatgpt_account_id: 'ws',
+        chatgpt_user_id: 'user-a',
+        chatgpt_account_user_id: 'user-a__other-ws',
+      },
+    }
+    expect(extractChatgptSeatFromClaims(disagreeing)).toBe('user-a__ws')
+    // With no person to compose from, the workspace id alone.
+    expect(
+      extractChatgptSeatFromClaims({
+        [AUTH]: {
+          chatgpt_account_id: 'ws',
+          chatgpt_account_user_id: 'user-a__other-ws',
+        },
+      }),
+    ).toBe('ws')
+    // A seat id without a person part is not a seat.
+    expect(
+      extractChatgptSeatFromClaims({
+        [AUTH]: { chatgpt_account_id: 'ws', chatgpt_account_user_id: 'ws' },
+      }),
+    ).toBe('ws')
+    // The header sent for such a sign-in is the token's own workspace id.
+    const seat = extractChatgptSeat({
+      id_token: '',
+      access_token: jwt(disagreeing),
+      refresh_token: 'r',
+    })
+    expect(chatgptWorkspaceOf(seat)).toBe('ws')
+    const headers = new Headers()
+    applyCodexClientHeaders({ headers, accountId: seat })
+    expect(headers.get('chatgpt-account-id')).toBe('ws')
+  })
+
   test('falls back to the workspace id alone, as before', () => {
     expect(
       extractChatgptSeatFromClaims({ [AUTH]: { chatgpt_account_id: 'ws' } }),

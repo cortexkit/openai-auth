@@ -161,9 +161,11 @@ function nonEmptyString(value: unknown): string | undefined {
 
 /**
  * The ChatGPT seat a token's claims sign in as: OpenAI's
- * `chatgpt_account_user_id` when present, else
- * `<chatgpt_user_id>__<workspace id>` (`user_id` is accepted for the person),
- * else the workspace id alone, the identity older versions recorded.
+ * `chatgpt_account_user_id` when it is exactly `<person>__<workspace id>` of
+ * this same token, else `<chatgpt_user_id>__<workspace id>` (`user_id` is
+ * accepted for the person), else the workspace id alone, the identity older
+ * versions recorded. A seat id that names another workspace is not trusted:
+ * the `chatgpt-account-id` header is later read back from the seat.
  */
 export function extractChatgptSeatFromClaims(
   claims: IdTokenClaims,
@@ -173,10 +175,13 @@ export function extractChatgptSeatFromClaims(
     nested && typeof nested === 'object' && !Array.isArray(nested)
       ? nested
       : undefined
-  const seat = nonEmptyString(auth?.chatgpt_account_user_id)
-  if (seat) return seat
   const workspace = extractAccountIdFromClaims(claims)
   if (!workspace) return undefined
+  const seat = nonEmptyString(auth?.chatgpt_account_user_id)
+  if (seat) {
+    const parts = chatgptIdentityParts(seat)
+    if (parts.person !== undefined && parts.workspace === workspace) return seat
+  }
   const person =
     nonEmptyString(auth?.chatgpt_user_id) ?? nonEmptyString(auth?.user_id)
   return person ? `${person}${CHATGPT_SEAT_SEPARATOR}${workspace}` : workspace
