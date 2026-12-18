@@ -138,7 +138,7 @@ export function fixture(
   const readRoutes = mock(() => routes)
   const refused = new Set<string>()
   const authorized: string[] = []
-  // The token a route's receipt serves, by route id; `<id>-token` by default.
+  // The token returned when a route is authorized, by route id; `<id>-token` by default.
   const accessTokens = new Map<string, string>()
   const reportUsage = mock<
     NonNullable<OpenAIAdapterDeps['vault']>['reportUsage']

@@ -367,12 +367,10 @@ export class OpenAiVault {
       // The vault's served-token checks compare workspace ids, so this stays
       // the workspace id even though local rows record seats.
       parseIdentity: vaultIdentityOf,
-      // SEAM (per-person vault grouping): common-auth groups vault sign-ins by
+      // Per-person vault grouping: common-auth groups vault sign-ins by
       // workspace alone today, so two seats of one workspace collapse into one
-      // route. Once common-auth ships its opt-in per-person grouping, the
-      // option that enables it goes here, beside `parseIdentity`. See
-      // .cortexkit/internal-docs/designs/chatgpt-per-person-identity.md.
-      // Grouping is deliberately unchanged until common-auth supports it.
+      // route. When common-auth ships its opt-in per-person grouping, the
+      // option that turns it on goes here, beside `parseIdentity`.
       insula: { provider: 'codex', normalize: normalizeInsulaCodexQuota },
       ...(options.now ? { now: options.now } : {}),
       ...(options.pollIntervalMs !== undefined
