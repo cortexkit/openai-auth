@@ -371,8 +371,8 @@ export class OpenAiVault {
       // workspace alone today, so two seats of one workspace collapse into one
       // route. Once common-auth ships its opt-in per-person grouping, the
       // option that enables it goes here, beside `parseIdentity`. See
-      // .cortexkit/internal-docs/designs/chatgpt-per-person-identity.md,
-      // design step 3. Grouping is deliberately unchanged until then.
+      // .cortexkit/internal-docs/designs/chatgpt-per-person-identity.md.
+      // Grouping is deliberately unchanged until common-auth supports it.
       insula: { provider: 'codex', normalize: normalizeInsulaCodexQuota },
       ...(options.now ? { now: options.now } : {}),
       ...(options.pollIntervalMs !== undefined

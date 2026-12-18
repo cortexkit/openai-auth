@@ -1266,8 +1266,6 @@ export async function CodexAuthPlugin(
               fetchImpl: fetch,
               now: Date.now,
             })
-            // The seat: a row saved with only its workspace id matches it and
-            // is restamped to it once the refresh is stored.
             const identity = extractChatgptSeat({
               id_token: '',
               access_token: tokens.access,
@@ -2717,8 +2715,7 @@ export async function CodexAuthPlugin(
           headers.delete('api-key')
           headers.set('authorization', `Bearer ${accessToken}`)
           if (accountId) {
-            // A pool row's identity may be its seat; OpenAI's header takes the
-            // workspace id.
+            // A row's identity may be its seat; the header takes the workspace.
             headers.set('ChatGPT-Account-Id', chatgptWorkspaceOf(accountId))
           }
           // Thread the internal quota STORAGE key ('main' or a fallback id) so the
@@ -3002,9 +2999,7 @@ export async function CodexAuthPlugin(
                         resolveCacheKeepAccountIdentity(accessToken),
                     }
                   : {}),
-                ...(chatgptSeatOfToken(accessToken) !== undefined
-                  ? { chatgptSeat: chatgptSeatOfToken(accessToken) }
-                  : {}),
+                chatgptSeat: chatgptSeatOfToken(accessToken),
                 routingSessionId: sessionID,
               },
             })

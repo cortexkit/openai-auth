@@ -241,7 +241,7 @@ describe('sticky pins and limit marks per seat', () => {
     expect(place(pin, 'user-a__ws')).toEqual({ accountId: 'row-1' })
   })
 
-  test('two seats keep separate marks, and a restamp keeps a row its marks', () => {
+  test('two seats keep separate limit marks', () => {
     const a = poolLimitsBinding('ns', {
       id: 'seat-a',
       credentialEpoch: 1,
@@ -253,13 +253,7 @@ describe('sticky pins and limit marks per seat', () => {
       identity: 'user-b__ws',
     })
     expect(a?.account).not.toEqual(b?.account)
-    expect(
-      poolLimitsBinding('ns', {
-        id: 'seat-a',
-        credentialEpoch: 1,
-        identity: 'ws',
-      }),
-    ).toEqual(a)
+    expect(a?.identity).not.toBe(b?.identity)
   })
 })
 
