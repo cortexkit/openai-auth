@@ -11,7 +11,10 @@
  * Shared installs supply a settings port; other installs write through the
  * pool store's `updateSettings`, migrating older names and meanings on the way.
  */
-import { VAULT_HOST_STATUS } from '@cortexkit/common-auth/claustrum'
+import {
+  type ClaustrumEnrollmentStatus,
+  VAULT_HOST_STATUS,
+} from '@cortexkit/common-auth/claustrum'
 import {
   type AccountsSectionOptions,
   type BuiltinSettingsPort,
@@ -748,6 +751,21 @@ export interface VaultSectionDeps {
 }
 
 /**
+ * Marks a pending enrollment's request id as safe to show. The menu masks
+ * any long hex run as a possible secret, but the operator has to type this
+ * id into `ck auth enroll approve --request-id`, so a masked id makes the
+ * approval instructions unusable. The request id is a public handle; the
+ * request secret and tokens are never listed here and stay masked.
+ */
+function enrollmentRequestPublicValues(status: ClaustrumEnrollmentStatus): {
+  publicValues?: readonly string[]
+} {
+  return status.state === 'pending' && status.requestId
+    ? { publicValues: [status.requestId] }
+    : {}
+}
+
+/**
  * The Claustrum vault: whether this host is connected, the OpenAI accounts
  * the vault serves it, Connect (enrollment, approved by the operator with
  * `ck`), Disconnect (forget this host's token), and enabling or disabling
@@ -806,6 +824,7 @@ export function vaultSection(deps: VaultSectionDeps): PluginExtraSection {
             : []),
           ...(status.lastError ? [`Last error: ${status.lastError}`] : []),
         ],
+        ...(hosted ? {} : enrollmentRequestPublicValues(status.enrollment)),
         items: [
           ...status.accounts.map((row) => ({
             id: row.routeId,
@@ -919,6 +938,7 @@ export function vaultSection(deps: VaultSectionDeps): PluginExtraSection {
                         ...vaultApprovalInstructions(vault.name, step),
                         'Waiting for the approval; you are told here when it lands.',
                       ].join('\n'),
+                      ...enrollmentRequestPublicValues(step),
                     }
                   },
                 },

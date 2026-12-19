@@ -17,6 +17,8 @@ Enrollment request <id> for openai-auth-opencode is waiting for approval. Approv
   ck auth enroll approve --request-id <id>
 ```
 
+If that message is gone, run `ck auth enroll list` on the computer running the vault. A pending request shows `pending` in the STATE column and its request id in the KEY column; use that id with `ck auth enroll approve --request-id <id>`.
+
 On older vaults, or when approval leaves access missing, grant OpenAI access manually to the name you approved with `--name` (defaults to `openai-auth-opencode`):
 
 ```sh
