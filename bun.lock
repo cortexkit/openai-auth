@@ -23,29 +23,29 @@
       "name": "@cortexkit/openai-auth-core",
       "version": "0.0.0",
       "devDependencies": {
-        "@cortexkit/claustrum-client": "^0.27.1",
-        "@cortexkit/common-auth": "^0.71.1",
+        "@cortexkit/claustrum-client": "^0.27.2",
+        "@cortexkit/common-auth": "^0.73.0",
       },
     },
     "packages/opencode": {
       "name": "@cortexkit/opencode-openai-auth",
-      "version": "1.28.2",
+      "version": "1.28.4",
       "bin": {
         "opencode-openai-auth": "./dist/bin.js",
       },
       "dependencies": {
-        "@cortexkit/claustrum-client": "^0.27.1",
+        "@cortexkit/claustrum-client": "^0.27.2",
         "@cortexkit/private-files": "^0.2.2",
         "@cortexkit/subc-client": "^0.29.0",
         "@opentui/core": ">=0.9.13",
         "@opentui/solid": ">=0.9.13",
-        "ai": "7.1.5",
+        "ai": "^7.1.5",
         "jsonc-parser": "^3.3.1",
         "solid-js": "1.9.18",
       },
       "devDependencies": {
         "@ai-sdk/openai": "3.0.88",
-        "@cortexkit/common-auth": "^0.71.1",
+        "@cortexkit/common-auth": "^0.73.0",
         "@cortexkit/openai-auth-core": "workspace:*",
         "@cortexkit/opencode-sidebar": "0.3.0",
         "@opencode/plugin": "2.5.1",
@@ -60,15 +60,15 @@
     },
     "packages/pi": {
       "name": "@cortexkit/pi-openai-auth",
-      "version": "1.28.2",
+      "version": "1.28.4",
       "dependencies": {
-        "@cortexkit/claustrum-client": "^0.27.1",
+        "@cortexkit/claustrum-client": "^0.27.2",
         "@cortexkit/private-files": "^0.2.2",
         "@cortexkit/subc-client": "^0.29.0",
         "jsonc-parser": "^3.3.1",
       },
       "devDependencies": {
-        "@cortexkit/common-auth": "^0.71.1",
+        "@cortexkit/common-auth": "^0.73.0",
         "@cortexkit/openai-auth-core": "workspace:*",
       },
       "peerDependencies": {
@@ -225,9 +225,9 @@
 
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.6.11", "", { "os": "win32", "cpu": "x64" }, "sha512-437Nx3EftvyX0c6HwOPmtehmgjLR5sROsNEilp7sb+6rUmYPTjItsC6AG+Cuhp/xbgi0deMQ9+lyo1CKvxwHJQ=="],
 
-    "@cortexkit/claustrum-client": ["@cortexkit/claustrum-client@0.27.1", "", { "dependencies": { "@cortexkit/store": "^0.2.3", "@cortexkit/subc-client": ">=0.26.11 <0.30.0" } }, "sha512-0BU8IV+pMsYdarkc1a5S5dLMaPQpRzvqGdkFnmPb2lnNIxLmWXLJJ5AhOL1XgxEOGusGV/5cK5WEPWJGXtSzug=="],
+    "@cortexkit/claustrum-client": ["@cortexkit/claustrum-client@0.27.2", "", { "dependencies": { "@cortexkit/store": "^0.2.3", "@cortexkit/subc-client": ">=0.26.11 <0.30.0" } }, "sha512-KR/jjzOJy02KVr4j7AplIXef4+RopogPZnu8JR4pkGcFoqxOREjzMNmlLSdNR4ByJT5OA+1DCmh+FuTKs3wT5Q=="],
 
-    "@cortexkit/common-auth": ["@cortexkit/common-auth@0.71.1", "", { "dependencies": { "@cortexkit/private-files": "^0.2.2", "jsonc-parser": "^3.3.1" }, "peerDependencies": { "@cortexkit/claustrum-client": ">=0.6.2", "@cortexkit/opencode-sidebar": ">=0.1.0 <0.4.0", "@cortexkit/subc-client": "^0.16.0 || ^0.22.0 || ^0.24.0 || ^0.26.8 || ^0.28.0 || ^0.29.0", "@opencode/plugin": ">=2.0.21", "@opentui/core": ">=0.4.5", "@opentui/solid": ">=0.4.5", "solid-js": ">=1.9.12 <2" }, "optionalPeers": ["@cortexkit/claustrum-client", "@cortexkit/opencode-sidebar", "@cortexkit/subc-client", "@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"] }, "sha512-yAsl5rowluT7Jjv9oDebP63Kd9fUydXiZOtXPRgOW7vTdRjWTZOHMQVU2JR2XY4DzSbgM6nPyIzqPcDMiv2Ojg=="],
+    "@cortexkit/common-auth": ["@cortexkit/common-auth@0.73.0", "", { "dependencies": { "@cortexkit/private-files": "^0.2.2", "jsonc-parser": "^3.3.1" }, "peerDependencies": { "@cortexkit/claustrum-client": ">=0.6.2", "@cortexkit/opencode-sidebar": ">=0.1.0 <0.4.0", "@cortexkit/subc-client": "^0.16.0 || ^0.22.0 || ^0.24.0 || ^0.26.8 || ^0.28.0 || ^0.29.0", "@opencode/plugin": ">=2.0.21", "@opentui/core": ">=0.4.5", "@opentui/solid": ">=0.4.5", "solid-js": ">=1.9.12 <2" }, "optionalPeers": ["@cortexkit/claustrum-client", "@cortexkit/opencode-sidebar", "@cortexkit/subc-client", "@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"] }, "sha512-zOQgeRAn9e6zPRlTDx4PB6xNPvw9XSRASyoyd3ialsHshk92KLXe4aV4rfg5quCF56XEqtjRXbfl7bbCeJXZ1w=="],
 
     "@cortexkit/openai-auth-core": ["@cortexkit/openai-auth-core@workspace:packages/core"],
 

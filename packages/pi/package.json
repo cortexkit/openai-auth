@@ -38,11 +38,11 @@
     "prepublishOnly": "bun run build"
   },
   "devDependencies": {
-    "@cortexkit/common-auth": "^0.71.1",
+    "@cortexkit/common-auth": "^0.73.0",
     "@cortexkit/openai-auth-core": "workspace:*"
   },
   "dependencies": {
-    "@cortexkit/claustrum-client": "^0.27.1",
+    "@cortexkit/claustrum-client": "^0.27.2",
     "@cortexkit/private-files": "^0.2.2",
     "@cortexkit/subc-client": "^0.29.0",
     "jsonc-parser": "^3.3.1"

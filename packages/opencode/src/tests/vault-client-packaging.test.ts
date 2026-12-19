@@ -68,7 +68,7 @@ describe('vault client packaging', () => {
         readFileSync(join(packageDir, 'package.json'), 'utf8'),
       )
       expect(manifest.dependencies['@cortexkit/claustrum-client']).toBe(
-        '^0.27.1',
+        '^0.27.2',
       )
       expect(manifest.dependencies['@cortexkit/subc-client']).toBe('^0.29.0')
       const dist = join(packageDir, 'dist')
