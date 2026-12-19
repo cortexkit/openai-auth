@@ -268,6 +268,13 @@ export interface VaultStatus {
   discovered: boolean
   /** Every vault account this host can see, declined and cold ones included. */
   accounts: readonly VaultRosterRow[]
+  /**
+   * Credential ids of vault sign-ins held out of routing: they belong to a
+   * workspace where the vault names two or more people, but the vault has not
+   * named their own person yet, so they could be any of those seats. They are
+   * not accounts and never route until the vault names their person.
+   */
+  held?: readonly string[]
   lastError?: string
 }
 
@@ -367,10 +374,13 @@ export class OpenAiVault {
       // The vault's served-token checks compare workspace ids, so this stays
       // the workspace id even though local rows record seats.
       parseIdentity: vaultIdentityOf,
-      // Per-person vault grouping: common-auth groups vault sign-ins by
-      // workspace alone today, so two seats of one workspace collapse into one
-      // route. When common-auth ships its opt-in per-person grouping, the
-      // option that turns it on goes here, beside `parseIdentity`.
+      // Two people's seats in one ChatGPT workspace share the workspace id, and
+      // only the vault's per-person id tells them apart. Grouping by person
+      // gives each seat its own route, quota reading and decline; a sign-in
+      // whose person the vault has not named yet, in a workspace that already
+      // has two known people, is held unrouted until the vault names it
+      // (listed in the roster's `heldUntilPersonKnown`).
+      groupByPerson: true,
       insula: { provider: 'codex', normalize: normalizeInsulaCodexQuota },
       ...(options.now ? { now: options.now } : {}),
       ...(options.pollIntervalMs !== undefined
@@ -1083,6 +1093,9 @@ export class OpenAiVault {
       enrollment,
       discovered: snapshot !== undefined,
       accounts: snapshot?.rows ?? [],
+      ...(snapshot?.heldUntilPersonKnown?.length
+        ? { held: snapshot.heldUntilPersonKnown }
+        : {}),
       ...(this.#lastError ? { lastError: this.#lastError } : {}),
     }
   }

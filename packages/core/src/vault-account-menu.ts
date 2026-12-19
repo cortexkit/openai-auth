@@ -103,6 +103,28 @@ export function vaultAccountName(
   return row.label || row.routeId
 }
 
+/**
+ * Status text of a vault sign-in held out of routing until the vault names its
+ * person (see `VaultStatus.held`). It names no account, like every vault text
+ * a host might show beside a refusal.
+ */
+export const VAULT_HELD_SIGN_IN_TEXT =
+  'Waiting for the vault to identify this sign-in.'
+
+/**
+ * The held sign-ins of a vault status as menu entries: an id that cannot be
+ * taken for a vault route id (those start with `vault:`), and the name the
+ * sign-in would show as an account.
+ */
+export function vaultHeldSignIns(
+  status: Pick<VaultStatus, 'held'>,
+): { id: string; label: string }[] {
+  return (status.held ?? []).map((credentialId) => ({
+    id: `held:${credentialId}`,
+    label: vaultAccountName({ credentialId, routeId: credentialId, label: '' }),
+  }))
+}
+
 function datedQuotaLines(row: PoolRow, now: number): string[] {
   const projection = projectQuota(isQuotaMap(row.quota) ? row.quota : undefined)
   const parts = quotaTextParts(projection, { now })
@@ -260,6 +282,9 @@ export async function runVaultAccountMenu(
       ...status.accounts.map(
         (row) =>
           `Vault ${vaultAccountName(row)}: ${row.enabled ? `enabled (${row.state})` : 'declined'}`,
+      ),
+      ...vaultHeldSignIns(status).map(
+        ({ label }) => `Vault ${label}: ${VAULT_HELD_SIGN_IN_TEXT}`,
       ),
       ...(!load
         ? [VAULT_MODE_LOCAL_NOTE]

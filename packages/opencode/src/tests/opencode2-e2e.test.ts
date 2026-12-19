@@ -31,6 +31,7 @@ import {
   type MockDaemon,
   startMockDaemon,
   vaultLogin,
+  vaultSeatLogin,
 } from '../../../core/src/tests/fixtures/mock-claustrum.ts'
 import modelFacts from '../../../core/src/tests/fixtures/model-facts.json'
 import { POOL_PLACEHOLDER } from '../core/pool-migration'
@@ -339,6 +340,11 @@ async function runScenario(input: {
   modelFacts?: boolean
   /** Serve account V from a mock Claustrum vault this host is enrolled in. */
   vault?: boolean
+  /**
+   * With `vault`, serve the two seats S1 and S2 of one workspace instead of
+   * V. The vault names each seat's person; S1 is the vault's main login.
+   */
+  vaultSeats?: boolean
   /** Use the host relay instead of a plugin enrollment. */
   hostedVault?: boolean
   /** Install a stand-in Thalamus routing accessor in the host process to capture billing reports. */
@@ -447,11 +453,26 @@ async function runScenario(input: {
   if (input.vault) {
     daemon = await startMockDaemon({
       directory: root,
-      credentials: {
-        'oauth:openai:work': vaultLogin(MOCK_ACCOUNTS.V.id, {
-          record_version: VAULT_RECORD_VERSION,
-        }),
-      },
+      credentials: input.vaultSeats
+        ? {
+            'chatgpt:openai': vaultSeatLogin('user-s1', MOCK_ACCOUNTS.S1.id, {
+              payload: JSON.stringify({ access_token: MOCK_ACCOUNTS.S1.token }),
+            }),
+            'chatgpt:openai:s2': vaultSeatLogin(
+              'user-s2',
+              MOCK_ACCOUNTS.S2.id,
+              {
+                payload: JSON.stringify({
+                  access_token: MOCK_ACCOUNTS.S2.token,
+                }),
+              },
+            ),
+          }
+        : {
+            'oauth:openai:work': vaultLogin(MOCK_ACCOUNTS.V.id, {
+              record_version: VAULT_RECORD_VERSION,
+            }),
+          },
     })
     env.OPENAI_AUTH_E2E_CLAUSTRUM = daemon.connectionFile
     if (input.hostedVault) env.CORTEXKIT_VAULT_HOST = 'thalamus'
@@ -1962,6 +1983,44 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
       expect(usedOn(result, 'S2')).toBe(MOCK_ACCOUNTS.S2.used)
     })
   }, 180_000)
+
+  for (const transport of ['http', 'websocket'] as const) {
+    test(`${transport}: two vault seats of one workspace are two accounts, and a usage-limit refusal moves the turn to the other seat with its own bearer`, async () => {
+      const result = await runScenario({
+        transport,
+        accounts: [],
+        plugin: vaultPlugin,
+        vault: true,
+        vaultSeats: true,
+        turns: [{ reject: { account: 'S1', mode: 'usage-limit' } }],
+      })
+      verify(result, () => {
+        expect(result.exits).toEqual([0])
+        // The mock names a request by its bearer and header together, so
+        // S1 and S2 here mean each seat's own token with the workspace id.
+        const frames = primaries(result.wire)
+        expect(pick(frames, 'identity', 'rejected')).toEqual([
+          'S1:usage-limit',
+          'S2:',
+        ])
+        expect(result.wire.filter((row) => row.identity === 'none')).toEqual([])
+        expect(new Set(pick(result.wire, 'accountHeader'))).toEqual(
+          new Set(['acct-W']),
+        )
+        if (transport === 'websocket') {
+          const [first, second] = frames
+          expect(second?.connection).not.toBe(first?.connection)
+          const handshake = result.wire.find(
+            (record) =>
+              record.action === 'handshake' &&
+              record.connection === second?.connection,
+          )
+          expect(handshake?.identity).toBe('S2')
+        }
+        expect(result.vaultReports).toEqual([])
+      })
+    }, 180_000)
+  }
 
   test('http: a usage-limit refusal before output moves the turn to the other account', async () => {
     const result = await runScenario({

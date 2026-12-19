@@ -73,8 +73,10 @@ import {
 } from './vault'
 import {
   type MenuVault,
+  VAULT_HELD_SIGN_IN_TEXT,
   VAULT_LOCAL_ACTION_REFUSAL,
   vaultAccountName,
+  vaultHeldSignIns,
 } from './vault-account-menu'
 import {
   createVaultCommandMenu,
@@ -804,40 +806,52 @@ export function vaultSection(deps: VaultSectionDeps): PluginExtraSection {
             : []),
           ...(status.lastError ? [`Last error: ${status.lastError}`] : []),
         ],
-        items: status.accounts.map((row) => ({
-          id: row.routeId,
-          label: vaultAccountName(row),
-          group: 'Accounts',
-          status: row.enabled ? row.state : 'disabled',
-          detail: [
-            row.credentialType === 'api_key' ? 'API key' : 'login',
-            row.state === 'active' ? 'active' : `vault state ${row.state}`,
-            row.enabled ? 'enabled' : 'disabled here',
-          ].join(', '),
-          actions: [
-            row.enabled
-              ? {
-                  id: 'disable',
-                  label: 'Disable on this host',
-                  description:
-                    'It stays in the vault and in this list, and is never sent from this host until enabled again.',
-                  run: async () => {
-                    await vault.decline(row.routeId)
-                    await deps.changed?.()
-                    return `${vaultAccountName(row)} is disabled on this host.`
+        items: [
+          ...status.accounts.map((row) => ({
+            id: row.routeId,
+            label: vaultAccountName(row),
+            group: 'Accounts',
+            status: row.enabled ? row.state : 'disabled',
+            detail: [
+              row.credentialType === 'api_key' ? 'API key' : 'login',
+              row.state === 'active' ? 'active' : `vault state ${row.state}`,
+              row.enabled ? 'enabled' : 'disabled here',
+            ].join(', '),
+            actions: [
+              row.enabled
+                ? {
+                    id: 'disable',
+                    label: 'Disable on this host',
+                    description:
+                      'It stays in the vault and in this list, and is never sent from this host until enabled again.',
+                    run: async () => {
+                      await vault.decline(row.routeId)
+                      await deps.changed?.()
+                      return `${vaultAccountName(row)} is disabled on this host.`
+                    },
+                  }
+                : {
+                    id: 'enable',
+                    label: 'Enable on this host',
+                    run: async () => {
+                      await vault.accept(row.routeId)
+                      await deps.changed?.()
+                      return `${vaultAccountName(row)} is enabled on this host.`
+                    },
                   },
-                }
-              : {
-                  id: 'enable',
-                  label: 'Enable on this host',
-                  run: async () => {
-                    await vault.accept(row.routeId)
-                    await deps.changed?.()
-                    return `${vaultAccountName(row)} is enabled on this host.`
-                  },
-                },
-          ],
-        })),
+            ],
+          })),
+          // A held sign-in is not an account: it is listed so the operator
+          // can see why it does not route, and offers no action.
+          ...vaultHeldSignIns(status).map(({ id, label }) => ({
+            id,
+            label,
+            group: 'Accounts',
+            status: 'waiting',
+            detail: VAULT_HELD_SIGN_IN_TEXT,
+            actions: [],
+          })),
+        ],
         actions: hosted
           ? []
           : connected

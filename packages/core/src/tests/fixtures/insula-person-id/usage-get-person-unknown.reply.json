@@ -1,0 +1,1 @@
+{"completeProviders":["codex"],"result":[{"provider":"codex","apiProvider":"openai","account":"00000000-0000-4000-8000-00000000a001","credentialRef":"chatgpt:openai:seat-a","source":"vault","fetchedAt":"2026-12-18T15:00:00.000000000+00:00","usage":{"primary":{"usedPercent":40.0,"windowMinutes":300,"resetsAt":"2026-12-18T19:00:00.000000000+00:00","windowKind":"five_hour"}}}]}

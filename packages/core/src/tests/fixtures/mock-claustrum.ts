@@ -78,6 +78,12 @@ export interface MockCredential {
   refuse?: string
   /** Served identity when it differs from the listed one; null omits it. */
   served_account_id?: string | null
+  /**
+   * The person signed in on this record (one seat of a ChatGPT workspace), as
+   * the vault sends it in both the list row and the served reply. Unset means
+   * the vault does not know the person yet.
+   */
+  person_id?: string
 }
 
 export interface MockReport {
@@ -315,6 +321,9 @@ export async function startMockDaemon(input: {
         ...(credential.account_id !== undefined && {
           account_id: credential.account_id,
         }),
+        ...(credential.person_id !== undefined && {
+          person_id: credential.person_id,
+        }),
         ...(credential.refresh_adapter !== null && {
           refresh_adapter: credential.refresh_adapter ?? adapter,
         }),
@@ -328,13 +337,23 @@ export async function startMockDaemon(input: {
       .update(
         JSON.stringify(
           rows.map(
-            ({ id, type, state, categories, operations, account_id }) => [
+            ({
+              id,
+              type,
+              state,
+              categories,
+              operations,
+              account_id,
+              person_id,
+            }) => [
               id,
               type,
               state,
               categories,
               operations,
               account_id ?? null,
+              // Learning a sign-in's person changes what the caller sees.
+              person_id ?? null,
             ],
           ),
         ),
@@ -378,6 +397,9 @@ export async function startMockDaemon(input: {
           payload: Array.from(new TextEncoder().encode(credential.payload)),
           credential_id: id,
           ...(served !== undefined && { account_id: served }),
+          ...(credential.person_id !== undefined && {
+            person_id: credential.person_id,
+          }),
           record_version: credential.record_version,
           expires_at_ms: credential.expires_at_ms,
         },
@@ -681,6 +703,50 @@ export function vaultLogin(
   return {
     payload: JSON.stringify({ access_token: chatgptAccessToken(accountId) }),
     account_id: accountId,
+    record_version: 1,
+    expires_at_ms: Date.now() + 3_600_000,
+    ...overrides,
+  }
+}
+
+/**
+ * An access token of `person`'s seat in the ChatGPT workspace `workspace`,
+ * shaped like OpenAI's: the workspace id, the person's id and the seat id
+ * `<person>__<workspace>`.
+ */
+export function chatgptSeatAccessToken(
+  person: string,
+  workspace: string,
+): string {
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString('base64url')
+  return `${encode({ alg: 'none' })}.${encode({
+    'https://api.openai.com/auth': {
+      chatgpt_account_id: workspace,
+      chatgpt_user_id: person,
+      chatgpt_account_user_id: `${person}__${workspace}`,
+    },
+  })}.signature`
+}
+
+/**
+ * A vault login of `person`'s seat in `workspace`, valid for an hour. The
+ * vault lists it under the workspace id and, unless `vaultKnowsPerson` is
+ * false (a sign-in the vault has not identified yet), names the person too.
+ * The token always names the seat.
+ */
+export function vaultSeatLogin(
+  person: string,
+  workspace: string,
+  options: { vaultKnowsPerson?: boolean } & Partial<MockCredential> = {},
+): MockCredential {
+  const { vaultKnowsPerson = true, ...overrides } = options
+  return {
+    payload: JSON.stringify({
+      access_token: chatgptSeatAccessToken(person, workspace),
+    }),
+    account_id: workspace,
+    ...(vaultKnowsPerson && { person_id: person }),
     record_version: 1,
     expires_at_ms: Date.now() + 3_600_000,
     ...overrides,

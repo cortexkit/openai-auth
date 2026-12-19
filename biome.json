@@ -22,6 +22,7 @@
       "!packages/opencode/src/tui-compiled",
       "!packages/*/src/vendor",
       "!packages/opencode/src/tests/fixtures/claustrum-golden",
+      "!packages/core/src/tests/fixtures/insula-person-id",
       "packages/*/*.json",
       "scripts/**",
       "*.json",

@@ -1946,7 +1946,11 @@ export class PiOpenAIRuntime {
                     ? this.billingChains.observe(
                         sessionId,
                         kind,
-                        receipt?.accountIdentity ??
+                        // The chain compares seats: two people of one
+                        // workspace share the workspace id the vault's
+                        // receipt names, and only the token names the seat.
+                        chatgptSeatOfToken(token) ??
+                          receipt?.accountIdentity ??
                           piCodexAccountId(token) ??
                           accountId,
                         body,

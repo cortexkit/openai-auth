@@ -45,9 +45,11 @@ import { installVaultRelay } from '../../../core/src/tests/fixtures/host-vault.t
 import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import {
   chatgptAccessToken,
+  chatgptSeatAccessToken,
   type MockDaemon,
   startMockDaemon,
   vaultLogin,
+  vaultSeatLogin,
 } from '../../../core/src/tests/fixtures/mock-claustrum.ts'
 import * as vaultRouting from '../../../core/src/vault-routing.ts'
 import { createPiMenu } from '../commands.ts'
@@ -2305,5 +2307,157 @@ describe('Pi and the Claustrum vault', () => {
       },
     ])
     target.close()
+  })
+})
+
+// Two people with seats in one ChatGPT workspace, both in the vault. The vault
+// lists both under the workspace id and names each person, so each seat is its
+// own vault account here.
+describe('Pi and two vault seats of one workspace', () => {
+  const SEAT_A = chatgptSeatAccessToken('user-a', 'ws-1')
+  const SEAT_B = chatgptSeatAccessToken('user-b', 'ws-1')
+
+  test('the menu lists a sign-in the vault has not identified as waiting, never as an account', async () => {
+    daemon = await startMockDaemon({
+      directory: dir,
+      credentials: {
+        'chatgpt:openai': vaultSeatLogin('user-a', 'ws-1'),
+        'chatgpt:openai:seat-b': vaultSeatLogin('user-b', 'ws-1'),
+        'chatgpt:openai:seat-c': vaultSeatLogin('user-c', 'ws-1', {
+          vaultKnowsPerson: false,
+        }),
+      },
+    })
+    enroll()
+    const target = vault()
+    const runtime = runtimeWith(target)
+    try {
+      await target.refresh()
+      await target.pollStale(0)
+      const routes = target.routes().map((route) => route.id)
+      expect(routes).toHaveLength(2)
+      const { menu } = await createPiMenu(runtime.commandSupport()).open({
+        notify() {},
+      })
+      const section = (id: string) =>
+        menu.sections.find((candidate) => candidate.id === id)!
+      const waiting = {
+        id: 'held:chatgpt:openai:seat-c',
+        label: 'chatgpt:openai:seat-c',
+        status: 'waiting',
+        detail: 'Waiting for the vault to identify this sign-in.',
+        actions: [],
+      }
+      const accounts = section('accounts')
+      expect(accounts.lines).toContain('2 vault accounts')
+      expect(accounts.lines).toContain('2 can route')
+      expect(accounts.items.map((item) => item.id)).toEqual([
+        ...routes,
+        waiting.id,
+      ])
+      expect(accounts.items.at(-1)).toMatchObject(waiting)
+      const vaultItems = section('vault').items
+      expect(vaultItems.map((item) => item.id)).toEqual([...routes, waiting.id])
+      expect(vaultItems.at(-1)).toMatchObject(waiting)
+      expect(section('vault').lines).toContain(
+        'The vault serves 2 OpenAI accounts; 2 can route now.',
+      )
+      // Quota and Limits list accounts only.
+      for (const id of ['quota', 'limits'])
+        expect(section(id).items.map((item) => item.id)).toEqual(routes)
+    } finally {
+      await runtime.pool.dispose()
+      target.close()
+    }
+  })
+
+  test('a WebSocket session moved to the other seat reports a changed account in its billing chain', async () => {
+    daemon = await startMockDaemon({
+      directory: dir,
+      credentials: {
+        'chatgpt:openai': vaultSeatLogin('user-a', 'ws-1'),
+        'chatgpt:openai:seat-b': vaultSeatLogin('user-b', 'ws-1'),
+      },
+    })
+    enroll()
+    const target = vault()
+    const runtime = runtimeWith(target, true)
+    const sessionId = 'pi-vault-seat-move'
+    const reports: Record<string, unknown>[] = []
+    Reflect.set(globalThis, routingKey, () => ({
+      report(payload: Record<string, unknown>) {
+        if (payload.kind === 'billing') reports.push(payload)
+      },
+    }))
+    const upgrades: (string | null)[] = []
+    const accountHeaders: (string | null)[] = []
+    const response = (await sseOk().text())
+      .trim()
+      .split('\n\n')
+      .map((line) => line.slice('data: '.length))
+    let turn = 0
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(request, server) {
+        upgrades.push(request.headers.get('authorization'))
+        accountHeaders.push(request.headers.get('chatgpt-account-id'))
+        if (server.upgrade(request)) return
+        return new Response(null, { status: 400 })
+      },
+      websocket: {
+        message(socket) {
+          turn++
+          for (const event of response)
+            socket.send(event.replace('"id":"r1"', `"id":"r${turn}"`))
+        },
+      },
+    })
+    try {
+      await target.refresh()
+      await target.pollStale(0)
+      const model = { ...MODEL, baseUrl: server.url.href }
+      const options = {
+        transport: 'websocket-cached',
+        sessionId,
+        apiKey: VAULT_PLACEHOLDER_KEY,
+        fetch: fakeFetch,
+      } as const
+      const run = async () => {
+        const stream = runtime.stream(model, CONTEXT, options)
+        await Array.fromAsync(stream)
+        return (await stream.result()).responseId
+      }
+      expect(await run()).toBe('r1')
+      // Seat a is disabled on this host, so the session moves to seat b.
+      const seatA = target
+        .routes()
+        .find((route) => route.credentialId === 'chatgpt:openai')!
+      await target.decline(seatA.id)
+      await target.refresh()
+      expect(await run()).toBe('r2')
+      expect(upgrades).toEqual([`Bearer ${SEAT_A}`, `Bearer ${SEAT_B}`])
+      // Both seats send the workspace id.
+      expect(accountHeaders).toEqual(['ws-1', 'ws-1'])
+      expect(
+        reports.map((payload) => [
+          payload.credential_id,
+          (payload.cache as { chain?: unknown }).chain,
+        ]),
+      ).toEqual([
+        ['chatgpt:openai', { continued: false, reason: 'first' }],
+        [
+          'chatgpt:openai:seat-b',
+          { continued: false, reason: 'account_changed' },
+        ],
+      ])
+    } finally {
+      closeOpenAICodexWebSocketSessions(sessionId)
+      await Promise.all([
+        server.stop(true),
+        runtime.pool.dispose(),
+        target.dispose(),
+      ])
+    }
   })
 })

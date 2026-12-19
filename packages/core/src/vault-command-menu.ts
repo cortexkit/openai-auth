@@ -36,9 +36,11 @@ import {
   type MenuVault,
   readVaultMenu,
   refreshVaultMenu,
+  VAULT_HELD_SIGN_IN_TEXT,
   VAULT_LOCAL_ACTION_REFUSAL,
   VAULT_MODE_LOCAL_NOTE,
   vaultAccountName,
+  vaultHeldSignIns,
 } from './vault-account-menu'
 
 function record(value: unknown): Record<string, unknown> {
@@ -493,7 +495,22 @@ export function createVaultCommandMenu(
                 ? ['No default vault account, so this mode orders like Ordered']
                 : []),
             ],
-      items,
+      items:
+        slot === 'accounts'
+          ? [
+              ...items,
+              // A held sign-in is not an account: it is listed so the
+              // operator can see why it does not route, and offers no action.
+              ...vaultHeldSignIns(view.status).map(({ id, label }) => ({
+                id,
+                label,
+                group: 'Accounts',
+                status: 'waiting',
+                detail: VAULT_HELD_SIGN_IN_TEXT,
+                actions: [],
+              })),
+            ]
+          : items,
       actions,
     }
   }
