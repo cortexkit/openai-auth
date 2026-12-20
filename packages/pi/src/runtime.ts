@@ -233,10 +233,55 @@ export interface PiOpenAIRuntimeDeps {
   waitForPi?: typeof waitForPi
 }
 
-// Pi's agent retries by matching the error text, so provider details must not
-// appear in the terminal error of an attempt that has already published output.
+// Pi's agent matches the error text to decide whether to retry. After output,
+// use fixed text so only a known transport cut invites a retry, without exposing
+// provider details.
 const TERMINAL_AFTER_OUTPUT_MESSAGE =
   'The response ended early after part of it had already been shown. It was not sent again, because repeating it would duplicate that output and re-run any tools it had started.'
+const TRANSPORT_CUT_AFTER_OUTPUT_MESSAGE =
+  'The connection closed before the provider response was complete.'
+
+const TRANSPORT_ERROR_CODE =
+  /^(?:ECONNRESET|ECONNABORTED|EPIPE|ETIMEDOUT|UND_ERR_(?:SOCKET|BODY_TIMEOUT|HEADERS_TIMEOUT|CONNECT_TIMEOUT))$/
+const TRANSPORT_ERROR_MESSAGES = [
+  /^(?:(?:read|write|recv) )?(?:ECONNRESET|ECONNABORTED|EPIPE|ETIMEDOUT)\b/i,
+  /^(?:connection (?:was )?(?:reset(?: by peer)?|closed|dropped|lost)(?: unexpectedly)?|socket (?:hang up|error|closed|connection was closed)|other side closed)[.!]?$/i,
+  /^websocket (?:error\.?$|(?:stream )?closed(?: before response\.completed|(?: (?:1000|1001|1005|1006|1011|1012|1013|1014)(?: socket closed)?)?\.?$))/i,
+  /^(?:(?:openai responses|codex) )?stream ended (?:before a terminal response event|without (?:a stop reason|a terminal (?:response )?event))\b/i,
+  /^(?:body read (?:failed|failure|error)|(?:failed to read|error reading) (?:the )?response body)\b/i,
+  /^(?:terminated(?:: other side closed(?: \(UND_ERR_SOCKET\))?)?|(?:the operation|request|connection|socket|stream) timed out|the operation was aborted due to timeout|timeout)\.?$/i,
+  /^websocket idle timeout after \d+ms\b/i,
+]
+
+function isTransportCut(error: unknown): boolean {
+  if (isRecord(error)) {
+    const {
+      code,
+      name,
+      status,
+      statusCode,
+      status_code: statusSnakeCase,
+    } = error
+    if (
+      name === 'AbortError' ||
+      name === 'CodexApiError' ||
+      name === 'CodexProtocolError' ||
+      name === 'ProviderStreamEventCallbackError' ||
+      typeof status === 'number' ||
+      typeof statusCode === 'number' ||
+      typeof statusSnakeCase === 'number'
+    )
+      return false
+    if (typeof code === 'string') return TRANSPORT_ERROR_CODE.test(code)
+    if (name === 'TimeoutError') return true
+  }
+  const message =
+    typeof error === 'string' ? error : isRecord(error) && error.message
+  return (
+    typeof message === 'string' &&
+    TRANSPORT_ERROR_MESSAGES.some((pattern) => pattern.test(message))
+  )
+}
 
 /** An attempt as the router sees it, with the events it produced so far. */
 interface StreamAttempt extends RouteAttempt {
@@ -1671,6 +1716,7 @@ export class PiOpenAIRuntime {
     let headers: Headers | undefined
     let limit: { signal: LimitSignal; body: unknown } | undefined
     let wsCompleted = false
+    let providerFailed = false
     let inputTransformed = false
     let logicalBody: string | undefined
     let cacheCapture:
@@ -1685,6 +1731,7 @@ export class PiOpenAIRuntime {
       headers = undefined
       limit = undefined
       wsCompleted = false
+      providerFailed = false
       inputTransformed = false
       cacheCapture = undefined
       reading = initialReading
@@ -1898,6 +1945,13 @@ export class PiOpenAIRuntime {
           await options?.onResponse?.(response, responseModel)
         },
         onProviderStreamEvent: async (event, eventModel) => {
+          // A failure frame can carry transport-like text. pi-ai flattens it
+          // to an error message, so keep the frame's origin for classification.
+          if (
+            isRecord(event) &&
+            (event.type === 'response.failed' || event.type === 'error')
+          )
+            providerFailed = true
           if (isRecord(event) && event.type === 'response.completed') {
             if (httpStatus === undefined) wsCompleted = true
             const transformed = logInputTransformations(
@@ -1991,6 +2045,16 @@ export class PiOpenAIRuntime {
     const iterator = (async function* () {
       let stopped = false
       let failed = false
+      const afterOutputErrorMessage = (error: unknown) =>
+        !stopped &&
+        !wsCompleted &&
+        !providerFailed &&
+        !limit &&
+        !options?.signal?.aborted &&
+        (httpStatus === undefined || (httpStatus >= 200 && httpStatus < 300)) &&
+        isTransportCut(error)
+          ? TRANSPORT_CUT_AFTER_OUTPUT_MESSAGE
+          : TERMINAL_AFTER_OUTPUT_MESSAGE
       try {
         for await (const event of inner) {
           outputStarted ||= isPiOutput(event)
@@ -2013,7 +2077,7 @@ export class PiOpenAIRuntime {
             // pi-ai reuses this message in earlier start/delta events; a clone leaves those aliases raw.
             event.error.errorMessage =
               outputStarted && event.reason !== 'aborted'
-                ? TERMINAL_AFTER_OUTPUT_MESSAGE
+                ? afterOutputErrorMessage(event.error.errorMessage)
                 : redactCredentialText(event.error.errorMessage ?? '', token)
           }
           yield event
@@ -2076,11 +2140,12 @@ export class PiOpenAIRuntime {
         failed = true
         reportFailure()
         billing?.end(outputStarted, false, status())
+        const safeError = redactCredentialError(error, token)
         yield errorEvent(
           model,
           outputStarted
-            ? TERMINAL_AFTER_OUTPUT_MESSAGE
-            : redactCredentialError(error, token).message,
+            ? afterOutputErrorMessage(safeError)
+            : safeError.message,
         )
       } finally {
         billing?.end(outputStarted, stopped && !failed, status())

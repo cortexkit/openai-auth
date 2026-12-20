@@ -89,11 +89,11 @@ OpenCode 1, OpenCode 2 and Pi use the separate [shared settings file](docs/confi
 
 OpenCode 1 sends over HTTP by default. With `web_sockets` on, a session reuses a socket (`ws-pool.ts`), prewarms a new user turn, and chains turns with `previous_response_id`; `raw_web_socket` switches to the hand-rolled client in `raw-ws-bun.ts` or `raw-ws-node.ts`. The legacy store uses `webSockets` and `rawWebSocket`. A socket that can't serve falls back to HTTP for the session, and a request too big for a WebSocket frame (close 1009) is sent again over HTTP if nothing has streamed yet. OpenCode 2 uses the host's own HTTP and WebSocket transports. Pi uses pi-ai's Codex stream with a WebSocket shim (`packages/pi/src/raw-ws-node.ts`).
 
-**No replay after output.** The host keeps what it has shown and runs tool calls as they arrive, so sending a request again after output started would duplicate text and re-run tools. So:
+**No replay after output.** The host keeps what it has shown. Replaying a request can duplicate that output or re-run tools; each host handles an interrupted turn differently:
 
 - On OpenCode 1's WebSocket path, a failed attempt surfaces as a retryable error only while no output frame has arrived (`emittedOutput` in `ws.ts`). OpenCode then sends the request again, and routing can move it to another account. After output, the stream ends with the fixed `TERMINAL_AFTER_OUTPUT_MESSAGE`, which OpenCode does not retry.
 - On OpenCode 2, an attempt refused before output can retry on another account. After output, the turn continues only when the reply was cut mid-read (an HTTP body read failure, or a WebSocket that dropped with no terminal frame), on the same account, after routing and quota are checked again. The host then keeps the shown output. A limit, payment refusal, error status, account change or mixed session still ends the turn.
-- Pi holds lifecycle events until an attempt produces text, reasoning or a tool-call event, or ends. Before output, account routing and the host's retry policy still apply. After output, a failed primary or helper stream ends with fixed text instead of the provider's error, so Pi's agent does not resend it. This does not change pi-ai's own WebSocket recovery: when the server no longer has the previous response a follow-up frame chains from (`previous_response_not_found`), pi-ai resends the full conversation itself before any output.
+- Pi holds lifecycle events until an attempt produces text, reasoning or a tool-call event, or ends. Before output, account routing and the host's retry policy still apply. After output, the plugin does not resend the attempt. A cut connection ends a primary or helper stream with fixed, retryable text; other failures use fixed terminal text. Pi's agent can retry a cut because it drops the failed reply from model context and does not run its tool calls, although the partial reply stays visible. A new primary send goes through routing again. This does not change pi-ai's own WebSocket recovery: when the server no longer has the previous response a follow-up frame chains from (`previous_response_not_found`), pi-ai resends the full conversation itself before any output.
 
 ## Accounts and the pool migration
 
@@ -187,7 +187,7 @@ The logger (`packages/core/src/logger.ts`, file set by `packages/opencode/src/lo
 
 ## Load-bearing invariants
 
-1. **No replay after output.** A request whose output started is never sent again by the plugin, except OpenCode 2's same-account continuation of a cut read. Replaying duplicates shown text and re-runs tools.
+1. **No replay after output.** A request whose output started is never sent again by the plugin, except OpenCode 2's same-account continuation of a cut read. Pi can start a new attempt after a transport cut because its agent excludes the failed reply from model context and never runs that reply's tool calls.
 2. **Vault mode is exclusive.** Enrolled or hosted, no local account is used, refreshed, polled, warmed or written, and a request no vault account serves is refused, never sent locally.
 3. **The request path never waits on bookkeeping.** Quota writes, sidebar writes, usage reports and `lastUsed` stamps run after the reply is handed back and never block or fail a request.
 4. **Unknown quota blocks.** Admission never treats a missing reading as headroom.

@@ -35,3 +35,7 @@ Before visible output, a WebSocket limit keeps its pause and fails the body retr
 Clean HTTP SSE completion and WebSocket `response.completed` accept the turn's dispatch timestamp for the session's conservative cache lifetime; a long response does not extend it. Failed, cancelled and synthetic streams do not count. Success and healthy quota readings never erase a migrated account's live pause. Only a successful real probe of an observed, expired pause can clear it. That clear is tied to the observed account identity and limit evidence, so it cannot erase a newer pause or clear a replacement account.
 
 The raw client preserves a rejected upgrade's HTTP status, headers and body. Native WebSocket APIs cannot expose that response and fall back to HTTP instead. Neither runtime promises automatic same-turn recovery after visible output.
+
+## Pi retries after a connection cut
+
+Pi uses its own HTTP and WebSocket transport settings. If a connection cuts out after a primary or helper stream has produced text, reasoning or tool-call output, the plugin ends the attempt without resending it. It gives Pi a fixed retryable message instead of the provider error. Pi's agent can retry with the failed reply removed from model context. The partial reply stays visible, but none of its tool calls run. A new primary attempt goes through routing again. A limit, refusal or other failure after output is not made retryable; cancellation is unchanged.

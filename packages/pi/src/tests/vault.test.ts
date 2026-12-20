@@ -328,6 +328,53 @@ describe('Pi Thalamus placement', () => {
     })
   })
 
+  test('retrying a cut Pi reply asks for fresh placement without a limit outcome', async () => {
+    const asks: unknown[] = []
+    const sentAtAsk: number[] = []
+    const reports = observeRouting((ask) => {
+      asks.push(ask)
+      sentAtAsk.push(codexTokens.length)
+      return { account_id: asks.length === 1 ? 'chatgpt-live' : 'chatgpt-main' }
+    })
+    await withHostedPlacement(async (runtime) => {
+      const events = await send(runtime, {
+        ...placementOptions,
+        fetch: Object.assign(
+          async (_input: RequestInfo | URL, init?: RequestInit) => {
+            const authorization = new Headers(init?.headers).get(
+              'authorization',
+            )
+            codexTokens.push(authorization?.replace(/^Bearer /, '') ?? '')
+            return new Response(
+              'data: {"type":"response.output_item.added","item":{"type":"message","id":"m1","role":"assistant","status":"in_progress","content":[]}}\n\ndata: {"type":"response.output_text.delta","item_id":"m1","delta":"partial"}\n\n',
+              { headers: { 'content-type': 'text/event-stream' } },
+            )
+          },
+          fakeFetch,
+        ),
+      })
+      expect(events.map((event) => event.type)).toContain('text_delta')
+      const terminal = events.at(-1)
+      if (terminal?.type !== 'error') throw new Error('Expected an error event')
+      expect(isRetryableAssistantError(terminal.error)).toBe(true)
+      expect(asks).toEqual([placementAsk])
+      expect(reports.filter((report) => report.kind !== 'billing')).toEqual([])
+
+      expect((await send(runtime, placementOptions)).at(-1)?.type).toBe('done')
+      expect(asks).toEqual([placementAsk, placementAsk])
+      expect(sentAtAsk).toEqual([0, 1])
+      expect(codexTokens).toEqual(
+        ['chatgpt-live', 'chatgpt-main'].map((id) => chatgptAccessToken(id)),
+      )
+      expect(reports.filter((report) => report.kind !== 'billing')).toEqual([
+        expect.objectContaining({
+          outcome: 'served',
+          account_id: 'chatgpt-main',
+        }),
+      ])
+    })
+  })
+
   test.each([
     {
       routingCode: 'other',
