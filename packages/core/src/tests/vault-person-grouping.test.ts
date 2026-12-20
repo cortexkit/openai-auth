@@ -3,11 +3,12 @@
 // openai-auth asks common-auth to group vault sign-ins by person: each seat
 // is its own route, with its own credential and its own Usage Limits reading,
 // and a sign-in the vault has not identified yet is held unrouted.
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as commonFs from '@cortexkit/common-auth/fs'
 import { vaultSection } from '../commands'
 import { OpenAiVault, type VaultRoute } from '../vault'
 import { VAULT_HELD_SIGN_IN_TEXT } from '../vault-account-menu'
@@ -45,7 +46,8 @@ async function setup(
       }) as typeof fetch,
   })
   cleanups.push(async () => {
-    vault.close()
+    // Closing starts a detached quota flush. Let it finish before deleting the roster.
+    await vault.dispose()
     await daemon.stop()
     await rm(dir, { recursive: true, force: true })
   })
@@ -236,6 +238,43 @@ async function readBothSeats(vault: OpenAiVault, onRequest: boolean) {
 }
 
 describe('Usage Limits readings for vault seats', () => {
+  test('teardown waits for the queued vault quota write before removing its fixture', async () => {
+    const { vault, daemon } = await setup(sampleSeats(), { now: SAMPLE_NOW })
+    daemon.insula = sample('usage-get-two-seats.reply.json')
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const withLock = commonFs.withLock
+    const lock = spyOn(commonFs, 'withLock').mockImplementation(
+      (path, options, work) =>
+        withLock(path, options, async (lease) => {
+          if (path === vault.paths.rosterPath) {
+            entered.resolve()
+            await resume.promise
+          }
+          return work(lease)
+        }),
+    )
+    const stop = spyOn(daemon, 'stop')
+    try {
+      await readBothSeats(vault, false)
+      const cleanup = cleanups.pop()!
+      const stopping = cleanup()
+      try {
+        await entered.promise
+        // Fixture cleanup stops the daemon just before deleting the roster.
+        expect(stop).not.toHaveBeenCalled()
+      } finally {
+        resume.resolve()
+        await Promise.all([stopping, vault.dispose()])
+      }
+      expect(stop).toHaveBeenCalledTimes(1)
+    } finally {
+      resume.resolve()
+      stop.mockRestore()
+      lock.mockRestore()
+    }
+  })
+
   for (const onRequest of [false, true]) {
     const path = onRequest ? 'reading on request' : 'background poll'
     test(`${path}: each seat route gets its own reading, never the other's`, async () => {
