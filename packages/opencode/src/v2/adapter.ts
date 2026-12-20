@@ -188,6 +188,7 @@ import {
   observeSessionSend,
   SessionAccounts,
 } from './session-accounts'
+import { parseCodexStreamEvent } from './stream-deltas'
 
 /** The provider (and integration) OpenCode 2 serves ChatGPT logins under. */
 export const OPENAI_PROVIDER_ID = 'openai'
@@ -408,18 +409,6 @@ function parseJson(text: string): unknown {
     return undefined
   }
 }
-
-// Match a whole compact object, not just its prefix: a second type key or
-// fields such as status, error and response can change how a frame is handled.
-// The remaining fields may only be known indexes, JSON strings or empty logprobs.
-const JSON_STRING_CHARS = String.raw`[^"\\\x00-\x1f]*`
-const JSON_STRING = String.raw`"${JSON_STRING_CHARS}(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})${JSON_STRING_CHARS})*"`
-const COMPACT_DELTA_FRAME = new RegExp(
-  String.raw`^\{"type":"([\w.]+\.delta)"` +
-    String.raw`(?:,"(?:sequence_number|output_index|content_index|summary_index)":(?:0|[1-9]\d*)` +
-    `|,"(?:item_id|response_id|delta|obfuscation)":${JSON_STRING}` +
-    String.raw`|,"logprobs":\[\])*\}$`,
-)
 
 function identityOfToken(token: string): string | undefined {
   const claims = parseJwtClaims(token)
@@ -2899,9 +2888,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       return result
     },
     inspectEvent: ({ data, transport, attempt }) => {
-      const deltaType = COMPACT_DELTA_FRAME.exec(data)?.[1]
-      const event =
-        deltaType === undefined ? parseJson(data) : { type: deltaType }
+      const event = parseCodexStreamEvent(data)
       const type = isRecord(event) ? event.type : undefined
       const completed = type === 'response.completed'
       const failed = type === 'response.failed' || type === 'error'

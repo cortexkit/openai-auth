@@ -163,6 +163,11 @@ import { acquireSessionAccounts } from './session-accounts'
 import { setupTrace } from './setup-trace'
 import { acquireSessionPins } from './shared-pins'
 import { acquireSidebarPublisher } from './sidebar-publisher'
+import {
+  type ObservedStreamFrame,
+  StreamDeltas,
+  withObservedStreamFrame,
+} from './stream-deltas'
 
 /**
  * The plugin id both hosts list this plugin under: the OpenCode 1 plugin's
@@ -366,6 +371,13 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   }
   const observing = new AsyncLocalStorage<HookObservation>()
   const primaryAttempts = new WeakMap<Attempt<A>, () => void>()
+  const httpDeltas = new WeakMap<Attempt<A>, StreamDeltas | null>()
+  const endHttpDeltas = (attempt: Attempt<A>) => {
+    const stream = httpDeltas.get(attempt)
+    // The SSE reader can still see frames after a terminal event.
+    httpDeltas.set(attempt, null)
+    stream?.log(log)
+  }
   // The installer and host use the final Request's identity to match a reply to
   // its attempt. A request that never gets a reply must not replace a baseline.
   let provisionalHttp = new WeakMap<Request, () => Promise<void> | undefined>()
@@ -421,18 +433,27 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   // Receive/retry hooks have no request object to identify the send they answer.
   // They answer the last handshake or send for this session, so remember its
   // bearer. A send using another integration's login is not ours to rewrite.
-  const sockets = new Map<
-    string,
-    {
-      bearer: string
-      attempt: Attempt<A>
-      url: string
-      headers: Headers
-      pending: boolean
-      timing?: WebSocketTiming
-      initialPrimary?: () => void
-    }
-  >()
+  type OwnedSocket = {
+    bearer: string
+    attempt: Attempt<A>
+    url: string
+    headers: Headers
+    pending: boolean
+    timing?: WebSocketTiming
+    stream?: StreamDeltas
+    initialPrimary?: () => void
+  }
+  const sockets = new Map<string, OwnedSocket>()
+  const endWsDeltas = (socket: OwnedSocket | undefined) => {
+    if (!socket?.stream) return
+    const { stream } = socket
+    delete socket.stream
+    stream.log(log)
+  }
+  const forgetSocket = (key: string) => {
+    endWsDeltas(sockets.get(key))
+    sockets.delete(key)
+  }
   const wsTurns = new Map<string, () => void>()
   const startWsTurn = (sessionID: string) => {
     if (!primary) return undefined
@@ -450,7 +471,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
     wsTurns.get(sessionID)?.()
     latest.delete(sessionID)
     for (const key of sockets.keys())
-      if (key.startsWith(`${sessionID}:`)) sockets.delete(key)
+      if (key.startsWith(`${sessionID}:`)) forgetSocket(key)
   }
   const context: OpenCode2HookContext = {
     session: {
@@ -490,6 +511,14 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                 elapsedMs: Math.round(performance.now() - readyAt),
               })
             }
+            // Socket reuse can outlive the installer's account attempt, so
+            // count at the receive hook even when no adapter inspection runs.
+            const observedFrame: ObservedStreamFrame | undefined =
+              received && receivedSocket?.stream
+                ? { data: received.frame }
+                : undefined
+            if (observedFrame && receivedSocket?.stream?.receive(observedFrame))
+              endWsDeltas(receivedSocket)
             const receivedTurn = received && wsTurns.get(received.sessionID)
             const sentSocket =
               sent && sockets.get(`${sent.sessionID}:${sent.kind}`)
@@ -527,11 +556,16 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               transportSelection: Boolean(request || handshake),
             }
             if (handshake)
-              sockets.delete(`${handshake.sessionID}:${handshake.kind}`)
+              forgetSocket(`${handshake.sessionID}:${handshake.kind}`)
             let preparedBody: CacheKeepBody | undefined
             let preparedFrame: PreparedMirrorFrame | undefined
             try {
-              const rewrite = () => callback(draft)
+              const rewrite = observedFrame
+                ? () =>
+                    withObservedStreamFrame(observedFrame, () =>
+                      callback(draft),
+                    )
+                : () => callback(draft)
               await observing.run(
                 observation,
                 observeFrame
@@ -618,6 +652,10 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                   model: sent.model.id,
                 }
                 socket.timing = { readyAt: performance.now(), fields }
+                if (sent.kind === 'primary' && log.info) {
+                  endWsDeltas(socket)
+                  socket.stream = new StreamDeltas(fields)
+                }
                 log.info?.('send_hook_ready', fields)
               }
             }
@@ -662,7 +700,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               }
               if (sockets.size > 512) {
                 const oldest = sockets.keys().next().value
-                if (oldest) sockets.delete(oldest)
+                if (oldest) forgetSocket(oldest)
               }
             } else if (received) {
               const socket = sockets.get(
@@ -754,6 +792,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               const retry = draft as SessionHooks['retry']
               const socket = sockets.get(`${retry.sessionID}:primary`)
               if (socket) delete socket.timing
+              if (retry.error.type === 'provider.transport') endWsDeltas(socket)
               const token = latest.get(retry.sessionID)
               if (token)
                 Object.assign(retry.error, {
@@ -776,6 +815,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               event.type === 'session.execution.interrupted' ||
               event.type === 'session.execution.succeeded'
             ) {
+              endWsDeltas(sockets.get(`${event.data.sessionID}:primary`))
               wsTurns.get(event.data.sessionID)?.()
               primary?.endPrimary(event.data.sessionID)
             }
@@ -866,7 +906,36 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
           primaryAttempts.set(input.attempt, observation.endPrimary)
         return adapter.rewriteHandshakeURL?.(input)
       },
+      inspectEvent:
+        adapter.inspectEvent &&
+        ((input) => {
+          const { attempt, data, transport } = input
+          if (transport !== 'http' || attempt.kind !== 'primary' || !log.info)
+            return adapter.inspectEvent?.(input)
+          let stream = httpDeltas.get(attempt)
+          if (stream === null) return adapter.inspectEvent?.(input)
+          if (!stream) {
+            stream = new StreamDeltas({
+              sessionID: attempt.sessionID,
+              kind: attempt.kind,
+              attemptId: attempt.attemptId,
+              model: attempt.modelID,
+            })
+            httpDeltas.set(attempt, stream)
+          }
+          const frame = { data }
+          if (stream.receive(frame)) endHttpDeltas(attempt)
+          return withObservedStreamFrame(frame, () =>
+            adapter.inspectEvent?.(input),
+          )
+        }),
       onAttemptEnd: async (attempt, outcome, context) => {
+        if (
+          attempt.transport === 'http' &&
+          attempt.kind === 'primary' &&
+          log.info
+        )
+          endHttpDeltas(attempt)
         primaryAttempts.get(attempt)?.()
         primaryAttempts.delete(attempt)
         await dumps.end(attempt, outcome)
@@ -924,6 +993,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
     dispose: async () => {
       for (const end of wsTurns.values()) end()
       latest.clear()
+      for (const socket of sockets.values()) endWsDeltas(socket)
       sockets.clear()
       provisionalHttp = new WeakMap()
       await dispose()
