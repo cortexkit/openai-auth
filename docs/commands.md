@@ -2,7 +2,7 @@
 
 ## Setup
 
-Run `npx @cortexkit/opencode-openai-auth setup` with OpenCode and Pi stopped. It detects OpenCode and Pi installations, registers the matching package, and offers a [Claustrum vault connection](vault.md#connecting-a-host) or local sign-in.
+Run `npx @cortexkit/opencode-openai-auth setup` with OpenCode and Pi stopped. It detects OpenCode and Pi installations, registers the matching package, and offers a [Claustrum vault connection](vault.md#connecting-a-host) or local sign-in. `setup --enroll-only` can run while hosts are running.
 
 | Flag | What it does |
 | --- | --- |

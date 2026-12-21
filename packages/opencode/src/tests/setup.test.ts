@@ -85,6 +85,7 @@ beforeEach(() => {
   localContext = {
     opencodeGeneration: '1',
     mode: 'local',
+    enrollOnly: false,
     hosts: ['opencode'],
     piAgentDir: join(root, 'pi'),
   }
