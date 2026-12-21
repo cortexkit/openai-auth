@@ -13,6 +13,7 @@ import {
   type Attempt,
   placeholderSecret,
 } from '@cortexkit/common-auth/opencode2'
+import { installCatalogTrust } from '../../../core/src/tests/fixtures/catalog-trust.ts'
 import { CACHE_KEEP_CAPS } from '../core/cachekeep'
 import { drainNotifications } from '../rpc/notifications'
 import { createRpcClient } from '../rpc/rpc-client'
@@ -1630,6 +1631,24 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     shared.clock.now += 4 * MINUTE
     await managerOf(files)!.tick()
     expect(location.warms).toHaveLength(1)
+  })
+
+  test('a replay is not sent once the model list is no longer trusted', async () => {
+    const trust = installCatalogTrust()
+    cleanups.push(() => trust.restore())
+    const files = keepWarmPool()
+    const shared = { clock: { now: START }, timers: fakeTimers() }
+    const location = await startLocation(files, shared)
+    const warm = async () => {
+      shared.clock.now += 4 * MINUTE
+      await managerOf(files)!.tick()
+      return location.warms.length
+    }
+    await location.completedRequest('ses_trust')
+    expect(await warm()).toBe(1)
+    await location.completedRequest('ses_trust')
+    trust.set('withdrawn')
+    expect(await warm()).toBe(1)
   })
 
   test.each([

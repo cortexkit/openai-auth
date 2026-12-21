@@ -17,6 +17,7 @@ import {
   type AccountStorage,
   acquireBackgroundRefreshLock,
   acquireRefreshFileLock,
+  assertCatalogTrusted,
   BackgroundQuotaRefresh,
   beginAccountLogin,
   buildRefreshOperationError,
@@ -167,6 +168,7 @@ import {
 } from './core/pool-migration'
 import { observationFromSnapshot, windowsFromQuotaMap } from './core/pool-quota'
 import {
+  endsRouting,
   isVaultModeRefusal,
   LOCAL_CREDENTIAL_REFUSALS,
   type PendingPoolHold,
@@ -2822,6 +2824,8 @@ export async function CodexAuthPlugin(
                 : killswitchBlockedResponse(null, 'quota-unknown')
             }
           }
+          // A resend on another account, or a long wait above, needs a new check.
+          await assertCatalogTrusted()
           const owner = pooled ? limits.owner() : undefined
           const probe = limitsRequest ? owner?.observe(binding) : undefined
           const activityKey =
@@ -3902,18 +3906,10 @@ export async function CodexAuthPlugin(
                 candidate.keepwarmAccountKey,
               )
             } catch (error) {
-              // A caller abort and an indeterminate transport failure both
-              // stop routing: the failed send may already have generated or
+              // A caller abort, a refusal and an indeterminate transport failure
+              // all stop routing: the failed send may already have generated or
               // billed, so trying another account could duplicate the request.
-              if (
-                (error instanceof Error || error instanceof DOMException) &&
-                error.name === 'AbortError'
-              ) {
-                throw error
-              }
-              if ((init?.signal as AbortSignal | undefined | null)?.aborted) {
-                throw error
-              }
+              if (endsRouting(error, init?.signal)) throw error
               logA.debug(
                 'fallback-first transport failed; request not replayed',
                 {
@@ -3982,15 +3978,7 @@ export async function CodexAuthPlugin(
                 candidate.keepwarmAccountKey,
               )
             } catch (error) {
-              if (
-                (error instanceof Error || error instanceof DOMException) &&
-                error.name === 'AbortError'
-              ) {
-                throw error
-              }
-              if ((init?.signal as AbortSignal | undefined | null)?.aborted) {
-                throw error
-              }
+              if (endsRouting(error, init?.signal)) throw error
               logA.debug('reactive fallback candidate threw; stopping', {
                 pid: process.pid,
                 accountId: candidate.quotaAccountId,
@@ -4217,14 +4205,16 @@ export async function CodexAuthPlugin(
                         )
                     },
                     noRouteCause: () => vaultModeNoRouteCause(vault),
-                    send: (id, dispatch) =>
-                      vault.send(id, dispatch, {
+                    send: async (id, dispatch) => {
+                      await assertCatalogTrusted()
+                      return vault.send(id, dispatch, {
                         site: 'model',
                         ...(init?.signal ? { signal: init.signal } : {}),
                         onUnreachable: () => {
                           vaultUnreachable = true
                         },
-                      }),
+                      })
+                    },
                     requestReading: (id) => vault.requestReading(id),
                   },
                 }
@@ -4323,12 +4313,7 @@ export async function CodexAuthPlugin(
                   ? quotaManager.peekMainForPolicy(mainRow?.identity)?.quota
                   : quotaManager.peekFallbackForPolicy(id)?.quota,
               ),
-            isAbort: (error) =>
-              ((error instanceof Error || error instanceof DOMException) &&
-                error.name === 'AbortError') ||
-              Boolean(
-                (init?.signal as AbortSignal | undefined | null)?.aborted,
-              ),
+            isAbort: (error) => endsRouting(error, init?.signal),
             creditsServing,
             log: logA,
           })
@@ -4356,6 +4341,8 @@ export async function CodexAuthPlugin(
         return {
           apiKey: OAUTH_DUMMY_KEY,
           async fetch(requestInput: RequestInfo | URL, init?: RequestInit) {
+            // First, so a refused request reads no credential and picks no account.
+            await assertCatalogTrusted()
             const authority = await vault.authority()
             const requestHeaders = effectiveRequestHeaders(requestInput, init)
             const sidebarSessionId = resolveSidebarSessionId(requestHeaders)

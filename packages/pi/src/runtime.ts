@@ -49,10 +49,13 @@ import {
   type AccountStorage,
   acquireBackgroundRefreshLock,
   applyMidConversationEffort,
+  assertCatalogTrusted,
   BackgroundQuotaRefresh,
   BILLING_NOT_CHAINED,
   buildOpenAiQuotaRefusal,
+  type CatalogTrustRefusal,
   type CodexEffortState,
+  catalogTrustEnabled,
   chatgptSeatOfToken,
   chatgptWorkspaceOf,
   chooseVaultRouting,
@@ -66,6 +69,7 @@ import {
   type FrameTurnRecord,
   FrameTurnState,
   hasVaultRoutingAccessor,
+  isCatalogTrustRefusal,
   isCompleteQuotaHeaderFrame,
   isRecord,
   isVaultHosted,
@@ -1056,6 +1060,8 @@ export class PiOpenAIRuntime {
         }
         for (;;) {
           if (options?.signal?.aborted) return
+          // First, so a refused request asks routing nothing and reads no credential.
+          await assertCatalogTrusted()
           const authority = await this.readAuthority()
           if (
             !execution.vaultRetry &&
@@ -1281,6 +1287,9 @@ export class PiOpenAIRuntime {
                 setWorkingMessage?.()
               } catch {}
             }
+            // The model list can lose trust during a long wait. Check before
+            // asking routing again.
+            await assertCatalogTrusted()
           },
         },
       })
@@ -1437,64 +1446,66 @@ export class PiOpenAIRuntime {
         onDecision: (decision, facts) =>
           this.deps.onLimitDecision?.(decision, facts),
       },
-      send: (account, tier) =>
-        options?.signal?.aborted
-          ? Promise.resolve(undefined)
-          : account.vault
-            ? this.vaultAttempt(
+      send: async (account, tier) => {
+        if (options?.signal?.aborted) return undefined
+        await assertCatalogTrusted()
+        return account.vault
+          ? this.vaultAttempt(
+              model,
+              context,
+              options,
+              account.id,
+              execution,
+              () => {
+                vaultUnreachable = true
+              },
+              tier === 'free',
+              (placement || vaultRetry) &&
+                (async (receipt) => {
+                  const authority = await this.readAuthority()
+                  unreadableDuringRetry = authority === 'unreadable'
+                  if (placement) {
+                    if (
+                      authority !== 'host' ||
+                      options?.signal?.aborted ||
+                      receipt.credentialId !== placement.credentialId ||
+                      receipt.accountIdentity !== placement.identity
+                    )
+                      return false
+                    const admitted = admitPlacement(
+                      this.settings(await this.storage()),
+                    )
+                    return admitted ? admitted.tier : false
+                  }
+                  return (
+                    !!vaultRetry &&
+                    (authority === 'host' || authority === 'vault') &&
+                    !options?.signal?.aborted &&
+                    receipt.credentialId === vaultRetry.credentialId &&
+                    receipt.accountIdentity === vaultRetry.identity &&
+                    (admitPiVaultRetry(route, vaultRetry)?.tier ?? false)
+                  )
+                }),
+            ).then((attempt) => {
+              if (!attempt) vaultRefused = true
+              else execution.attemptedVaultIds.add(account.id)
+              return attempt
+            })
+          : account.token
+            ? this.attempt(
                 model,
                 context,
                 options,
                 account.id,
+                account.token,
                 execution,
-                () => {
-                  vaultUnreachable = true
-                },
-                tier === 'free',
-                (placement || vaultRetry) &&
-                  (async (receipt) => {
-                    const authority = await this.readAuthority()
-                    unreadableDuringRetry = authority === 'unreadable'
-                    if (placement) {
-                      if (
-                        authority !== 'host' ||
-                        options?.signal?.aborted ||
-                        receipt.credentialId !== placement.credentialId ||
-                        receipt.accountIdentity !== placement.identity
-                      )
-                        return false
-                      const admitted = admitPlacement(
-                        this.settings(await this.storage()),
-                      )
-                      return admitted ? admitted.tier : false
-                    }
-                    return (
-                      !!vaultRetry &&
-                      (authority === 'host' || authority === 'vault') &&
-                      !options?.signal?.aborted &&
-                      receipt.credentialId === vaultRetry.credentialId &&
-                      receipt.accountIdentity === vaultRetry.identity &&
-                      (admitPiVaultRetry(route, vaultRetry)?.tier ?? false)
-                    )
-                  }),
-              ).then((attempt) => {
-                if (!attempt) vaultRefused = true
-                else execution.attemptedVaultIds.add(account.id)
-                return attempt
-              })
-            : account.token
-              ? this.attempt(
-                  model,
-                  context,
-                  options,
-                  account.id,
-                  account.token,
-                  execution,
-                )
-              : Promise.resolve(undefined),
+              )
+            : undefined
+      },
       afterVaultLimit: async (account, feedback, routing) => {
         const refused = { kind: 'vault-refused' } as const
         if (options?.signal?.aborted) return refused
+        await assertCatalogTrusted()
         const retry = (target: PiVaultRetry, delayMs: number) =>
           execution.canWait &&
           delayMs >= 0 &&
@@ -1723,7 +1734,28 @@ export class PiOpenAIRuntime {
       | (ReturnType<typeof shapePiCacheCapture> & { endpoint: string })
       | undefined
     const status = () => limit?.signal.status ?? httpStatus
+    let sent = false
+    let trustRefusal: CatalogTrustRefusal | undefined
+    // pi-ai can resend, reconnect or switch to HTTP inside one attempt, so each
+    // physical send is checked as well.
+    const checkTrust = async () => {
+      try {
+        await assertCatalogTrusted()
+      } catch (error) {
+        if (isCatalogTrustRefusal(error)) {
+          trustRefusal = error
+          // An earlier answer in this attempt must not route the refused
+          // request to another account or make it wait for a reset.
+          httpStatus = undefined
+          limit = undefined
+          // Billing records describe sends, and nothing was sent.
+          if (!sent) billing = undefined
+        }
+        throw error
+      }
+    }
     const beginSend = (chain?: VaultBillingChain) => {
+      sent = true
       // pi-ai can retry a send or switch transports without ending its stream.
       billing?.sentWithChain(kind === 'primary' ? chain : BILLING_NOT_CHAINED)
       httpStatus = undefined
@@ -1869,6 +1901,15 @@ export class PiOpenAIRuntime {
         fetch: Object.assign(
           async (input: RequestInfo | URL, init?: RequestInit) => {
             const isCodexRequest = input === httpUrl
+            try {
+              await checkTrust()
+            } catch {
+              // pi-ai repeats every failed fetch except an aborted one. The
+              // refusal's own text replaces this one before Pi sees it.
+              throw Object.assign(new Error('Request was aborted'), {
+                name: 'AbortError',
+              })
+            }
             beginSend(isCodexRequest ? BILLING_NOT_CHAINED : undefined)
             try {
               const shaped = isCodexRequest
@@ -1945,6 +1986,9 @@ export class PiOpenAIRuntime {
           await options?.onResponse?.(response, responseModel)
         },
         onProviderStreamEvent: async (event, eventModel) => {
+          // The refusal reaches pi-ai as an error frame the provider never sent,
+          // so keep it from the caller's observer.
+          if (trustRefusal) throw trustRefusal
           // A failure frame can carry transport-like text. pi-ai flattens it
           // to an error message, so keep the frame's origin for classification.
           if (
@@ -1994,6 +2038,7 @@ export class PiOpenAIRuntime {
               token,
               owner: this,
               session: wireSession,
+              ...(catalogTrustEnabled() ? { beforeSend: checkTrust } : {}),
               onSend: (headers, frame, url, body, socket) => {
                 beginSend(
                   sessionId && body && !this.disposed
@@ -2076,9 +2121,11 @@ export class PiOpenAIRuntime {
             billing?.end(outputStarted, false, status())
             // pi-ai reuses this message in earlier start/delta events; a clone leaves those aliases raw.
             event.error.errorMessage =
-              outputStarted && event.reason !== 'aborted'
-                ? afterOutputErrorMessage(event.error.errorMessage)
-                : redactCredentialText(event.error.errorMessage ?? '', token)
+              trustRefusal && event.reason !== 'aborted'
+                ? trustRefusal.message
+                : outputStarted && event.reason !== 'aborted'
+                  ? afterOutputErrorMessage(event.error.errorMessage)
+                  : redactCredentialText(event.error.errorMessage ?? '', token)
           }
           yield event
         }

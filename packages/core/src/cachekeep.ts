@@ -25,6 +25,7 @@ import type {
   SessionActivityStore,
 } from '@cortexkit/common-auth/limits'
 import type { AccountStorage } from './accounts'
+import { catalogTrusted } from './catalog-trust'
 import { orderCodexBody } from './codex-body'
 import { sanitizeHttpFallbackInit } from './codex-http'
 import { RESPONSES_LITE_HEADER } from './codex-lite'
@@ -501,6 +502,14 @@ export function createOpenAICacheKeepAdapter(
         dropTarget?.(target.sessionKey, reason)
         throw new Error(reason)
       }
+      if (!(await catalogTrusted())) {
+        // Dropping the target first keeps the manager from logging a warning.
+        // The session's next served request captures it again.
+        const reason = 'the model list is not trusted'
+        dropTarget?.(target.sessionKey, reason)
+        throw new Error(reason)
+      }
+      signal.throwIfAborted()
       let physicalAttempt = 0
       // `vaultAttempt` is the vault's receipt when the vault sends (it calls
       // this with the served token and the receipt); a local send passes the

@@ -12,6 +12,10 @@ import {
   SessionManager,
   SettingsManager,
 } from '@earendil-works/pi-coding-agent'
+import {
+  installCatalogTrust,
+  TRUST_REFUSALS,
+} from '../../../core/src/tests/fixtures/catalog-trust.ts'
 import { chatgptAccessToken } from '../../../core/src/tests/fixtures/mock-claustrum.ts'
 import { createPiOpenAIRuntime, registerPiProvider } from '../index.ts'
 import {
@@ -246,6 +250,33 @@ test('Pi agent still retries a provider error before any output', async () => {
       stopReason: 'stop',
     })
   })
+})
+
+test('Pi agent ends the turn after a model list withdrawal without a send or retry', async () => {
+  const trust = installCatalogTrust()
+  try {
+    await withPiSession([...output, completion], async (session, sends) => {
+      const retries: string[] = []
+      session.subscribe((event) => {
+        if (event.type === 'auto_retry_start') retries.push(event.errorMessage)
+      })
+      await session.prompt('Hello')
+      expect(sends).toHaveLength(1)
+      for (const [state, message] of TRUST_REFUSALS) {
+        trust.set(state)
+        await session.prompt('Hello again')
+        expect(session.messages.at(-1)).toMatchObject({
+          role: 'assistant',
+          stopReason: 'error',
+          errorMessage: message,
+        })
+      }
+      expect(sends).toHaveLength(1)
+      expect(retries).toEqual([])
+    })
+  } finally {
+    trust.restore()
+  }
 })
 
 test('Pi uncached stream replaces the provider error after a text delta', async () => {

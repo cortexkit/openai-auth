@@ -19,6 +19,8 @@ type WebSocketAttempt = {
   token: string
   owner: object
   session: PiCodexWireSession | undefined
+  /** Must resolve before each frame is written; a rejection sends nothing. */
+  beforeSend?: (() => Promise<void>) | undefined
   onSend(
     headers: Headers,
     frame: string,
@@ -143,13 +145,38 @@ class PiRawCodexWebSocket extends RawWebSocket {
       cachedSockets.set(this.cacheKey, this)
     this.activeAttempt = attempt
     const { frame, body } = shapePiCodexWebSocketFrame(data, attempt.session)
-    super.send(frame)
-    attempt.onSend(
-      new Headers(this.upgradeHeaders),
-      frame,
-      this.binding.endpoint,
-      body,
-      this.socketId,
+    const write = () => {
+      super.send(frame)
+      attempt.onSend(
+        new Headers(this.upgradeHeaders),
+        frame,
+        this.binding.endpoint,
+        body,
+        this.socketId,
+      )
+    }
+    if (!attempt.beforeSend) {
+      write()
+      return
+    }
+    void attempt.beforeSend().then(
+      () => {
+        // The caller can abort, or the peer can close, during the check.
+        if (this.readyState === 1) write()
+      },
+      (error: unknown) => {
+        // pi-ai retries a socket error over HTTP but treats an error frame as
+        // final. It adds its listeners just after this synchronous call, so
+        // deliver the frame in a later task.
+        setTimeout(() =>
+          this.emit('message', {
+            data: JSON.stringify({
+              type: 'error',
+              message: error instanceof Error ? error.message : undefined,
+            }),
+          }),
+        )
+      },
     )
   }
 }

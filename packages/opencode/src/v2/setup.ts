@@ -53,12 +53,17 @@ import {
 import {
   type AccountPaths,
   acquireBackgroundRefreshLock,
+  assertCatalogTrusted,
   BackgroundQuotaRefresh,
   beginAccountLogin,
+  type CatalogTrustRefusal,
+  catalogTrusted,
   codexRefreshFn,
   deferSessionCacheResponseTouch,
   extractChatgptSeat,
   hasVaultRoutingAccessor,
+  isCatalogTrustRefusal,
+  isCatalogTrustRefusalText,
   loadAccountSettings,
   loadAccounts,
   type OpenAiVaultOptions,
@@ -339,6 +344,24 @@ type SetupContext = Pick<
 > &
   Partial<Pick<Plugin.Context, 'command' | 'location'>>
 
+/**
+ * Decides a retry without the installer when the model list is not trusted, and
+ * reports whether it did. The installer would ask routing for another account.
+ */
+async function settleUntrustedRetry(
+  retry: SessionHooks['retry'],
+): Promise<boolean> {
+  if (isCatalogTrustRefusalText(retry.error.message)) {
+    retry.decision = { retry: false }
+    return true
+  }
+  if (await catalogTrusted()) return false
+  // The failed send had another cause. Let a planned retry run at once: its
+  // request hook refuses it, so the turn ends with the reason nothing was sent.
+  if (retry.decision.retry) retry.decision = { retry: true, delay: 0 }
+  return true
+}
+
 export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
   ctx: SetupContext,
   adapter: OpenCode2AuthAdapter<Q, A, ChooseAccountResult>,
@@ -368,6 +391,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
     signal?: AbortSignal
     endPrimary?: () => void
     transportSelection: boolean
+    catalogRefusal?: CatalogTrustRefusal
   }
   const observing = new AsyncLocalStorage<HookObservation>()
   const primaryAttempts = new WeakMap<Attempt<A>, () => void>()
@@ -501,6 +525,12 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               name === 'experimental.ws.receive'
                 ? (draft as SessionHooks['experimental.ws.receive'])
                 : undefined
+            // First, so a refused request asks routing nothing, reads no
+            // credential and leaves the socket and turn records alone.
+            if (request || handshake || sent) await assertCatalogTrusted()
+            const retrySettled =
+              name === 'retry' &&
+              (await settleUntrustedRetry(draft as SessionHooks['retry']))
             const receivedSocket =
               received && sockets.get(`${received.sessionID}:${received.kind}`)
             if (receivedSocket?.timing) {
@@ -565,7 +595,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
                     withObservedStreamFrame(observedFrame, () =>
                       callback(draft),
                     )
-                : () => callback(draft)
+                : () => (retrySettled ? undefined : callback(draft))
               await observing.run(
                 observation,
                 observeFrame
@@ -576,6 +606,9 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               preparedFrame = observation.preparedFrame
             } catch (error) {
               endPrimary?.()
+              // After partial output the installer replaces an account error
+              // with its own no-account text. Show the real reason instead.
+              if (observation.catalogRefusal) throw observation.catalogRefusal
               // Preserve cancellation without exposing a custom abort reason.
               if (owned && signal?.aborted && error === signal.reason)
                 throw new DOMException(
@@ -841,6 +874,16 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
         }
         return adapter.dropChoice?.(choice)
       },
+      accountHeaders: async (input) => {
+        try {
+          return await adapter.accountHeaders(input)
+        } catch (error) {
+          const observation = observing.getStore()
+          if (observation && isCatalogTrustRefusal(error))
+            observation.catalogRefusal = error
+          throw error
+        }
+      },
       answeredBy: async (input) => {
         const answered = await adapter.answeredBy?.(input)
         const data =
@@ -889,6 +932,9 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
         if (observation) observation.attempt = input.attempt
         if (observation?.endPrimary)
           primaryAttempts.set(input.attempt, observation.endPrimary)
+        // Reading the credential can take seconds; this is the last step before
+        // the host sends over HTTP. A WebSocket frame has its own hook.
+        await assertCatalogTrusted()
         const rewritten = await adapter.rewriteRequest?.(input)
         // The installer calls the rewrite once and copies only headers from
         // this point. The final Request still has exactly these body bytes.

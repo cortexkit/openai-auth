@@ -1,4 +1,5 @@
 import { types } from 'node:util'
+import { isCatalogTrustRefusal } from '../catalog-trust'
 import { redactStrings } from '../logger'
 
 const escapedErrorField =
@@ -310,6 +311,9 @@ export function redactCredentialError(
   error: unknown,
   credential?: string,
 ): Error {
+  // Its text is fixed and holds no provider data. Callers up the stack need the
+  // type to tell a final refusal from a failed send.
+  if (isCatalogTrustRefusal(error)) return error
   let message = ownData(error, 'message')
   let name = ownData(error, 'name')
   if (safeObject(error) && error instanceof DOMException) {

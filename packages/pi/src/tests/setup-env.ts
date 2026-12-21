@@ -41,3 +41,7 @@ for (const [name, path] of Object.entries(FLOOR_ROOTS)) {
 // Children spawned without an `env` option still get the original value, so
 // those that reach vault code pass `env` built from process.env.
 delete process.env.CORTEXKIT_VAULT_HOST
+// Thalamus also names a model list trust file, whose state would decide whether
+// tests may send. Tests of that check install their own file.
+delete process.env.CORTEXKIT_MODEL_FACTS_TRUST
+delete process.env.CORTEXKIT_MODEL_FACTS_TRUST_ID

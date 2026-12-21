@@ -83,6 +83,7 @@ import {
 import type { PoolRow } from '@cortexkit/common-auth/store'
 import {
   type AccountStorage,
+  assertCatalogTrusted,
   BILLING_NOT_CHAINED,
   buildOpenAiQuotaRefusal,
   CODEX_CLIENT_HEADERS,
@@ -1474,6 +1475,9 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                     )
                     throw error
                   }
+                  // The model list can lose trust during a long wait. Check
+                  // before asking routing again.
+                  await assertCatalogTrusted()
                 },
               },
             })
@@ -1552,6 +1556,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 end?.(input.requestSignal?.aborted ? 'cancelled' : 'abandoned')
                 throw error
               }
+              await assertCatalogTrusted()
               storage = await readStorage()
               signal.throwIfAborted()
               at = now()
@@ -2246,6 +2251,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         } else {
           if (!vault) break
           let unreachable = false
+          // Routing's answer can take long. Refuse before the vault read.
+          await assertCatalogTrusted()
           const receipt = await vault.authorize(accountId, {
             signal: input.signal,
             onUnreachable: () => {
@@ -2427,6 +2434,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       keptChoice?.commit()
     }
     try {
+      // The list can lose trust after the account was chosen.
+      await assertCatalogTrusted()
       // An account chosen a moment ago may have nothing to send with by now
       // (its token cleared or expired since, or the vault refusing this send).
       // The request is then refused here with the installer's own no-account

@@ -59,6 +59,7 @@ import {
   decideOpenAiTerminal,
   getFallbackStatuses,
   getKillswitchThresholdsForAccount,
+  isCatalogTrustRefusal,
   isKillswitchEnabled,
   isRateLimitWindowKey,
   isShieldedMainRow,
@@ -258,7 +259,7 @@ export interface PoolRequestContext {
   ): Response
   /** Reset credits an account holds, for sticky placement's tie-break. */
   resetCredits(id: string): number | undefined
-  /** Whether this send failure is the caller aborting the request. */
+  /** Whether this send failure ends the request for good (see `endsRouting`). */
   isAbort(error: unknown): boolean
   /**
    * The accounts this process serves on prepaid credits, told about each
@@ -847,6 +848,22 @@ async function sendTo(
     ctx.recordQuota(response, target, token, attempt)
     return response
   })
+}
+
+/**
+ * Whether routing must stop at this error instead of trying another account:
+ * the caller gave up, or the model list is no longer trusted.
+ */
+export function endsRouting(
+  error: unknown,
+  signal: AbortSignal | null | undefined,
+): boolean {
+  return (
+    isCatalogTrustRefusal(error) ||
+    ((error instanceof Error || error instanceof DOMException) &&
+      error.name === 'AbortError') ||
+    signal?.aborted === true
+  )
 }
 
 /** Reads the current rows, readies their tokens, and routes one request. */

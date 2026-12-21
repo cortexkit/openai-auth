@@ -78,7 +78,7 @@ export class RawWebSocket {
   removeEventListener(type: string, fn: Listener): void {
     this.listeners[type]?.delete(fn)
   }
-  private emit(type: string, event: unknown): void {
+  protected emit(type: string, event: unknown): void {
     for (const fn of [...(this.listeners[type] ?? [])]) {
       try {
         fn(event)

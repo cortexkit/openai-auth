@@ -59,6 +59,7 @@ OpenCode 1, OpenCode 2 and Pi use the separate [shared settings file](docs/confi
 | Shared core | `packages/core/src/` | Account store wrappers, settings, OAuth, routing rules, limits, quota, the vault, reset credits, the `/openai` menu, redaction. Codex model rules, body shaping, HTTP helpers and dump-size scanning also live here. |
 | Pool and migration | `packages/opencode/src/core/pool-*.ts`, `host-slot.ts`, `version-fence.ts`, `process-heartbeat.ts` | Reading the pool for requests, migrating into it, adopting later logins. |
 | Runtime layout | `packages/opencode/src/core/runtime-layout.ts`, `account-paths.ts` | The one-time move of runtime files out of OpenCode's config folder. |
+| Model list trust | `packages/core/src/catalog-trust.ts` | Refuses every model send, retries, resends and keep-warm replays included, once the model list Thalamus started the host with is withdrawn, replaced or can't be checked. Off unless `CORTEXKIT_MODEL_FACTS_TRUST` names a trust file. Quota polls are not checked. |
 | Keep-warm | `packages/core/src/cachekeep.ts`, `packages/opencode/src/v2/cache-keep.ts`, `packages/pi/src/cache-keep.ts` | Replays a session's last request to keep its prompt cache alive. |
 | Sidebar and RPC | `packages/opencode/src/sidebar-state.ts`, `tui.tsx`, `tui/`, `rpc/`, `v2/sidebar-publisher.ts` | The quota sidebar, its state file, and the loopback RPC between server and TUI. |
 | Setup | `packages/opencode/src/bin.ts`, `setup.ts` | `opencode-openai-auth setup`, over `@cortexkit/common-auth/setup`. |

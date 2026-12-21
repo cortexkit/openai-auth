@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
 import {
+  assertCatalogTrusted,
   chatgptSeatOfToken,
   type FrameTurn,
+  isCatalogTrustRefusal,
   isRecord,
   orderCodexBody,
   sanitizeHttpFallbackInit,
@@ -253,6 +255,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
       init?: RequestInit,
       entry?: PoolEntry,
     ) => {
+      await assertCatalogTrusted()
       recordPrimary(entry)
       onDispatch()
       const response = await httpFetch(input, init)
@@ -407,6 +410,9 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
       // trimmed against the prior response; an empty-suffix full replay does not).
       const mainChainedToPrior =
         typeof requestBody.previous_response_id === 'string'
+      // Connecting and prewarming can take seconds, and a reused socket sends
+      // many frames, so each frame needs its own check.
+      await assertCatalogTrusted()
       await dumpCodexRequest({
         sessionID: dumpSessionID,
         transport: 'websocket',
@@ -504,7 +510,9 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
     } catch (error) {
       entry.busy = false
       entry.lastUsedAt = Date.now()
-      if (OpenAIWebSocket.isAbortError(error)) {
+      // Neither an abort nor a refusal is a failure of the connection, and a
+      // refusal must not be retried or sent over HTTP instead.
+      if (OpenAIWebSocket.isAbortError(error) || isCatalogTrustRefusal(error)) {
         entry.streamFailures = 0
         entry.continuation = undefined
         invalidate(entry)
@@ -755,6 +763,7 @@ async function prewarm(
   if (!entry.socket || !Array.isArray(body.input) || body.input.length === 0)
     return
   const request = prewarmBody(body)
+  await assertCatalogTrusted()
   await dumpCodexRequest({
     sessionID: options.sessionID,
     transport: 'websocket',

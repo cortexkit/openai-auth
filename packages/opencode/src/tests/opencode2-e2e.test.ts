@@ -22,6 +22,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { CATALOG_TRUST_REFUSED_MESSAGE } from '@cortexkit/common-auth/catalog-trust'
 import {
   placeholderCredential,
   placeholderSecret,
@@ -70,6 +71,8 @@ type Turn = {
   reject?: { account: MockAccount; mode: RejectMode }
   /** The model variant (reasoning effort) this turn is sent with. */
   variant?: string
+  /** Withdraw the model list the host was started with just before this turn. */
+  withdrawModelList?: boolean
 }
 
 let scratch = ''
@@ -279,6 +282,8 @@ interface ScenarioResult {
   readonly wire: WireRecord[]
   /** Agent-loop requests and frames as sent, with their headers. */
   readonly samples: WireSample[]
+  /** How many wire records existed when a turn withdrew the model list. */
+  readonly wireAtWithdrawal?: number
   /** What the mock vault was told: one entry per 401 report. */
   readonly vaultReports: MockDaemon['reports']
   readonly stdout: string[]
@@ -358,6 +363,8 @@ async function runScenario(input: {
    * then edit the live entry to load the current server code.
    */
   reload?: boolean
+  /** Start the host with a trusted model list, as Thalamus does. */
+  modelListTrust?: boolean
 }): Promise<ScenarioResult> {
   const root = mkdtempSync(join(tmpdir(), 'oai-oc2-e2e-'))
   const project = join(root, 'project')
@@ -381,6 +388,22 @@ async function runScenario(input: {
     OPENAI_AUTH_E2E_RETRIES: join(root, 'retries.jsonl'),
     OPENAI_AUTH_E2E_RELOAD_TRACE: join(root, 'reload.jsonl'),
   }
+  const trustFile = join(root, 'model-list-trust.json')
+  const writeTrust = (state: 'verified' | 'withdrawn') =>
+    writeFileSync(
+      trustFile,
+      JSON.stringify({
+        format: 'cortexkit-catalog-trust/v1',
+        state,
+        id: 'list-at-launch',
+      }),
+    )
+  if (input.modelListTrust) {
+    env.CORTEXKIT_MODEL_FACTS_TRUST = trustFile
+    env.CORTEXKIT_MODEL_FACTS_TRUST_ID = 'list-at-launch'
+    writeTrust('verified')
+  }
+  let wireAtWithdrawal: number | undefined
   const configDir = join(isolated.XDG_CONFIG_HOME, 'opencode')
   if (input.modelFacts) {
     env.OPENCODE_DISABLE_MODELS_FETCH = '1'
@@ -662,6 +685,12 @@ async function runScenario(input: {
     }
     for (const [index, turn] of input.turns.entries()) {
       if (turn.reject) mock.reject(turn.reject.account, turn.reject.mode)
+      if (turn.withdrawModelList) {
+        writeTrust('withdrawn')
+        // A trusted answer may be reused for one second.
+        await Bun.sleep(1_100)
+        wireAtWithdrawal = mock.records.length
+      }
       const args = [
         'run',
         '--server',
@@ -835,6 +864,7 @@ async function runScenario(input: {
     destinations,
     wire: [...mock.records],
     samples: [...mock.samples],
+    ...(wireAtWithdrawal === undefined ? {} : { wireAtWithdrawal }),
     vaultReports: [...(daemon?.reports ?? [])],
     stdout,
     retries,
@@ -1052,6 +1082,24 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
       throw new Error(`${String(error)}\n${result.diagnostics}`)
     }
   }, 240_000)
+
+  for (const transport of ['http', 'websocket'] as const)
+    test(`${transport}: a model list withdrawn between turns ends the next turn with the refusal and sends nothing`, async () => {
+      const result = await runScenario({
+        transport,
+        accounts: ['A', 'B'],
+        turns: [{}, { withdrawModelList: true }],
+        modelListTrust: true,
+      })
+      verify(result, () => {
+        expectOnlyPoolAccountsOnWire(result)
+        expect(primaries(result.wire)).toHaveLength(1)
+        expect(result.stdout[0]).not.toContain(CATALOG_TRUST_REFUSED_MESSAGE)
+        expect(result.stdout[1]).toContain(CATALOG_TRUST_REFUSED_MESSAGE)
+        expect(result.wire).toHaveLength(result.wireAtWithdrawal ?? -1)
+        expect(result.retries).toEqual([])
+      })
+    }, 240_000)
 
   const acceptance = (
     options: Omit<
