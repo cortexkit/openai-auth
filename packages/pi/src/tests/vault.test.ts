@@ -162,6 +162,9 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
+  // Deferred cache touches look up the routing accessor when they run, so
+  // drain them while the test that sent the replies still owns the accessor.
+  await flushCacheTouches()
   if (originalRouting)
     Object.defineProperty(globalThis, routingKey, originalRouting)
   else Reflect.deleteProperty(globalThis, routingKey)
@@ -336,6 +339,10 @@ describe('Pi Thalamus placement', () => {
       sentAtAsk.push(codexTokens.length)
       return { account_id: asks.length === 1 ? 'chatgpt-live' : 'chatgpt-main' }
     })
+    const routingOutcomes = () =>
+      reports.filter(
+        (report) => 'outcome' in report && report.kind !== 'billing',
+      )
     await withHostedPlacement(async (runtime) => {
       const events = await send(runtime, {
         ...placementOptions,
@@ -358,7 +365,7 @@ describe('Pi Thalamus placement', () => {
       if (terminal?.type !== 'error') throw new Error('Expected an error event')
       expect(isRetryableAssistantError(terminal.error)).toBe(true)
       expect(asks).toEqual([placementAsk])
-      expect(reports.filter((report) => report.kind !== 'billing')).toEqual([])
+      expect(routingOutcomes()).toEqual([])
 
       expect((await send(runtime, placementOptions)).at(-1)?.type).toBe('done')
       expect(asks).toEqual([placementAsk, placementAsk])
@@ -366,7 +373,7 @@ describe('Pi Thalamus placement', () => {
       expect(codexTokens).toEqual(
         ['chatgpt-live', 'chatgpt-main'].map((id) => chatgptAccessToken(id)),
       )
-      expect(reports.filter((report) => report.kind !== 'billing')).toEqual([
+      expect(routingOutcomes()).toEqual([
         expect.objectContaining({
           outcome: 'served',
           account_id: 'chatgpt-main',
