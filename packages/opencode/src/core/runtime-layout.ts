@@ -81,6 +81,7 @@ import { createHash } from 'node:crypto'
 import { type Dirent, realpathSync } from 'node:fs'
 import {
   chmod,
+  lstat,
   mkdir,
   readdir,
   readFile,
@@ -102,6 +103,8 @@ import {
 } from '@cortexkit/common-auth/claustrum'
 import {
   acquireRefreshFileLock,
+  lockPathFor,
+  PrivateFileError,
   type RefreshFileLock,
   writeJsonAtomic,
 } from '@cortexkit/common-auth/fs'
@@ -366,6 +369,16 @@ class LayoutMoveError extends Error {
   ) {
     super(message)
     this.name = 'LayoutMoveError'
+  }
+}
+
+/** A create refusal for a data lock directly in OpenCode's config folder. */
+class ConfigLockCreateRefusal extends Error {
+  constructor(
+    readonly lockPath: string,
+    cause: unknown,
+  ) {
+    super('Could not create the config-folder data lock', { cause })
   }
 }
 
@@ -729,7 +742,7 @@ type MoveOutcome =
 
 /**
  * Copy every old file, then write the marker, then remove the old files.
- * Holds the data locks throughout; the caller holds the layout lock.
+ * Holds the data locks to move files; the caller holds the layout lock.
  */
 async function moveFiles(
   location: RuntimeLayoutLocation,
@@ -746,7 +759,61 @@ async function moveFiles(
 ): Promise<MoveOutcome> {
   const stateDir = location.stateHomeDir
   const { observe } = input
-  const locks = await takeDataLocks(location, files, observe)
+  let locks: RefreshFileLock[]
+  try {
+    locks = await takeDataLocks(location, files, observe, true)
+  } catch (error) {
+    if (!(error instanceof ConfigLockCreateRefusal)) throw error
+
+    // Without data locks, leave any previous move or existing destination
+    // alone. Recovering a move can delete its staged copies.
+    if (
+      await layoutEntriesExist(
+        [
+          join(stateDir, RUNTIME_LAYOUT_MANIFEST_FILE),
+          ...[files.state, files.vault, ...files.sessions].map(
+            (file) => file.next,
+          ),
+        ],
+        observe,
+      )
+    )
+      throw error.cause
+
+    const gate = await input.fence()
+    if (!gate.open) return { kind: 'deferred', blockers: gate.blockers }
+    await layoutLock.assertOwned()
+    // On Windows a refused create can also mean a lock is busy. Require the
+    // lock entry to be absent, and recheck all old data before committing to
+    // the new layout. An inaccessible or dangling entry is not absence.
+    if (
+      (await layoutEntriesExist(
+        [
+          error.lockPath,
+          ...[files.state, files.vault, ...files.sessions].map(
+            (file) => file.old,
+          ),
+        ],
+        observe,
+      )) ||
+      (await oldAtomicTemps(files, observe, true)).length > 0
+    )
+      throw error.cause
+
+    await layoutLock.assertOwned()
+    input.onMarker()
+    await writeMarker(
+      markerPath,
+      {
+        version: 1,
+        oldDir: location.key,
+        oldFilesRemoved: true,
+      },
+      observe,
+    )
+    await input.steps?.afterMarker?.()
+    return { kind: 'moved', moved: false }
+  }
   let oldVaultEmptied = false
   try {
     // Heartbeats read again under every lock, right before the copy: a
@@ -985,13 +1052,22 @@ async function takeDataLocks(
   location: RuntimeLayoutLocation,
   files: LayoutFiles,
   observe?: LayoutObserver,
+  allowReadOnlyConfig = false,
 ): Promise<RefreshFileLock[]> {
   const locks: RefreshFileLock[] = []
+  const takeConfigLock = async (name: string, path: string) => {
+    try {
+      locks.push(await takeLock(name, path, DATA_LOCK_WAIT_MS, observe))
+    } catch (error) {
+      const lockPath = lockPathFor(path, name)
+      if (allowReadOnlyConfig && isLockCreateDenied(error, lockPath))
+        throw new ConfigLockCreateRefusal(lockPath, error)
+      throw error
+    }
+  }
   try {
     if (await exists(location.configDir, observe)) {
-      locks.push(
-        await takeLock('save', files.state.old, DATA_LOCK_WAIT_MS, observe),
-      )
+      await takeConfigLock('save', files.state.old)
       if (await exists(files.vault.old, observe))
         locks.push(
           await takeLock(
@@ -1002,20 +1078,35 @@ async function takeDataLocks(
           ),
         )
       for (const sessions of files.sessions)
-        locks.push(
-          await takeLock(
-            CODEX_SESSIONS_LOCK_NAME,
-            sessions.old,
-            DATA_LOCK_WAIT_MS,
-            observe,
-          ),
-        )
+        await takeConfigLock(CODEX_SESSIONS_LOCK_NAME, sessions.old)
     }
     return locks
   } catch (error) {
     for (const lock of locks.reverse()) await lock.release().catch(() => {})
     throw error
   }
+}
+
+function isLockCreateDenied(error: unknown, lockPath: string): boolean {
+  if (process.platform === 'win32') {
+    return (
+      error instanceof PrivateFileError &&
+      error.stage === 'create' &&
+      error.path === resolve(lockPath) &&
+      error.reason === 'io-error' &&
+      // ERROR_ACCESS_DENIED or ERROR_WRITE_PROTECT, not a policy refusal.
+      (error.win32Code === 5 || error.win32Code === 19)
+    )
+  }
+  const { code, path, syscall } = (error ?? {}) as NodeJS.ErrnoException
+  // POSIX publishes a lease from a staging file beside the lock record.
+  return (
+    (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') &&
+    syscall === 'open' &&
+    (path === lockPath ||
+      (path?.startsWith(`${lockPath}.`) === true &&
+        ATOMIC_STAGE_SUFFIX.test(path.slice(lockPath.length + 1))))
+  )
 }
 
 function layoutFiles(location: RuntimeLayoutLocation): LayoutFiles {
@@ -1240,6 +1331,7 @@ const ATOMIC_STAGE_SUFFIX =
 async function oldAtomicTemps(
   files: LayoutFiles,
   observe?: LayoutObserver,
+  includeNonFiles = false,
 ): Promise<string[]> {
   const vault = vaultPaths(files.vault.old, 'opencode')
   const targets = [
@@ -1263,7 +1355,7 @@ async function oldAtomicTemps(
       .map((path) => `${basename(path)}.`)
     for (const entry of entries) {
       if (
-        entry.isFile() &&
+        (includeNonFiles || entry.isFile()) &&
         prefixes.some(
           (prefix) =>
             entry.name.startsWith(prefix) &&
@@ -2036,6 +2128,24 @@ function removeLayoutFolder(path: string, observe?: LayoutObserver) {
   return observe
     ? observed(observe, 'directory.rmdir', path, rmdir, path)
     : rmdir(path)
+}
+
+/** A dangling link is an entry too; only a missing path counts as absent. */
+async function layoutEntriesExist(
+  paths: string[],
+  observe?: LayoutObserver,
+): Promise<boolean> {
+  for (const path of paths) {
+    try {
+      await (observe
+        ? observed(observe, 'file.lstat', path, lstat, path)
+        : lstat(path))
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+  return false
 }
 
 async function exists(

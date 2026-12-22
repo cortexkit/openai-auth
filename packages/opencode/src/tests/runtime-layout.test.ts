@@ -35,7 +35,11 @@ import {
   enrollmentAuthority,
   hostEnrollmentPaths,
 } from '@cortexkit/common-auth/claustrum'
-import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
+import {
+  acquireRefreshFileLock,
+  lockPathFor,
+  PrivateFileError,
+} from '@cortexkit/common-auth/fs'
 import {
   vaultEnrollmentName,
   vaultPaths,
@@ -316,7 +320,10 @@ function resetProcess() {
 const layoutModule = () =>
   runtimeLayout as typeof runtimeLayout & Record<string, unknown>
 
-function prepare(options: Partial<RuntimeLayoutOptions> = {}) {
+function prepare(
+  options: Partial<RuntimeLayoutOptions> = {},
+  beforePhase?: (phase: string, subject?: string) => void,
+) {
   const testCase = currentCase
   const assertActive = () => {
     if (testCase.ended)
@@ -331,7 +338,10 @@ function prepare(options: Partial<RuntimeLayoutOptions> = {}) {
       warn: (message, meta) => logged.push({ level: 'warn', message, meta }),
     },
     ...options,
-    observePhase: testCase.observe,
+    observePhase(phase, subject) {
+      beforePhase?.(phase, subject)
+      return testCase.observe(phase, subject)
+    },
   }).then(
     (layout) => {
       end()
@@ -553,6 +563,132 @@ const CREDENTIAL_FILES = [
   'openai-auth-vault/opencode-roster.json',
   'openai-auth-vault/another-credential.json',
 ]
+
+describe('read-only config folder', () => {
+  const stateName = 'openai-auth-state.json'
+  const oldState = () => join(configDir(), stateName)
+  const denySave = (phase: string, subject?: string) => {
+    if (phase !== 'lock.acquire' || subject !== `save: ${oldState()}`) return
+    const path = lockPathFor(oldState(), 'save')
+    if (!POSIX)
+      throw new PrivateFileError(path, 'create', {
+        code: 'ERR_PRIVATE_FILES_SECURITY',
+        reason: 'io-error',
+        win32Code: 5,
+      })
+    throw Object.assign(new Error('Read-only test folder'), {
+      code: 'EACCES',
+      syscall: 'open',
+      path,
+    })
+  }
+
+  it('keeps the completed marker when the config folder becomes writable again', async () => {
+    mkdirSync(configDir(), { recursive: true })
+    expect(await prepare({}, denySave)).toBe('state-home')
+    const savedMarker = {
+      oldDir: runtimeLayoutLocation().key,
+      version: 1,
+      oldFilesRemoved: true,
+    }
+    expect(marker()).toEqual(savedMarker)
+
+    resetProcess()
+    expect(await prepare()).toBe('state-home')
+    expect(marker()).toEqual(savedMarker)
+    expect(getAccountPaths().statePath).toBe(join(runtimeDir(), stateName))
+
+    resetProcess()
+    writePrivate(oldState(), '{}')
+    await expect(prepare()).rejects.toThrow(
+      credentialConflictMessage(stateName),
+    )
+    expect(readFileSync(oldState(), 'utf8')).toBe('{}')
+  })
+
+  it.each([
+    stateName,
+    `${stateName}.12345678-1234-4123-a234-123456789abc.tmp`,
+    'openai-auth-vault',
+  ])('keeps the legacy layout when %s exists', async (name) => {
+    const path = join(configDir(), name)
+    if (name === 'openai-auth-vault') mkdirSync(path, { recursive: true })
+    else writePrivate(path, '{}')
+    expect(await prepare({}, denySave)).toBe('legacy')
+    expect(marker()).toBeUndefined()
+    expect(readdirSync(configDir())).toEqual([name])
+    if (name !== 'openai-auth-vault')
+      expect(readFileSync(path, 'utf8')).toBe('{}')
+  })
+
+  it('checks again for an old file after lock refusal and the fence', async () => {
+    mkdirSync(configDir(), { recursive: true })
+    let fenceChecks = 0
+    expect(
+      await prepare(
+        {
+          fence: async () => {
+            if (++fenceChecks === 2) writePrivate(oldState(), '{}')
+            return { open: true, blockers: [] }
+          },
+        },
+        denySave,
+      ),
+    ).toBe('legacy')
+    expect(fenceChecks).toBe(2)
+    expect(marker()).toBeUndefined()
+    expect(readFileSync(oldState(), 'utf8')).toBe('{}')
+  })
+
+  it('defers when an older process appears at the lock refusal', async () => {
+    mkdirSync(configDir(), { recursive: true })
+    expect(
+      await prepare({}, (phase, subject) => {
+        if (phase === 'lock.acquire' && subject === `save: ${oldState()}`)
+          heartbeat(process.ppid, { version: '1.6.2' })
+        denySave(phase, subject)
+      }),
+    ).toBe('legacy')
+    expect(marker()).toBeUndefined()
+    expect(logged).toContainEqual(
+      expect.objectContaining({ message: RUNTIME_LAYOUT_DEFERRED_MESSAGE }),
+    )
+  })
+
+  it.each(['EIO', 'ERR_PRIVATE_FILES_SECURITY'])(
+    'does not treat a %s lock error as a permission refusal',
+    async (code) => {
+      mkdirSync(configDir(), { recursive: true })
+      expect(
+        await prepare({}, (phase, subject) => {
+          if (phase !== 'lock.acquire' || subject !== `save: ${oldState()}`)
+            return
+          const path = lockPathFor(oldState(), 'save')
+          if (code === 'ERR_PRIVATE_FILES_SECURITY')
+            throw new PrivateFileError(path, 'create', {
+              code,
+              reason: 'reparse-point',
+              win32Code: 5,
+            })
+          throw Object.assign(new Error(code), { code, path, syscall: 'open' })
+        }),
+      ).toBe('legacy')
+      expect(marker()).toBeUndefined()
+    },
+  )
+
+  it.each([stateName, 'layout-moving.json'])(
+    'does not settle a prior or foreign destination with %s in it',
+    async (name) => {
+      mkdirSync(configDir(), { recursive: true })
+      const path = join(runtimeDir(), name)
+      writePrivate(path, '{}')
+      expect(await prepare({}, denySave)).toBe('legacy')
+      expect(marker()).toBeUndefined()
+      expect(readFileSync(path, 'utf8')).toBe('{}')
+    },
+  )
+})
 
 describe('where the runtime folder is', () => {
   it('is opencode/ only for <home>/.config/opencode, and a keyed folder for every other config folder', async () => {

@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path'
 import { ClaustrumCredentialError } from '@cortexkit/claustrum-client'
 import type { ClaustrumEnrollmentConnection } from '@cortexkit/common-auth/claustrum'
 import { VAULT_HOST_CONNECT_REFUSAL } from '@cortexkit/common-auth/claustrum'
+import { lockPathFor, PrivateFileError } from '@cortexkit/common-auth/fs'
 import {
   runSetup,
   type SetupCallbackContext,
@@ -29,8 +30,14 @@ import { startMockDaemon } from '../../../core/src/tests/fixtures/mock-claustrum
 import piPackage from '../../../pi/package.json'
 import { getPiAccountPaths } from '../../../pi/src/paths'
 import packageInfo from '../../package.json'
-import { getAccountPaths } from '../core/account-paths'
+import {
+  ACCOUNT_STATE_FILE_NAME,
+  getAccountPaths,
+  runtimeLayoutLocation,
+} from '../core/account-paths'
+import { prepareRuntimeLayout } from '../core/runtime-layout'
 import { createSetupPlugin } from '../setup'
+import { unsetEnv } from './setup-env'
 
 let root: string
 let savedEnv: NodeJS.ProcessEnv
@@ -201,6 +208,86 @@ describe('setup', () => {
       await daemon.stop()
     }
   })
+
+  test.each(['1', '2'] as const)(
+    'OpenCode %s enroll-only reaches the vault with a fresh read-only config folder',
+    async (generation) => {
+      unsetEnv('OPENCODE_OPENAI_AUTH_FILE')
+      unsetEnv('OPENCODE_OPENAI_AUTH_STATE_FILE')
+      const { configDir, key, stateHomeDir } = runtimeLayoutLocation()
+      const statePath = join(configDir, ACCOUNT_STATE_FILE_NAME)
+      const useChmod = process.platform !== 'win32' && process.getuid?.() !== 0
+      const daemon = await startMockDaemon({ directory: root, credentials: {} })
+      try {
+        process.env.CLAUSTRUM_SUBC_CONNECTION = daemon.connectionFile
+        seed(join(root, 'bin', 'ck'), '')
+        io.fs = {
+          exists: existsSync,
+          isDirectory: (path) =>
+            existsSync(path) && statSync(path).isDirectory(),
+          isFile: (path) => existsSync(path) && statSync(path).isFile(),
+          isExecutable: (path) => existsSync(path) && statSync(path).isFile(),
+          readText: (path) => readFileSync(path, 'utf8'),
+          realpath: (path) => path,
+        }
+        io.wait = async () => {
+          // The mock only approves IDs it has issued in reply to a proposal.
+          daemon.approve('request-1')
+        }
+        if (useChmod) chmodSync(configDir, 0o555)
+
+        // The CLI prepares the layout before constructing the setup plugin.
+        // Root ignores permission bits; on Windows use the native error shape.
+        await prepareRuntimeLayout({
+          version: packageInfo.version,
+          observePhase(phase, subject) {
+            if (
+              !useChmod &&
+              phase === 'lock.acquire' &&
+              subject === `save: ${statePath}`
+            ) {
+              const path = lockPathFor(statePath, 'save')
+              if (process.platform === 'win32')
+                throw new PrivateFileError(path, 'create', {
+                  code: 'ERR_PRIVATE_FILES_SECURITY',
+                  reason: 'io-error',
+                  win32Code: 5,
+                })
+              throw Object.assign(new Error('Read-only test folder'), {
+                code: 'EACCES',
+                syscall: 'open',
+                path,
+              })
+            }
+            return () => {}
+          },
+        })
+        await runSetup(
+          plugin(),
+          [
+            '--host',
+            'opencode',
+            `--opencode=${generation}`,
+            '--enroll-only',
+            '--yes',
+          ],
+          io,
+        )
+        expect(output).toContain('Connected opencode to Claustrum.')
+        expect(
+          JSON.parse(readFileSync(join(stateHomeDir, 'layout.json'), 'utf8')),
+        ).toEqual({
+          version: 1,
+          oldDir: key,
+          oldFilesRemoved: true,
+        })
+        expect(readdirSync(configDir)).toEqual([])
+      } finally {
+        if (useChmod) chmodSync(configDir, 0o700)
+        await daemon.stop()
+      }
+    },
+  )
 
   test('fresh dry run plans versioned registration without any credential writes', async () => {
     const result = await runSetup(
