@@ -14,6 +14,7 @@ import {
   type AccountPaths,
   mutateAccounts,
 } from '@cortexkit/openai-auth-core/internal'
+import { CreditsServing } from '@cortexkit/openai-auth-core/pool-routing'
 import { openaiSettings } from '@cortexkit/openai-auth-core/settings-definition'
 import {
   createSettingsSnapshot,
@@ -214,6 +215,19 @@ function text(events: AssistantMessageEvent[]) {
     .filter((event) => event.type === 'error')
     .map((event) => event.error.errorMessage)
     .join('\n')
+}
+function expectCancelled(events: AssistantMessageEvent[]) {
+  expect(events).toEqual([
+    expect.objectContaining({
+      type: 'error',
+      reason: 'aborted',
+      error: expect.objectContaining({
+        stopReason: 'aborted',
+        errorMessage: 'Request was aborted',
+        content: [],
+      }),
+    }),
+  ])
 }
 function limit() {
   used = 100
@@ -425,6 +439,31 @@ describe('Pi routed Codex transport limits', () => {
     }
   }
 
+  test('a request cancelled on a confirmed usage limit decides nothing and keeps the session account', async () => {
+    await startSticky()
+    const controller = new AbortController()
+    await start()
+    const served = spyOn(CreditsServing.prototype, 'served')
+    try {
+      limit()
+      const events = await send({
+        sessionId,
+        signal: controller.signal,
+        // Pi-ai has the refusal's status here, but its attempt has not ended.
+        onResponse: () => controller.abort(),
+      })
+      expect(events).toEqual([
+        expect.objectContaining({ type: 'error', reason: 'aborted' }),
+      ])
+      expect(sends).toEqual([MAIN])
+      expect(decisions).toEqual([])
+      expect(getPiStickyRouting(sessionId)).toBe('main')
+      expect(served).not.toHaveBeenCalled()
+    } finally {
+      served.mockRestore()
+    }
+  })
+
   for (const { title, error, status, expected, expectedStatus } of [
     {
       title:
@@ -615,9 +654,9 @@ describe('Pi bounded quota waits', () => {
       false,
     )
     limit()
-    expect(
+    expectCancelled(
       await send({ sessionId: 'reset-session', signal: controller.signal }),
-    ).toEqual([])
+    )
     expect(waits).toEqual([7_216_000])
     expect(sends).toEqual([MAIN])
   })
@@ -884,7 +923,7 @@ describe('Pi bounded quota waits', () => {
       'Waiting for the account limit to reset · 1m · Esc to cancel',
     )
     expect(messages.at(-1)).toBeUndefined()
-    expect(events).toEqual([])
+    expectCancelled(events)
     expect(sends).toEqual([])
     expect(runtime.activity.get('cancelled')).toBeUndefined()
   })
@@ -920,7 +959,7 @@ describe('Pi bounded quota waits', () => {
       else clears++
       throw new Error('UI unavailable')
     }
-    expect(await send({ signal: controller.signal })).toEqual([])
+    expectCancelled(await send({ signal: controller.signal }))
     expect(clears).toBeGreaterThan(0)
     expect(sends).toEqual([])
   })

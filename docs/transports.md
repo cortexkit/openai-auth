@@ -38,4 +38,6 @@ The raw client preserves a rejected upgrade's HTTP status, headers and body. Nat
 
 ## Pi retries after a connection cut
 
-Pi uses its own HTTP and WebSocket transport settings. If a connection cuts out after a primary or helper stream has produced text, reasoning or tool-call output, the plugin ends the attempt without resending it. It gives Pi a fixed retryable message instead of the provider error. Pi's agent can retry with the failed reply removed from model context. The partial reply stays visible, but none of its tool calls run. A new primary attempt goes through routing again. A limit, refusal or other failure after output is not made retryable; cancellation is unchanged.
+Pi uses its own HTTP and WebSocket transport settings. If a connection cuts out after a primary or helper stream has produced text, reasoning or tool-call output, the plugin ends the attempt without resending it. It gives Pi a fixed retryable message instead of the provider error. Pi's agent can retry with the failed reply removed from model context. The partial reply stays visible, but none of its tool calls run. A new primary attempt goes through routing again. A limit, refusal or other failure after output is not made retryable.
+
+A cancelled turn always ends as cancelled, wherever the request was: choosing an account, waiting for a usage limit, or streaming. Pi doesn't retry it, and cancelling doesn't move the session to another account.

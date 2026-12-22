@@ -170,6 +170,11 @@ export interface PiRouteContext<A extends RouteAttempt> {
   sessionId: string | undefined
   /** The request's size, which sticky placement weighs sessions by. */
   requestBytes: number
+  /**
+   * Whether the caller cancelled the request. What an attempt reported then
+   * moves no pin, decides no limit and counts no account as serving.
+   */
+  cancelled?: () => boolean
   now: () => number
   /** Account id to the time it may be tried again, for accounts that must sit out. */
   refreshBackoff: (accounts: readonly RouteAccount[]) => Map<string, number>
@@ -545,17 +550,26 @@ export function admitPiVaultRetry<A extends RouteAttempt>(
   if (tier) return { account, tier }
 }
 
-async function afterVaultLimit<A extends RouteAttempt>(
+/**
+ * What settles the request right after a send: its cancellation, or vault
+ * routing's answer to a limit. Undefined leaves the attempt to Pi's own
+ * limit policy.
+ */
+async function settleAfterSend<A extends RouteAttempt>(
   ctx: PiRouteContext<A>,
   account: RouteAccount,
   attempt: A,
-): Promise<PiVaultDecision | undefined> {
-  if (attempt.vaultFeedback && ctx.afterVaultLimit)
-    return ctx.afterVaultLimit(
+): Promise<PiRouteResult<A> | undefined> {
+  if (!ctx.cancelled?.() && attempt.vaultFeedback && ctx.afterVaultLimit) {
+    const decision = await ctx.afterVaultLimit(
       account,
       attempt.vaultFeedback,
       routingInput(ctx, ctx.accounts()),
     )
+    if (decision) return decision
+  }
+  // Asking vault routing can take a while, so the caller may cancel meanwhile.
+  if (ctx.cancelled?.()) return { kind: 'sent', attempt, accountId: account.id }
 }
 
 /** A routing pick may get a continuation, but never a local fallback. */
@@ -567,7 +581,7 @@ export async function sendPiVaultTarget<A extends RouteAttempt>(
   const attempt = await ctx.send(account, tier)
   if (!attempt) return { kind: 'vault-refused' }
   return (
-    (await afterVaultLimit(ctx, account, attempt)) ?? {
+    (await settleAfterSend(ctx, account, attempt)) ?? {
       kind: 'sent',
       attempt,
       accountId: account.id,
@@ -613,6 +627,10 @@ export async function routePiRequest<A extends RouteAttempt>(
           : 'resumed',
       )
   }
+  // Routing records the session's account before it sends, so a request
+  // cancelled by now must stop here.
+  if (ctx.cancelled?.())
+    return { kind: 'blocked', block: { reason: 'no-credential' } }
   const policy = ctx.limitPolicy
   const wake = policy?.wake
   if (policy?.execute && wake) {
@@ -654,7 +672,7 @@ export async function routePiRequest<A extends RouteAttempt>(
     ) {
       const attempt = await ctx.send(account)
       if (attempt) {
-        const routed = await afterVaultLimit(ctx, account, attempt)
+        const routed = await settleAfterSend(ctx, account, attempt)
         if (routed) return routed
         const after = afterLimit(
           ctx,
@@ -768,7 +786,7 @@ async function routeOrdered<A extends RouteAttempt>(
       unsent.add(id)
       continue
     }
-    const routed = await afterVaultLimit(ctx, account, attempt)
+    const routed = await settleAfterSend(ctx, account, attempt)
     if (routed) return routed
     last = { attempt, accountId: account.id }
     attempts.push({
@@ -909,7 +927,7 @@ async function routeSticky<A extends RouteAttempt>(
   if (!sendable(account)) return undefined
   let attempt = await ctx.send(account, tiers?.get(id))
   if (!attempt) return undefined
-  const routed = await afterVaultLimit(ctx, account, attempt)
+  const routed = await settleAfterSend(ctx, account, attempt)
   if (routed) return routed
   let decision: LimitDecision | undefined
 
@@ -958,7 +976,7 @@ async function routeSticky<A extends RouteAttempt>(
           ? await ctx.send(replacement, tiers?.get(id))
           : undefined
         if (replacement && replaced) {
-          const routed = await afterVaultLimit(ctx, replacement, replaced)
+          const routed = await settleAfterSend(ctx, replacement, replaced)
           if (routed) return routed
           attempt = replaced
           account = replacement
@@ -984,6 +1002,7 @@ function noteServed<A extends RouteAttempt>(
   routing: PoolRoutingInput,
   id: string,
 ): void {
+  if (ctx.cancelled?.()) return
   const log = ctx.log
   const info = log?.info
   ctx.creditsServing?.served(

@@ -244,6 +244,12 @@ const TERMINAL_AFTER_OUTPUT_MESSAGE =
   'The response ended early after part of it had already been shown. It was not sent again, because repeating it would duplicate that output and re-run any tools it had started.'
 const TRANSPORT_CUT_AFTER_OUTPUT_MESSAGE =
   'The connection closed before the provider response was complete.'
+// Pi-ai's own text for a response that stops without a terminal event. Pi
+// retries it, which is safe only while nothing has been shown.
+const ENDED_WITHOUT_OUTPUT_MESSAGE =
+  'OpenAI Responses stream ended before a terminal response event'
+// Pi-ai's own text for a cancelled request. Pi shows it as a normal cancel.
+const CANCELLED_MESSAGE = 'Request was aborted'
 
 const TRANSPORT_ERROR_CODE =
   /^(?:ECONNRESET|ECONNABORTED|EPIPE|ETIMEDOUT|UND_ERR_(?:SOCKET|BODY_TIMEOUT|HEADERS_TIMEOUT|CONNECT_TIMEOUT))$/
@@ -379,6 +385,81 @@ export function errorEvent(
       errorMessage: message,
       timestamp: Date.now(),
     },
+  }
+}
+
+/**
+ * Forwards one request's events to Pi and ends its stream with exactly one
+ * terminal event. Pi waits for that event even after the stream closes, so a
+ * stream closed without one leaves the turn running forever.
+ */
+class PiStreamPublisher {
+  private readonly outer: AssistantMessageEventStream
+  private readonly model: Model<Api>
+  private readonly signal: AbortSignal | undefined
+  private terminal = false
+  private outputShown = false
+  /** Pi-ai's message as last forwarded, holding everything shown so far. */
+  private partial: AssistantMessage | undefined
+
+  constructor(
+    outer: AssistantMessageEventStream,
+    model: Model<Api>,
+    signal: AbortSignal | undefined,
+  ) {
+    this.outer = outer
+    this.model = model
+    this.signal = signal
+  }
+
+  /** Forwards an event; anything after the terminal event is dropped. */
+  push(event: AssistantMessageEvent): void {
+    if (this.terminal) return
+    if (event.type === 'done') this.terminal = true
+    else if (event.type === 'error') {
+      // Pi may retry an error, but never a cancelled turn.
+      if (event.reason !== 'aborted' && this.signal?.aborted) {
+        this.fail('aborted', CANCELLED_MESSAGE)
+        return
+      }
+      this.terminal = true
+    } else {
+      this.partial = event.partial
+      this.outputShown ||= isPiOutput(event)
+    }
+    this.outer.push(event)
+  }
+
+  /** Closes the stream, adding the terminal event if none was forwarded. */
+  end(): void {
+    if (!this.terminal) {
+      if (this.signal?.aborted) this.fail('aborted', CANCELLED_MESSAGE)
+      else
+        this.fail(
+          'error',
+          this.outputShown
+            ? TERMINAL_AFTER_OUTPUT_MESSAGE
+            : ENDED_WITHOUT_OUTPUT_MESSAGE,
+        )
+    }
+    this.outer.end()
+  }
+
+  private fail(reason: 'aborted' | 'error', message: string): void {
+    const event = errorEvent(this.model, message)
+    if (event.type !== 'error') return
+    this.terminal = true
+    this.outer.push({
+      type: 'error',
+      reason,
+      // The terminal message replaces the partial one in Pi's history, so it
+      // must keep the content that was already shown.
+      error: {
+        ...(this.partial ?? event.error),
+        stopReason: reason,
+        errorMessage: message,
+      },
+    })
   }
 }
 
@@ -1041,6 +1122,7 @@ export class PiOpenAIRuntime {
     options?: SimpleStreamOptions,
   ): AssistantMessageEventStream {
     const outer = this.deps.createStream()
+    const publisher = new PiStreamPublisher(outer, model, options?.signal)
     const primary =
       piRequestKind(options) === 'primary' ? options?.sessionId : undefined
     const request = {}
@@ -1069,7 +1151,7 @@ export class PiOpenAIRuntime {
             authority !== 'local' &&
             options?.apiKey !== VAULT_PLACEHOLDER_KEY
           ) {
-            outer.push(
+            publisher.push(
               errorEvent(
                 model,
                 authority === 'unreadable'
@@ -1081,9 +1163,19 @@ export class PiOpenAIRuntime {
           }
           execution.canWait = !!setWorkingMessage && !waited
           const attempt = await this.route(model, context, options, execution)
-          if (options?.signal?.aborted) return
+          if (options?.signal?.aborted) {
+            // The attempt's own cancellation carries details the substitute
+            // sent when the stream closes would not have.
+            const cancelled =
+              attempt.kind === 'sent' &&
+              attempt.attempt.buffered.find(
+                (event) => event.type === 'error' && event.reason === 'aborted',
+              )
+            if (cancelled) publisher.push(cancelled)
+            return
+          }
           if (attempt.kind === 'vault-refused') {
-            outer.push(errorEvent(model, VAULT_ROUTING_REFUSAL_MESSAGE))
+            publisher.push(errorEvent(model, VAULT_ROUTING_REFUSAL_MESSAGE))
             return
           }
           let delayMs: number | undefined
@@ -1099,7 +1191,7 @@ export class PiOpenAIRuntime {
                 host: 'pi',
                 now: this.now(),
               })
-              outer.push(
+              publisher.push(
                 errorEvent(
                   model,
                   refusal.kind === 'throw'
@@ -1149,7 +1241,7 @@ export class PiOpenAIRuntime {
           if (attempt.kind === 'policy' || attempt.kind === 'vault-retry')
             continue
           if (attempt.kind === 'blocked') {
-            outer.push(
+            publisher.push(
               errorEvent(
                 model,
                 attempt.refusal
@@ -1185,7 +1277,7 @@ export class PiOpenAIRuntime {
             // A host can start its next request as soon as it receives `done`.
             // Commit the selected attempt after draining it, before exposing that boundary.
             if (event.type === 'done') done = event
-            else outer.push(event)
+            else publisher.push(event)
           }
           for (const event of buffered) publish(event)
           if (rest) {
@@ -1196,11 +1288,11 @@ export class PiOpenAIRuntime {
             }
           }
           if (primary && isCurrent()) this.primaryRequests.delete(primary)
-          if (done) outer.push(done)
+          if (done) publisher.push(done)
           return
         }
       } catch (error) {
-        outer.push(
+        publisher.push(
           errorEvent(
             model,
             redactCredentialError(error, options?.apiKey).message,
@@ -1209,7 +1301,7 @@ export class PiOpenAIRuntime {
       } finally {
         if (primary && isCurrent()) this.primaryRequests.delete(primary)
         endWait?.(options?.signal?.aborted ? 'cancelled' : 'abandoned')
-        outer.end()
+        publisher.end()
         restoreWebSocket()
       }
     })()
@@ -1425,6 +1517,7 @@ export class PiOpenAIRuntime {
       mainId: vaultMode ? vaultMainRouteId(this.vault.routes()) : undefined,
       sessionId: options?.sessionId,
       requestBytes: Buffer.byteLength(JSON.stringify(context), 'utf8'),
+      cancelled: () => options?.signal?.aborted === true,
       now: this.now,
       refreshBackoff: (accounts) =>
         this.pool.refreshBackoffFor(
