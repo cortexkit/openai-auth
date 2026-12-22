@@ -1367,6 +1367,86 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
     }, 240_000)
   }
 
+  test('websocket: a lost network path ends the silent reply and the turn continues', async () => {
+    const startedAt = performance.now()
+    const result = await acceptance({
+      transport: 'websocket',
+      freezeAfter: 'DO-NOT-REPLAY',
+      turns: [{ reject: 'dead-after-text' }],
+    })
+    checkAcceptance(result, () => {
+      expect(
+        result.wire
+          .filter((row) => row.kind === 'primary')
+          .map((row) => row.identity),
+      ).toEqual(['V', 'V'])
+      expect(result.results[0]?.stdout).toMatch(/MOCK-WS-REPLY-\d+-V/)
+      expect(result.results[0]?.stdout.match(/DO-NOT-REPLAY/g)).toHaveLength(1)
+      expect(result.pluginLog).toContain('codex socket lost its network path')
+      expect(result.pluginLog).toContain('"reason":"continue-same-account"')
+      // The chunk timeout alone would hold the turn for 300 s.
+      expect(performance.now() - startedAt).toBeLessThan(120_000)
+    })
+  }, 400_000)
+
+  test('websocket: a turn that loses its path in an outage continues on a websocket after it', async () => {
+    // The watch gives up on the old socket after about 46 s.
+    const outageMs = 60_000
+    const result = await acceptance({
+      transport: 'websocket',
+      freezeAfter: 'DO-NOT-REPLAY',
+      outageMs,
+      turns: [{ reject: 'dead-after-text' }],
+    })
+    checkAcceptance(result, () => {
+      expect(
+        result.wire
+          .filter((row) => row.kind === 'primary')
+          .map((row) => row.transport),
+      ).toEqual(['ws', 'ws'])
+      expect(result.results[0]?.stdout).toMatch(/MOCK-WS-REPLY-\d+-V/)
+      const quietMs = Number(
+        /codex socket lost its network path.*?"quiet_ms":(\d+)/.exec(
+          result.pluginLog,
+        )?.[1],
+      )
+      expect(quietMs).toBeGreaterThan(outageMs - 1_000)
+    })
+  }, 400_000)
+
+  for (const [mode, marker] of [
+    ['dead-in-arguments', 'response.function_call_arguments.delta'],
+    ['dead-after-tool', 'response.output_item.done'],
+  ] as const)
+    test(`websocket: a path lost ${mode.slice(5)} runs a tool call at most once`, async () => {
+      const result = await acceptance({
+        transport: 'websocket',
+        freezeAfter: marker,
+        turns: [{ reject: mode }],
+      })
+      checkAcceptance(result, () => {
+        const events = result.results[0]!.stdout.trim()
+          .split('\n')
+          .map((line) => JSON.parse(line))
+        const tools = events.filter((event) => event.type === 'tool_use')
+        expect(
+          tools.filter((event) => event.part.state.status === 'completed'),
+        ).toHaveLength(mode === 'dead-after-tool' ? 1 : 0)
+        const texts = events.filter((event) => event.type === 'text')
+        expect(texts).toHaveLength(1)
+        expect(texts[0].part.text).toMatch(/^MOCK-WS-REPLY-\d+-V$/)
+        expect(result.pluginLog).toContain('codex socket lost its network path')
+        // The model sees one call with one output, or no call at all.
+        const input = JSON.stringify(result.samples.at(-1)?.body)
+        expect(input.match(/"type":"function_call"/g) ?? []).toHaveLength(
+          mode === 'dead-after-tool' ? 1 : 0,
+        )
+        expect(
+          input.match(/"type":"function_call_output"/g) ?? [],
+        ).toHaveLength(mode === 'dead-after-tool' ? 1 : 0)
+      })
+    }, 400_000)
+
   test('post-output mixed ownership preserves the host decision without plugin rerouting', async () => {
     const result = await acceptance({
       mixed: true,

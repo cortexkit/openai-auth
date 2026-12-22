@@ -57,6 +57,10 @@ export type RejectMode =
   | 'failed-after-tool'
   | 'cut-after-text'
   | 'cut-after-tool'
+  /** Send output without an end; the caller's relay then loses the path. */
+  | 'dead-after-text'
+  | 'dead-in-arguments'
+  | 'dead-after-tool'
   | 'unauthorized'
   | 'stream-error-missing-type'
   | 'stream-error-plain-type'
@@ -553,6 +557,24 @@ export function startMockCodex(
             `ws${connection}_${index}`,
           ))
             send(event)
+          return
+        }
+        if (rejected?.startsWith('dead-')) {
+          const events = failedEvents(
+            rejected === 'dead-after-text'
+              ? 'failed-after-text'
+              : 'failed-after-tool',
+            `ws${connection}_${index}`,
+            '{"path":"sentinel.txt"}',
+          ).slice(0, -1) as Array<{ type?: string }>
+          for (const event of events) {
+            send(event)
+            if (
+              rejected === 'dead-in-arguments' &&
+              event.type === 'response.function_call_arguments.delta'
+            )
+              return
+          }
           return
         }
         if (rejected === 'cut-after-text' || rejected === 'cut-after-tool') {
