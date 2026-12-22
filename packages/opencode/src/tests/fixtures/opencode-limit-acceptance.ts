@@ -56,8 +56,6 @@ type Input = {
   mixed?: boolean
   /** Lose a connection's network path once it has carried this text. */
   freezeAfter?: string
-  /** Keep the endpoint unreachable for this long after that. */
-  outageMs?: number
   turns: LimitTurn[]
 }
 
@@ -233,7 +231,6 @@ export async function runLimitAcceptance(input: Input) {
   const relay = input.freezeAfter
     ? await startTcpRelay(Number(new URL(mock.url).port), {
         freezeAfter: input.freezeAfter,
-        outageMs: input.outageMs,
       })
     : undefined
   const codexURL = relay ? `http://127.0.0.1:${relay.port}` : mock.url

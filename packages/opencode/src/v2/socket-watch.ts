@@ -176,11 +176,14 @@ function wrap(registry: Registry): NativeWebSocket {
         args,
         newTarget === wrapped ? target : newTarget,
       ) as BunSocket
-      for (const location of registry.locations) {
-        if (!location.owns(socket.url)) continue
-        watch(socket, location)
-        break
-      }
+      // The host asked for a socket, so a failing check must not cost it one.
+      try {
+        for (const location of registry.locations) {
+          if (!location.owns(socket.url)) continue
+          watch(socket, location)
+          break
+        }
+      } catch {}
       return socket
     },
     get: (target, key) =>

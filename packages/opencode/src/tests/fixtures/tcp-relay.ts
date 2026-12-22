@@ -8,8 +8,6 @@ export async function startTcpRelay(
   targetPort: number,
   options: {
     freezeAfter?: string
-    /** Also refuse new connections for this long after `freezeAfter`. */
-    outageMs?: number
     /** Bytes from the server that never reach the client. */
     drop?: (chunk: Buffer) => boolean
     /** Bytes per millisecond from the server to the client. */
@@ -17,15 +15,12 @@ export async function startTcpRelay(
   } = {},
 ) {
   const sockets = new Set<Socket>()
-  const relay = { frozen: 0 }
-  let outage: ReturnType<typeof setTimeout> | undefined
   const server = createServer((client) => {
     const upstream = connect(targetPort, '127.0.0.1')
     let dead = false
     let delivered = Promise.resolve()
     let sent = ''
     const freeze = (lost: boolean) => {
-      if (lost && !dead) relay.frozen++
       dead = lost
     }
     for (const socket of [client, upstream]) {
@@ -51,11 +46,7 @@ export async function startTcpRelay(
       if (!options.freezeAfter) return
       // The text can arrive in two chunks.
       sent = sent.slice(-options.freezeAfter.length) + chunk.toString('latin1')
-      if (!sent.includes(options.freezeAfter)) return
-      freeze(true)
-      if (!options.outageMs) return
-      refuse()
-      outage = setTimeout(accept, options.outageMs)
+      if (sent.includes(options.freezeAfter)) freeze(true)
     })
     client.on('close', () => {
       freezers.delete(freeze)
@@ -77,10 +68,6 @@ export async function startTcpRelay(
     port,
     refuse,
     accept,
-    /** Connections that lost their path so far. */
-    get frozen() {
-      return relay.frozen
-    },
     freeze() {
       for (const freeze of freezers) freeze(true)
     },
@@ -88,7 +75,6 @@ export async function startTcpRelay(
       for (const freeze of freezers) freeze(false)
     },
     async stop() {
-      clearTimeout(outage)
       for (const socket of sockets) socket.destroy()
       await new Promise<void>((resolve) => server.close(() => resolve()))
     },

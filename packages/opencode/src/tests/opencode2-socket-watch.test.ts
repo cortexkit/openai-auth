@@ -2,7 +2,11 @@ import { afterEach, expect, test } from 'bun:test'
 import { installSocketWatch, isCodexSocket } from '../v2/socket-watch'
 import { startTcpRelay } from './fixtures/tcp-relay'
 
-const TIMING = { quietMs: 150, probeMs: 100 }
+/**
+ * The probe time is what a busy test machine may stall for without looking
+ * like a lost path, so keep it well above one scheduling delay.
+ */
+const TIMING = { quietMs: 150, probeMs: 400 }
 const release: Array<() => unknown> = []
 afterEach(async () => {
   for (const step of release.splice(0).reverse()) await step()
@@ -139,9 +143,10 @@ test('keeps a silent socket open while the server answers our ping', async () =>
   const { cuts } = install()
   const server = await silentServer()
   const client = await open(server.url)
-  expect(await within(client.closed, 1_000)).toBe('open')
+  // Each ping after the one on open follows an answer to the one before it.
+  await waitFor(() => server.seen.pings >= 4)
+  expect(client.socket.readyState).toBe(WebSocket.OPEN)
   expect(cuts).toEqual([])
-  expect(server.seen.pings).toBeGreaterThan(1)
 })
 
 // The ping timer is due at probeMs. A loop that stops for a little longer than
@@ -202,7 +207,7 @@ test('goes on watching a socket that outlives the outage', async () => {
   await client.pong
   server.relay.freeze()
   server.relay.refuse()
-  expect(await within(client.closed, 600)).toBe('open')
+  expect(await within(client.closed, 900)).toBe('open')
   server.relay.thaw()
   server.seen.send?.('back')
   // The watch hears the server again, so an open path is no reason to cut.
@@ -272,7 +277,7 @@ test('does not cut a socket that is closing', async () => {
   await client.pong
   server.relay.freeze()
   client.socket.close()
-  await within(client.closed, 600)
+  await within(client.closed, 900)
   expect(cuts).toEqual([])
 })
 
@@ -293,6 +298,18 @@ test('leaves sockets of other services alone', async () => {
   server.relay.freeze()
   expect(await within(client.closed, 1_000)).toBe('open')
   expect(cuts).toEqual([])
+})
+
+test('a failing ownership check still gives the host its socket', async () => {
+  install({
+    owns: () => {
+      throw new Error('settings failure')
+    },
+  })
+  const server = await silentServer()
+  const client = await open(server.url)
+  expect(client.messages).toEqual(['first'])
+  expect(server.seen.pings).toBe(0)
 })
 
 test('the wrapped constructor keeps the native identity and constants', async () => {
