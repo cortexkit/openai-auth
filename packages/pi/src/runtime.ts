@@ -1340,11 +1340,13 @@ export class PiOpenAIRuntime {
     }, PLACEMENT_WAIT_CAP_MS)
     timer.unref()
     try {
+      const requestId = crypto.randomUUID()
       const answer = await chooseVaultRouting({
         vaultMode: true,
         fresh: true,
         sessionId,
         request: { modelId, kind: 'primary', step: 'main' },
+        requestId,
         routes,
         routing,
         signal,
@@ -1389,7 +1391,8 @@ export class PiOpenAIRuntime {
       if (answer === undefined) return undefined
       if (typeof answer === 'string') {
         const selected = routes.find((route) => route.id === answer)
-        if (selected?.identity && selected.credentialId) return selected
+        if (selected?.identity && selected.credentialId)
+          return { ...selected, requestId }
         throw new Error(vaultModeRefusalText('vault-refused', this.vault.name))
       }
       throw new Error(
@@ -1444,7 +1447,7 @@ export class PiOpenAIRuntime {
     }
     // Pi labels its uncached helper streams, but does not mark turn boundaries.
     const sessionId = options?.sessionId
-    let placement: VaultRoute | undefined
+    let placement: (VaultRoute & { requestId: string }) | undefined
     if (
       authority === 'host' &&
       !vaultRetry &&
@@ -1579,6 +1582,7 @@ export class PiOpenAIRuntime {
                     (admitPiVaultRetry(route, vaultRetry)?.tier ?? false)
                   )
                 }),
+              placement?.requestId ?? vaultRetry?.requestId,
             ).then((attempt) => {
               if (!attempt) vaultRefused = true
               else execution.attemptedVaultIds.add(account.id)
@@ -1612,17 +1616,20 @@ export class PiOpenAIRuntime {
               identity: feedback.accountIdentity,
               credentialId: feedback.credentialId,
               accountKey: account.accountKey,
+              requestId: feedback.requestId,
             },
             Math.max(0, feedback.retryAtMs - this.now()),
           )
         const routes = this.vault.routes()
         const accounts = route.accounts()
         const sessionId = options?.sessionId
+        const requestId = crypto.randomUUID()
         const answer = await chooseVaultRouting({
           vaultMode,
           fresh: false,
           sessionId,
           request: { modelId: model.id, kind: piRequestKind(options) },
+          requestId,
           routes,
           routing,
           eligibleIds: accounts
@@ -1633,6 +1640,7 @@ export class PiOpenAIRuntime {
           continuation: {
             previousId: account.id,
             exhausted: feedback.exhausted,
+            after: feedback.requestId,
           },
           wait: {
             activity: sessionId ? this.activity.get(sessionId) : undefined,
@@ -1660,6 +1668,7 @@ export class PiOpenAIRuntime {
               id: selected.id,
               identity: selected.identity,
               credentialId: selected.credentialId,
+              requestId,
               accountKey: accounts.find((candidate) => candidate.id === answer)
                 ?.accountKey,
             },
@@ -1672,6 +1681,7 @@ export class PiOpenAIRuntime {
               identity: feedback.exhausted.accountId,
               credentialId: feedback.exhausted.credentialId,
               accountKey: account.accountKey,
+              requestId,
             },
             answer.holdMs,
           )
@@ -1771,6 +1781,7 @@ export class PiOpenAIRuntime {
     execution: PiRouteExecution,
     receipt?: QuotaReceipt,
     freeQuota = false,
+    requestId?: string,
   ): Promise<StreamAttempt> {
     const kind = piRequestKind(options)
     const sessionId = options?.sessionId
@@ -1828,6 +1839,10 @@ export class PiOpenAIRuntime {
       | undefined
     const status = () => limit?.signal.status ?? httpStatus
     let sent = false
+    let startedAtMs: number | undefined
+    let sentModel = model.id
+    const routingRequestId = () =>
+      sentModel === model.id ? requestId : undefined
     let trustRefusal: CatalogTrustRefusal | undefined
     // pi-ai can resend, reconnect or switch to HTTP inside one attempt, so each
     // physical send is checked as well.
@@ -1914,16 +1929,29 @@ export class PiOpenAIRuntime {
               (window) => window.confirmed && window.provenance === 'provider',
             )?.resetAt,
           },
-          { body, headers, quota: account?.quota, now: signal.observedAt },
+          {
+            body,
+            headers,
+            quota: account?.quota,
+            now: signal.observedAt,
+            requestId: routingRequestId(),
+            startedAtMs,
+          },
         )
         if (exhausted) {
-          vaultFeedback = { kind: 'exhausted', exhausted }
+          vaultFeedback = {
+            kind: 'exhausted',
+            exhausted,
+            requestId: routingRequestId(),
+          }
           return
         }
       }
       // The provider body has already gone through the limit classifier. An
       // unproved window must not be promoted to exhaustion a second way.
       vaultFeedback = reportVaultRouting(sessionId, receipt, {
+        requestId: routingRequestId(),
+        startedAtMs,
         status: responseStatus,
         headers: headers ?? new Headers(),
         now: this.now(),
@@ -1988,6 +2016,8 @@ export class PiOpenAIRuntime {
           }
           // A cached socket may have gone idle while the caller built its payload.
           if (useWebSocketShim) retireIdlePiCodexWebSocket()
+          if (requestId && isRecord(source) && typeof source.model === 'string')
+            sentModel = source.model
           return source
         },
         // Scrub before pi-ai parses errors into its shared partial message objects.
@@ -2030,6 +2060,7 @@ export class PiOpenAIRuntime {
                     sentHeaders.get(RESPONSES_LITE_HEADER) === 'true',
                 )
               }
+              if (receipt) startedAtMs = this.now()
               const response = await send(
                 isCodexRequest ? endpoint : input,
                 shaped,
@@ -2132,6 +2163,11 @@ export class PiOpenAIRuntime {
               owner: this,
               session: wireSession,
               ...(catalogTrustEnabled() ? { beforeSend: checkTrust } : {}),
+              ...(receipt && {
+                markSend: () => {
+                  startedAtMs = this.now()
+                },
+              }),
               onSend: (headers, frame, url, body, socket) => {
                 beginSend(
                   sessionId && body && !this.disposed
@@ -2269,6 +2305,8 @@ export class PiOpenAIRuntime {
               } else runtime.cacheKeep.forget(cacheSessionId)
             }
             reportVaultRouting(sessionId, receipt, {
+              requestId: routingRequestId(),
+              startedAtMs,
               status: completedStatus,
               headers: headers ?? new Headers(),
             })
@@ -2341,6 +2379,7 @@ export class PiOpenAIRuntime {
     revalidate?: (
       receipt: QuotaReceipt,
     ) => Promise<AdmissionTier | false | undefined>,
+    requestId?: string,
   ): Promise<StreamAttempt | undefined> {
     let last: StreamAttempt | undefined
     const response = await this.vault.send(
@@ -2365,6 +2404,7 @@ export class PiOpenAIRuntime {
           execution,
           attempt,
           freeQuota,
+          requestId,
         )
         return new Response(null, { status: last.httpStatus ?? 200 })
       },

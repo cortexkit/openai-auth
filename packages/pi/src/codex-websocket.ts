@@ -21,6 +21,7 @@ type WebSocketAttempt = {
   session: PiCodexWireSession | undefined
   /** Must resolve before each frame is written; a rejection sends nothing. */
   beforeSend?: (() => Promise<void>) | undefined
+  markSend?(): void
   onSend(
     headers: Headers,
     frame: string,
@@ -146,6 +147,7 @@ class PiRawCodexWebSocket extends RawWebSocket {
     this.activeAttempt = attempt
     const { frame, body } = shapePiCodexWebSocketFrame(data, attempt.session)
     const write = () => {
+      attempt.markSend?.()
       super.send(frame)
       attempt.onSend(
         new Headers(this.upgradeHeaders),

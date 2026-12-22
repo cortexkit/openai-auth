@@ -292,6 +292,81 @@ async function withHostedPlacement(
 }
 
 describe('Pi Thalamus placement', () => {
+  test('routing reports carry the question and time of each HTTP send', async () => {
+    let now = Date.now()
+    const asks: Record<string, unknown>[] = []
+    const starts: number[] = []
+    const reports = observeRouting((ask) => {
+      asks.push(ask)
+      if (ask.mode === 'continue') return { account_id: 'chatgpt-main' }
+      if (asks.length === 1) return { account_id: 'chatgpt-live' }
+      return undefined
+    })
+    const fetchSend: typeof fetch = Object.assign(
+      async (...args: Parameters<typeof fetch>) => {
+        starts.push(now)
+        now += 100
+        return fakeFetch(...args)
+      },
+      fakeFetch,
+    )
+    codexStatus = () => (codexTokens.length === 1 ? 429 : 200)
+    codexErrorBody = JSON.stringify({ error: provedLimit })
+    await withHostedPlacement(
+      async (runtime) => {
+        expect(
+          (await send(runtime, { ...placementOptions, fetch: fetchSend })).at(
+            -1,
+          )?.type,
+        ).toBe('done')
+        expect(
+          (await send(runtime, { ...placementOptions, fetch: fetchSend })).at(
+            -1,
+          )?.type,
+        ).toBe('done')
+        expect(asks).toHaveLength(3)
+        const [placement, continuation, unanswered] = asks.map(
+          (ask) => ask.request_id,
+        )
+        expect([placement, continuation, unanswered]).toEqual(
+          Array(3).fill(expect.any(String)),
+        )
+        expect(new Set([placement, continuation, unanswered]).size).toBe(3)
+        expect(asks[1]).toMatchObject({
+          mode: 'continue',
+          after: placement,
+          exhausted: {
+            started_at_ms: starts[0],
+            observed_at_ms: starts[0]! + 100,
+          },
+        })
+        const outcomes = reports.filter(
+          (report) => typeof report.outcome === 'string' && !report.kind,
+        )
+        expect(outcomes).toEqual([
+          expect.objectContaining({
+            outcome: 'exhausted',
+            request_id: placement,
+            started_at_ms: starts[0],
+            observed_at_ms: starts[0]! + 100,
+          }),
+          expect.objectContaining({
+            outcome: 'served',
+            request_id: continuation,
+            started_at_ms: starts[1],
+          }),
+          expect.objectContaining({
+            outcome: 'served',
+            started_at_ms: starts[2],
+          }),
+        ])
+        expect(outcomes[2]).not.toHaveProperty('request_id')
+      },
+      {},
+      { now: () => now },
+    )
+  })
+
   test('the first send uses the routing pick instead of vault order', async () => {
     const asks: unknown[] = []
     const sentAtAsk: number[] = []
@@ -614,6 +689,7 @@ describe('Pi and the Claustrum vault', () => {
           account_id: 'chatgpt-vault',
           credential_id: 'oauth:openai:vault',
           headers: {},
+          started_at_ms: now,
         })),
       )
       expect(
@@ -974,6 +1050,8 @@ describe('Pi and the Claustrum vault', () => {
             outcome: 'exhausted',
             window,
             resets_at: 1797653100000,
+            observed_at_ms: 1797566700000,
+            started_at_ms: 1797566700000,
           },
         ])
         expect(codexTokens).toEqual(
@@ -1054,6 +1132,7 @@ describe('Pi and the Claustrum vault', () => {
           {
             account_id: 'chatgpt-a',
             credential_id: 'oauth:openai:a',
+            started_at_ms: now,
             ...(tool
               ? {
                   kind: 'transient_backoff',
@@ -1064,6 +1143,7 @@ describe('Pi and the Claustrum vault', () => {
                   outcome: 'exhausted',
                   window: '5h',
                   resets_at: now + 60_000,
+                  observed_at_ms: now,
                 }),
           },
         ])
@@ -1157,6 +1237,8 @@ describe('Pi and the Claustrum vault', () => {
 
   test('OA-57 a successful pi-ai HTTP retry does not report or act on the first limit', async () => {
     const reports: Record<string, unknown>[] = []
+    const firstStarted = Date.now()
+    let now = firstStarted
     let asks = 0
     Reflect.set(globalThis, routingKey, () => ({
       report(payload: Record<string, unknown>) {
@@ -1181,6 +1263,7 @@ describe('Pi and the Claustrum vault', () => {
       vault: target,
       fetchImpl: fakeFetch,
       firstReadingWaitMs: 0,
+      now: () => now,
       onLimitDecision: (_decision, facts) => decisions.push(facts),
       waitForPi: async (delay) => {
         waits.push(delay)
@@ -1191,7 +1274,10 @@ describe('Pi and the Claustrum vault', () => {
     try {
       await target.refresh()
       await target.pollStale(0)
-      codexStatus = () => (codexTokens.length === 1 ? 429 : 200)
+      codexStatus = () => {
+        now += 50
+        return codexTokens.length === 1 ? 429 : 200
+      }
       codexErrorBody =
         '{"error":{"type":"usage_limit_reached","rate_limit_reached_type":"primary","resets_in_seconds":60}}'
       codexReplyHeaders = { 'retry-after': '0' }
@@ -1211,6 +1297,7 @@ describe('Pi and the Claustrum vault', () => {
             credential_id: 'oauth:openai:vault',
             outcome: 'served',
             headers: { 'retry-after': '0' },
+            started_at_ms: firstStarted + 50,
           },
           expect.objectContaining({
             kind: 'billing',
@@ -1323,6 +1410,8 @@ describe('Pi and the Claustrum vault', () => {
           outcome: 'exhausted',
           window: '5h',
           resets_at: reset,
+          observed_at_ms: now,
+          started_at_ms: now,
         },
       ]
       const waits: number[] = []
@@ -2306,6 +2395,7 @@ describe('Pi and the Claustrum vault', () => {
           credential_id: credential,
           outcome: 'served',
           headers: {},
+          started_at_ms: expect.any(Number),
         })),
       )
       expect(

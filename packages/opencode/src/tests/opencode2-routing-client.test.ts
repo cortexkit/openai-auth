@@ -190,6 +190,95 @@ function placementId(ask: unknown): string | undefined {
   return (ask as { request_id?: string } | undefined)?.request_id
 }
 
+test('HTTP routing reports follow the chosen turn and physical send', async () => {
+  let now = Date.now()
+  const asks: Record<string, unknown>[] = []
+  const served: Record<string, unknown>[] = []
+  Reflect.set(globalThis, key, () => ({
+    accountFor: async (ask: Record<string, unknown>) => {
+      asks.push(ask)
+      return asks.length <= 2 ? { account_id: 'account-b' } : undefined
+    },
+    report: (payload: Record<string, unknown>) => {
+      if (payload.outcome === 'served') served.push(payload)
+    },
+  }))
+  const env = fixture(true, 'ordered', () => now)
+  const host = fakeOpenCode2Host()
+  const installation = await installOpenCode2Auth(host.ctx, env.openai.adapter)
+  const start = async (
+    session: string,
+    kind: 'primary' | 'title' = 'primary',
+    wireModel = 'gpt-5.5',
+  ) => {
+    const requestScope = scope(session, kind)
+    now += 10
+    const started = now
+    const { request } = await host.fire('http.request', {
+      ...requestScope,
+      request: new Request('https://codex.test/responses', {
+        headers: { authorization: `Bearer ${placeholderSecret('openai')}` },
+        method: 'POST',
+        body: JSON.stringify({ model: wireModel, input: [] }),
+      }),
+    })
+    return {
+      started,
+      finish: async () => {
+        now += 20
+        const { response } = await host.fire('http.response', {
+          ...requestScope,
+          request,
+          response: new Response('ok'),
+        })
+        await response.text()
+      },
+    }
+  }
+  try {
+    const first = await start('one')
+    await first.finish()
+    const second = await start('one')
+    const title = await start('one', 'title')
+    const separate = await start('two')
+    await title.finish()
+    await separate.finish()
+    await second.finish()
+    const otherModel = await start('one', 'title', 'gpt-5.4-mini')
+    await otherModel.finish()
+    env.openai.beginTurn('one')
+    const local = await start('one')
+    await local.finish()
+
+    expect(asks).toHaveLength(3)
+    const [one, two, newTurn] = asks.map((ask) => ask.request_id)
+    expect([one, two, newTurn]).toEqual(Array(3).fill(expect.any(String)))
+    expect(new Set([one, two, newTurn]).size).toBe(3)
+    expect(served).toEqual([
+      ...(
+        [
+          [first, one],
+          [title, one],
+          [separate, two],
+          [second, one],
+        ] as const
+      ).map(([send, id]) =>
+        expect.objectContaining({
+          request_id: id,
+          started_at_ms: send.started,
+        }),
+      ),
+      expect.objectContaining({ started_at_ms: otherModel.started }),
+      expect.objectContaining({ started_at_ms: local.started }),
+    ])
+    expect(served[4]).not.toHaveProperty('request_id')
+    expect(served[5]).not.toHaveProperty('request_id')
+  } finally {
+    await installation.dispose()
+    env.openai.dispose()
+  }
+})
+
 test('turn placement: refusal on turn two sends nothing and keeps the recorded account', async () => {
   const env = await placementRequest([
     { account_id: 'account-b' },
@@ -1308,6 +1397,7 @@ test('OpenCode 2 skips inactive routing observation and checks the bridge again 
         credential_id: 'credential-a',
         outcome: 'served',
         headers: {},
+        started_at_ms: expect.any(Number),
       },
     ])
   } finally {
@@ -1318,23 +1408,32 @@ test('OpenCode 2 skips inactive routing observation and checks the bridge again 
 
 test('OpenCode 2 reports a completed vault WebSocket response without waiting', async () => {
   const reports: unknown[] = []
+  const accountFor = mock(async (_ask: unknown) => ({
+    account_id: 'account-b',
+  }))
   Reflect.set(globalThis, key, () => ({
-    accountFor: async () => ({ account_id: 'account-b' }),
+    accountFor,
     report: (payload: unknown) => {
       reports.push(payload)
       return new Promise(() => {})
     },
   }))
-  const env = fixture()
+  let now = Date.now()
+  const env = fixture(true, 'ordered', () => now)
   const host = fakeOpenCode2Host()
   const installation = await installOpenCode2Auth(host.ctx, env.openai.adapter)
   try {
-    const requestScope = scope('fleet-session')
+    const requestScope = {
+      ...scope('fleet-session'),
+      model: { providerID: 'openai', id: 'gpt-6' },
+    }
     await host.fire('experimental.ws.handshake', {
       ...requestScope,
       url: 'wss://chatgpt.com/backend-api/codex/responses',
       headers: { authorization: `Bearer ${placeholderSecret('openai')}` },
     })
+    now += 100
+    const started = now
     await host.fire('experimental.ws.send', {
       ...requestScope,
       frame: JSON.stringify({
@@ -1343,6 +1442,7 @@ test('OpenCode 2 reports a completed vault WebSocket response without waiting', 
         input: [],
       }),
     })
+    now += 100
     await host.fire('experimental.ws.receive', {
       ...requestScope,
       frame: JSON.stringify({
@@ -1350,12 +1450,16 @@ test('OpenCode 2 reports a completed vault WebSocket response without waiting', 
         response: { id: 'done' },
       }),
     })
+    const requestId = placementId(accountFor.mock.calls[0]?.[0])
+    expect(requestId).toEqual(expect.any(String))
     expect(reports).toEqual([
       {
         account_id: 'account-b',
         credential_id: 'credential-b',
         outcome: 'served',
         headers: {},
+        request_id: requestId,
+        started_at_ms: started,
       },
       {
         kind: 'billing',
@@ -1377,6 +1481,36 @@ test('OpenCode 2 reports a completed vault WebSocket response without waiting', 
         provider_response_id: 'done',
       },
     ])
+    now += 100
+    await host.fire('experimental.ws.handshake', {
+      ...requestScope,
+      url: 'wss://chatgpt.com/backend-api/codex/responses',
+      headers: { authorization: `Bearer ${placeholderSecret('openai')}` },
+    })
+    now += 100
+    const secondStarted = now
+    await host.fire('experimental.ws.send', {
+      ...requestScope,
+      frame: JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-6',
+        input: [],
+      }),
+    })
+    now += 100
+    await host.fire('experimental.ws.receive', {
+      ...requestScope,
+      frame: JSON.stringify({
+        type: 'response.completed',
+        response: { id: 'second' },
+      }),
+    })
+    expect(accountFor).toHaveBeenCalledTimes(1)
+    expect(reports[2]).toMatchObject({
+      outcome: 'served',
+      request_id: requestId,
+      started_at_ms: secondStarted,
+    })
   } finally {
     await installation.dispose()
   }
@@ -1493,6 +1627,8 @@ for (const scenario of [
                 credential_id: 'credential-b',
                 outcome: 'exhausted',
                 window: '5h',
+                started_at_ms: at,
+                observed_at_ms: at,
                 ...('reset' in scenario && scenario.reset
                   ? { resets_at: 1_900_000_000_000 }
                   : {}),
@@ -1505,6 +1641,7 @@ for (const scenario of [
                   credential_id: 'credential-b',
                   kind: 'transient_backoff',
                   retry_at_ms: at + 5000,
+                  started_at_ms: at,
                   provider_code: scenario.backoff,
                 },
               ]
@@ -1572,6 +1709,8 @@ test('OpenCode 2 vault HTTP usage-limit 429 reports exactly once and preserves t
         outcome: 'exhausted',
         window: '5h',
         resets_at: 1_900_000_000_000,
+        observed_at_ms: expect.any(Number),
+        started_at_ms: expect.any(Number),
       },
     ])
   } finally {
@@ -1698,6 +1837,7 @@ for (const scenario of [
               outcome: 'exhausted',
               window: '5h',
               resets_at: 1_900_000_000_000,
+              observed_at_ms: at,
             },
           ]
         : [
@@ -1761,6 +1901,8 @@ test('OpenCode 2 reports a served vault response without waiting, with only rate
         credential_id: 'credential-b',
         outcome: 'served',
         headers: { 'x-codex-primary-used-percent': '42' },
+        started_at_ms: expect.any(Number),
+        request_id: expect.any(String),
       },
     ])
   } finally {
@@ -1966,7 +2108,11 @@ test.each([
   async (scenario) => {
     const bodyReset = 'bodyReset' in scenario ? scenario.bodyReset : undefined
     const at = bodyReset ? bodyReset * 1000 - 86400_000 : 1_900_000_000_000
+    let now = at
     const events: unknown[] = []
+    const served: Record<string, unknown>[] = []
+    let firstQuestion: unknown
+    let continueQuestion: unknown
     const hold = 'hold' in scenario ? scenario.hold : undefined
     const cannotAuthorize = 'refuseAuthorization' in scenario
     const stop =
@@ -1974,7 +2120,11 @@ test.each([
     Reflect.set(globalThis, key, () => ({
       accountFor: async (request: Record<string, unknown>) => {
         events.push(['ask', request])
-        if (request.mode !== 'continue') return { account_id: 'account-b' }
+        if (request.mode !== 'continue') {
+          firstQuestion = request.request_id
+          return { account_id: 'account-b' }
+        }
+        continueQuestion = request.request_id
         if (hold)
           return {
             account_id: 'account-b',
@@ -1993,6 +2143,7 @@ test.each([
         return undefined
       },
       report: (report: Record<string, unknown>) => {
+        if (report.outcome === 'served') served.push(report)
         if (
           report.kind === 'transient_backoff' ||
           report.outcome === 'exhausted'
@@ -2017,7 +2168,7 @@ test.each([
       owner: () => undefined,
       forRequest: async () => undefined,
     } as unknown as OpenCodeLimitSource
-    const env = fixture(true, 'ordered', () => at, {
+    const env = fixture(true, 'ordered', () => now, {
       limits: hold ? limits : undefined,
       log: { debug: () => {}, warn },
     })
@@ -2098,7 +2249,16 @@ test.each([
           status: scenario.status,
         },
       })
-      if (retry.decision.retry) await send()
+      if (retry.decision.retry) {
+        now += 60_000
+        const retryRequest = await send()
+        const { response } = await host.fire('http.response', {
+          ...requestScope,
+          request: retryRequest,
+          response: new Response('ok'),
+        })
+        await response.text()
+      }
       expect(retry.decision.retry).toBe(!stop)
       if (cannotAuthorize) {
         expect(warn).toHaveBeenCalledWith(expect.stringContaining('vault'))
@@ -2108,6 +2268,28 @@ test.each([
           'Thalamus routing declined this request, so it was not sent.',
         )
       else expect(retry.decision.delay).toBe(scenario.delay ?? 0)
+      expect(firstQuestion).toEqual(expect.any(String))
+      if (exhausted) {
+        expect(continueQuestion).toEqual(expect.any(String))
+        expect(continueQuestion).not.toBe(firstQuestion)
+      }
+      if (stop) expect(served).toEqual([])
+      else {
+        expect(served).toEqual([
+          expect.objectContaining({
+            outcome: 'served',
+            started_at_ms: at + 60_000,
+          }),
+        ])
+        const retryQuestion =
+          scenario.next === 'vault:a'
+            ? undefined
+            : exhausted
+              ? continueQuestion
+              : firstQuestion
+        if (retryQuestion) expect(served[0]?.request_id).toBe(retryQuestion)
+        else expect(served[0]).not.toHaveProperty('request_id')
+      }
       expect(events).toEqual([
         ['ask', expect.not.objectContaining({ mode: 'continue' })],
         ['send', 'Bearer vault:b-token'],
@@ -2119,6 +2301,9 @@ test.each([
                   account_id: 'account-b',
                   credential_id: 'credential-b',
                   outcome: 'exhausted',
+                  request_id: firstQuestion,
+                  started_at_ms: at,
+                  observed_at_ms: at,
                   window: bodyReset ? '7d' : '5h',
                   resets_at: bodyReset ? bodyReset * 1000 : at + 30_000,
                 },
@@ -2127,13 +2312,15 @@ test.each([
                 'ask',
                 expect.objectContaining({
                   mode: 'continue',
-                  request_id: expect.any(String),
+                  after: firstQuestion,
+                  request_id: continueQuestion,
                   ...(hold ? { hold_wait_max_s: hold.cap } : {}),
                   exhausted: expect.objectContaining({
                     account: 'account-b',
                     credential_id: 'credential-b',
                     limit_window: bodyReset ? 'seven_day' : 'five_hour',
                     observed_at_ms: at,
+                    started_at_ms: at,
                     resets_at_ms: bodyReset ? bodyReset * 1000 : at + 30_000,
                   }),
                   candidates: expect.objectContaining({
@@ -2154,6 +2341,8 @@ test.each([
                   account_id: 'account-b',
                   credential_id: 'credential-b',
                   kind: 'transient_backoff',
+                  request_id: firstQuestion,
+                  started_at_ms: at,
                   retry_at_ms: at + scenario.delay!,
                   provider_code: scenario.code ?? `http_${scenario.status}`,
                 },

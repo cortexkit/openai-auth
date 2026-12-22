@@ -36,12 +36,13 @@ type VaultRoutingExhausted = Extract<
 >
 
 export type VaultRoutingFeedback =
-  | { kind: 'exhausted'; exhausted: VaultRoutingExhausted }
+  | { kind: 'exhausted'; exhausted: VaultRoutingExhausted; requestId?: string }
   | {
       kind: 'backoff'
       retryAtMs: number
       credentialId: string
       accountIdentity?: string
+      requestId?: string
     }
 
 // Hosts match error text to decide retries; never include routing's details.
@@ -156,7 +157,12 @@ export async function chooseVaultRouting(input: {
   routes: readonly VaultRoutingRoute[]
   routing: PoolRoutingInput
   eligibleIds?: readonly string[]
-  continuation?: { previousId: string; exhausted: VaultRoutingExhausted }
+  requestId?: string
+  continuation?: {
+    previousId: string
+    exhausted: VaultRoutingExhausted
+    after?: string
+  }
   wait?: RoutingWaitInput
   warmAccountId?: string
   signal?: AbortSignal
@@ -240,19 +246,19 @@ export async function chooseVaultRouting(input: {
     refusals: true as const,
     holdWaitMaxS,
     signal: input.signal,
+    requestId: input.requestId ?? crypto.randomUUID(),
   }
   const answer = continuation
     ? await askRouting({
         ...ask,
         mode: 'continue',
         exhausted: continuation.exhausted,
-        requestId: crypto.randomUUID(),
+        after: continuation.after,
       })
     : input.capacityWait
       ? await askUntilCapacity(
           {
             ...ask,
-            requestId: crypto.randomUUID(),
             ...(request.step ? { step: request.step } : {}),
             ...(input.waitsForSelection ? { waitsForSelection: true } : {}),
           },
@@ -290,6 +296,8 @@ export interface VaultRoutingResponse {
   failed?: boolean
   now?: number
   backoff?: boolean
+  requestId?: string
+  startedAtMs?: number
 }
 
 const USAGE_LIMIT_CODES = new Set([
@@ -322,7 +330,10 @@ export function reportVaultRoutingLimit(
   sessionId: string | undefined,
   receipt: QuotaReceipt | undefined,
   limit: { window: string; resetAt?: number },
-  options: Pick<VaultRoutingResponse, 'body' | 'quota' | 'now'> & {
+  options: Pick<
+    VaultRoutingResponse,
+    'body' | 'quota' | 'now' | 'requestId' | 'startedAtMs'
+  > & {
     headers?: Headers
   } = {},
 ): VaultRoutingExhausted | undefined {
@@ -394,6 +405,9 @@ export function reportVaultRoutingLimit(
     credentialId: receipt.credentialId,
     outcome: 'exhausted',
     window,
+    requestId: options.requestId,
+    startedAtMs: options.startedAtMs,
+    observedAtMs: now,
     ...(resetsAt !== undefined ? { resetsAt } : {}),
   })
   return {
@@ -401,6 +415,9 @@ export function reportVaultRoutingLimit(
     credentialId: receipt.credentialId,
     limitWindow: window === '5h' ? 'five_hour' : 'seven_day',
     observedAtMs: now,
+    ...(options.startedAtMs !== undefined
+      ? { startedAtMs: options.startedAtMs }
+      : {}),
     ...(resetsAt !== undefined ? { resetsAtMs: resetsAt } : {}),
   }
 }
@@ -413,12 +430,14 @@ export function reportVaultRouting(
 ): VaultRoutingFeedback | undefined {
   if (!sessionId || !receipt || response.failed || !hasVaultRoutingAccessor())
     return
-  const { status, headers } = response
+  const { status, headers, requestId, startedAtMs } = response
   const identity = receipt.accountIdentity
     ? {
         sessionId,
         accountId: receipt.accountIdentity,
         credentialId: receipt.credentialId,
+        requestId,
+        startedAtMs,
       }
     : undefined
   if (status === 429 || status === 403) {
@@ -447,9 +466,21 @@ export function reportVaultRouting(
         sessionId,
         receipt,
         { window: provedWindow, resetAt: response.limit?.resetAt },
-        { headers, quota: response.quota, now: response.now, body: envelope },
+        {
+          headers,
+          quota: response.quota,
+          now: response.now,
+          body: envelope,
+          requestId,
+          startedAtMs,
+        },
       )
-      if (exhausted) return { kind: 'exhausted', exhausted }
+      if (exhausted)
+        return {
+          kind: 'exhausted',
+          exhausted,
+          ...(requestId !== undefined && { requestId }),
+        }
     }
     if (response.backoff) {
       const now = response.now ?? Date.now()
@@ -470,6 +501,7 @@ export function reportVaultRouting(
         kind: 'backoff',
         retryAtMs,
         credentialId: receipt.credentialId,
+        ...(requestId !== undefined && { requestId }),
         ...(receipt.accountIdentity !== undefined
           ? { accountIdentity: receipt.accountIdentity }
           : {}),

@@ -133,6 +133,7 @@ import {
   type VaultBillingChain,
   VaultBillingChainHistory,
   type VaultBillingWarming,
+  type VaultRoute,
   type VaultRoutingFeedback,
   type VaultRoutingResponse,
   vaultModeNoRouteCause,
@@ -291,6 +292,14 @@ export type VaultAccess = Pick<
  * credential is replaced (a new login, possibly of another account), and the
  * pool drops a reading whose token is not the row's own.
  */
+type RoutingQuestion = { requestId: string; modelId: string }
+type RoutingChoice = RoutingQuestion & {
+  routeId: string
+  credentialId: string
+  accountIdentity: string | undefined
+}
+type RoutingTurn = { choice?: RoutingChoice }
+
 export type OpenAIAttemptData =
   | {
       readonly kind: 'pool'
@@ -303,6 +312,7 @@ export type OpenAIAttemptData =
       readonly routeId: string
       readonly receipt: ClaustrumScopedAttempt
       readonly freeQuota?: boolean
+      readonly routingChoice?: RoutingChoice
     }
 
 export interface OpenAIAdapterDeps {
@@ -681,7 +691,10 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
   const routingFeedback = new WeakMap<LimitSignal, VaultRoutingFeedback>()
   const routingWakes = new WeakMap<
     object,
-    Pick<ClaustrumScopedAttempt, 'accountIdentity' | 'credentialId'>
+    Pick<ClaustrumScopedAttempt, 'accountIdentity' | 'credentialId'> & {
+      choice?: RoutingQuestion
+      turn: RoutingTurn | undefined
+    }
   >()
   const billing = new WeakMap<Attempt<OpenAIAttemptData>, VaultBillingAttempt>()
   const billingChains = new VaultBillingChainHistory(DEFAULT_MAX_RECORDS)
@@ -823,14 +836,27 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       owner: OpenAiLimitsOwner | undefined
       probe: LimitsProbe | undefined
       dispatch: SessionDispatch | undefined
-      sentAt: number | undefined
       failed: boolean
       completed: boolean
     }
   >()
+  const startedAt = new WeakMap<Attempt<OpenAIAttemptData>, number>()
   const recordAttemptSend = (attempt: Attempt<OpenAIAttemptData>) => {
-    const state = attempt.data && feedback.get(attempt.data)
-    if (state) state.sentAt = now()
+    if (
+      attempt.data?.kind === 'vault' ||
+      (attempt.data && feedback.has(attempt.data))
+    )
+      startedAt.set(attempt, now())
+  }
+  const routingMetadata = (attempt: Attempt<OpenAIAttemptData>) => {
+    const choice = attempt.data?.kind === 'vault' && attempt.data.routingChoice
+    const model = sentRequests.get(attempt)?.model ?? attempt.modelID
+    return {
+      // A report for a different model must not clear the asked model's limit.
+      requestId:
+        choice && choice.modelId === model ? choice.requestId : undefined,
+      startedAtMs: startedAt.get(attempt),
+    }
   }
   const currentDispatch = new Map<string, SessionDispatch>()
   const quotaFor = (accountId: string, fromVault: boolean) =>
@@ -848,6 +874,17 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
   // The prompt hook marks a turn before model selection, where the wire body
   // is not available yet. Only the primary request consumes that marker.
   const unplacedTurns = new Set<string>()
+  const routingTurns = new Map<string, RoutingTurn>()
+  const newRoutingTurn = (sessionId: string): RoutingTurn => {
+    const turn: RoutingTurn = {}
+    routingTurns.delete(sessionId)
+    routingTurns.set(sessionId, turn)
+    if (routingTurns.size > DEFAULT_MAX_RECORDS) {
+      const oldest = routingTurns.keys().next().value
+      if (oldest !== undefined) routingTurns.delete(oldest)
+    }
+    return turn
+  }
   const pendingWaits = new Map<
     string,
     {
@@ -907,7 +944,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
   // account consumes them. A kept retry choice may wait until a later attempt.
   const receipts = new Map<
     string,
-    { receipt: ClaustrumScopedAttempt; freeQuota: boolean }
+    {
+      receipt?: ClaustrumScopedAttempt
+      freeQuota?: boolean
+      routingChoice?: RoutingChoice
+    }
   >()
   // A read failure may be continued only as the identity that received its
   // output. Keep the send's identity, never its old admission decision.
@@ -921,6 +962,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             credentialId: string
             accountIdentity: string | undefined
             wireIdentity: string | undefined
+            routingChoice?: RoutingChoice
           }
     }
   >()
@@ -987,7 +1029,12 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
   // successful rotation only as long as that installer-owned marker survives.
   let rotatedReceipts = new WeakMap<
     LimitSignal,
-    { receipt: ClaustrumScopedAttempt; freeQuota: boolean; signal: AbortSignal }
+    {
+      receipt: ClaustrumScopedAttempt
+      freeQuota: boolean
+      signal: AbortSignal
+      routingChoice?: RoutingChoice
+    }
   >()
   const authRetries = new Map<
     string,
@@ -996,6 +1043,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       receipt: ClaustrumScopedAttempt
       freeQuota: boolean
       signal: AbortSignal
+      routingChoice?: RoutingChoice
     }
   >()
   const retriedWithRotation = new WeakSet<OpenAIAttemptData>()
@@ -1243,6 +1291,21 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     input.signal?.throwIfAborted()
     if (input.rerouteFrom?.limit.reason === VAULT_HTTP_401)
       return { hostRetry: 'veto' }
+    const turn =
+      routingTurns.get(input.sessionID) ??
+      (hasVaultRoutingAccessor() ? newRoutingTurn(input.sessionID) : undefined)
+    const previousChoice = turn?.choice
+    const bindQuestion = (
+      question: RoutingQuestion | undefined,
+      routeId: string,
+      receipt: ClaustrumScopedAttempt,
+    ): RoutingChoice | undefined =>
+      question && {
+        ...question,
+        routeId,
+        credentialId: receipt.credentialId,
+        accountIdentity: receipt.accountIdentity,
+      }
     let ready: OpenAiLimitsRequest | undefined
     const modeAuthority = await vault?.authority()
     const readStorage = async () =>
@@ -1334,15 +1397,21 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         rateLimitMarks: new Map(),
         placement: 'roster',
       })
+      const routingChoice = bindQuestion(wake.choice, accountId, receipt)
       receipts.set(receiptKey({ ...input, accountId }), {
         receipt,
         freeQuota: plan.kind === 'send' && plan.tiers[accountId] === 'free',
+        routingChoice,
       })
+      if (input.kind === 'primary' && turn && turn === wake.turn)
+        turn.choice = routingChoice
       if (ready) keepRequestHandoff(input, accountId, ready)
       return accountId
     }
     const primary = input.kind === 'primary'
-    let routedTarget: Target | undefined
+    let routedTarget: VaultRoute | undefined
+    let question: RoutingQuestion | undefined
+    let askedPlacement = false
     let placementBlocked = false
     if (
       routingEnabled &&
@@ -1418,11 +1487,14 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               )
               capacityTimer.unref()
             }
+            const requestId = crypto.randomUUID()
+            askedPlacement = true
             const answer = await chooseVaultRouting({
               vaultMode,
               fresh: true,
               sessionId: input.sessionID,
               request: { modelId: input.modelID, kind: input.kind },
+              requestId,
               routes,
               routing: routingInput(routes, storage, at, floors),
               warmAccountId: current,
@@ -1483,6 +1555,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             })
             waitingForSelection = false
             capacitySignal?.throwIfAborted()
+            if (typeof answer === 'string')
+              question = { requestId, modelId: input.modelID }
             if (capacityWaited) {
               // The capacity retry API reuses the original candidates without
               // a refresh hook. Refuse a stale pick without replacing it.
@@ -1645,6 +1719,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     const previousKey = previousId && limits?.accountKey(previousId)
     const signal = input.rerouteFrom?.limit as OpenAILimitSignal | undefined
     let continued: string | undefined
+    let continuedRoute: VaultRoute | undefined
     if (
       routingEnabled &&
       input.phase === 'retry' &&
@@ -1659,6 +1734,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           ClaustrumScopedAttempt,
           'accountIdentity' | 'credentialId'
         >,
+        choice: RoutingQuestion | undefined,
       ): ChooseAccountResult => {
         // The host cannot schedule an ordinary hold past its one-hour limit.
         // A veto is safer than retrying before the provider's backoff ends.
@@ -1672,7 +1748,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           decidedAt: now(),
           blockers: [],
         }
-        routingWakes.set(checkpoint, receipt)
+        routingWakes.set(checkpoint, { ...receipt, choice, turn })
         const end = startWait(
           input,
           'account_limit',
@@ -1704,16 +1780,26 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         return sameAccountHold(
           Math.max(0, feedback.retryAtMs - now()),
           feedback,
+          feedback.requestId
+            ? { requestId: feedback.requestId, modelId: input.modelID }
+            : undefined,
         )
       if (feedback?.kind === 'exhausted') {
+        const requestId = crypto.randomUUID()
+        const routes = vault?.routes() ?? []
         const answer = await chooseVaultRouting({
           vaultMode,
           fresh: false,
-          continuation: { previousId: from, exhausted: feedback.exhausted },
+          requestId,
+          continuation: {
+            previousId: from,
+            exhausted: feedback.exhausted,
+            after: feedback.requestId,
+          },
           sessionId: input.sessionID,
           request: { modelId: input.modelID, kind: input.kind },
           signal: input.signal,
-          routes: vault?.routes() ?? [],
+          routes,
           routing,
           wait: {
             activity,
@@ -1728,12 +1814,19 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             .map((target) => target.id),
         })
         input.signal?.throwIfAborted()
-        if (typeof answer === 'string') continued = answer
-        else if (answer && 'holdMs' in answer)
-          return sameAccountHold(answer.holdMs, {
-            credentialId: feedback.exhausted.credentialId,
-            accountIdentity: feedback.exhausted.accountId,
-          })
+        if (typeof answer === 'string') {
+          continued = answer
+          continuedRoute = routes.find((route) => route.id === answer)
+          question = { requestId, modelId: input.modelID }
+        } else if (answer && 'holdMs' in answer)
+          return sameAccountHold(
+            answer.holdMs,
+            {
+              credentialId: feedback.exhausted.credentialId,
+              accountIdentity: feedback.exhausted.accountId,
+            },
+            { requestId, modelId: input.modelID },
+          )
         else if (answer) {
           // The host has already read the provider response. A retry veto
           // prevents another send but cannot replace the host's error text.
@@ -2087,6 +2180,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     let reservation: PinReservation | undefined
     let accountId: string | undefined
     let explicitPick: string | undefined
+    let routingChoice: RoutingChoice | undefined
     const reserveAccount = (id: string) => {
       const checkedAt = routedTarget
         ? projectQuota(
@@ -2261,9 +2355,23 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           })
           input.signal?.throwIfAborted()
           if (receipt) {
+            const offered = continuedRoute ?? routedTarget
+            routingChoice = question
+              ? offered?.id === accountId &&
+                offered.credentialId === receipt.credentialId &&
+                offered.identity === receipt.accountIdentity
+                ? bindQuestion(question, accountId, receipt)
+                : undefined
+              : !askedPlacement &&
+                  previousChoice?.routeId === accountId &&
+                  previousChoice.credentialId === receipt.credentialId &&
+                  previousChoice.accountIdentity === receipt.accountIdentity
+                ? previousChoice
+                : undefined
             receipts.set(receiptKey({ ...input, accountId }), {
               receipt,
               freeQuota: admissionTiers?.get(accountId) === 'free',
+              routingChoice,
             })
             break
           }
@@ -2344,6 +2452,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           if (heldReservation) pins.finish(heldReservation, nextPin)
           // Only primary requests update the active account; auxiliary choices are per request.
           if (primary) {
+            if (turn) turn.choice = routingChoice
             sessionAccounts.record(input.sessionID, chosenId)
             deps.onRoute?.(input.sessionID, chosenId, mode)
           }
@@ -2508,7 +2617,6 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           owner,
           probe: owner?.observe(binding),
           dispatch: sample,
-          sentAt: undefined,
           failed: false,
           completed: false,
         })
@@ -2571,6 +2679,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           routeId: accountId,
           receipt,
           ...(choice?.freeQuota ? { freeQuota: true } : {}),
+          ...(choice?.routingChoice &&
+          choice.routingChoice.credentialId === receipt.credentialId &&
+          choice.routingChoice.accountIdentity === receipt.accountIdentity
+            ? { routingChoice: choice.routingChoice }
+            : {}),
         }
         if (authRetry) retriedWithRotation.add(data)
         await prepareFeedback(data)
@@ -2709,10 +2822,13 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             target.identity !== data.wireIdentity)
         )
           return undefined
+        receipts.set(receiptKey(input), { routingChoice: data.routingChoice })
       }
       return { accountId: input.accountId }
     },
     dropSameAccountRetry(input) {
+      if (input.continuation === 'interrupted-read')
+        receipts.delete(receiptKey(input))
       if (input.limit?.reason !== VAULT_HTTP_401) return
       rotatedReceipts.delete(input.limit)
       const key = receiptKey(input)
@@ -2768,6 +2884,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           receipt: current,
           freeQuota: data.freeQuota === true,
           signal,
+          routingChoice: data.routingChoice,
         })
         authMarkers.set(attempt, marker)
         terminal401s.delete(attempt)
@@ -2857,6 +2974,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       let feedback: VaultRoutingFeedback | undefined
       if (attempt.data?.kind === 'vault' && hasVaultRoutingAccessor()) {
         feedback = reportVaultRouting(attempt.sessionID, attempt.data.receipt, {
+          ...routingMetadata(attempt),
           status,
           headers,
           body: parsed,
@@ -2957,6 +3075,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             event.type === 'response.completed'
           )
             reportVaultRouting(attempt.sessionID, attempt.data.receipt, {
+              ...routingMetadata(attempt),
               status: 200,
               headers: new Headers(),
               failed: routingFailures.has(attempt),
@@ -2997,6 +3116,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               attempt.sessionID,
               attempt.data.receipt,
               {
+                ...routingMetadata(attempt),
                 status: limit.status ?? 429,
                 headers: readHeaders(),
                 body: event,
@@ -3075,6 +3195,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           attempt.sessionID,
           attempt.data.receipt,
           {
+            ...routingMetadata(attempt),
             status: error.status,
             headers: new Headers(),
             body: parsed,
@@ -3169,6 +3290,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                   kind: 'vault',
                   credentialId: data.receipt.credentialId,
                   accountIdentity: data.receipt.accountIdentity,
+                  routingChoice: data.routingChoice,
                   wireIdentity:
                     data.receipt.accountIdentity ??
                     identityOfToken(data.receipt.accessToken),
@@ -3192,6 +3314,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         routingLimitBodies?.has(attempt) &&
         !routingLimitsHandled?.has(attempt)
       ) {
+        const metadata = routingMetadata(attempt)
         routingLimitsHandled ??= new WeakSet()
         routingLimitsHandled.add(attempt)
         const limit = outcome.limit as OpenAILimitSignal
@@ -3208,6 +3331,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               resetAt: limit.resetAt,
             },
             {
+              ...metadata,
               body,
               headers: response?.headers,
               quota,
@@ -3215,7 +3339,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             },
           )
           if (exhausted)
-            routingFeedback.set(limit, { kind: 'exhausted', exhausted })
+            routingFeedback.set(limit, {
+              kind: 'exhausted',
+              exhausted,
+              requestId: metadata.requestId,
+            })
         }
         if (
           !routingFeedback.has(limit) &&
@@ -3225,6 +3353,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         ) {
           const headers = frameRoutingHeaders(response?.headers, body)
           const feedback = reportVaultRouting(attempt.sessionID, data.receipt, {
+            ...metadata,
             status: limit.status,
             headers,
             limit: { window: limit.reason, resetAt: limit.resetAt },
@@ -3246,6 +3375,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       )
         reportVaultRouting(attempt.sessionID, data.receipt, {
           ...response,
+          ...routingMetadata(attempt),
           failed: routingFailures.has(attempt),
         })
       if (data?.kind !== 'vault' || !terminal401s.has(attempt)) return
@@ -3309,10 +3439,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       const state = handle.data && feedback.get(handle.data)
       const owner = state?.owner ?? limits.owner()
       if (!owner) return
+      const evidenceAt = startedAt.get(handle)
       if (
         !state?.probe ||
         owner.registry !== state.probe.registry ||
-        state.sentAt === undefined
+        evidenceAt === undefined
       ) {
         owner.dropSignal()
         return
@@ -3335,7 +3466,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         reading: quotaFor(accountId, fromVault),
         now: at,
         observedAt: signal.observedAt ?? at,
-        evidenceAt: state.sentAt,
+        evidenceAt,
         resetSource: signal.resetSource,
       })
       owner.enqueue(command, provenance)
@@ -3348,6 +3479,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     adapter,
     beginTurn(sessionId) {
       clearTurn(sessionId)
+      routingTurns.delete(sessionId)
+      if (hasVaultRoutingAccessor()) newRoutingTurn(sessionId)
       unplacedTurns.delete(sessionId)
       unplacedTurns.add(sessionId)
       if (unplacedTurns.size > DEFAULT_MAX_RECORDS) {
@@ -3359,6 +3492,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       for (const waits of activeWaits.values())
         for (const end of waits) end('abandoned')
       unplacedTurns.clear()
+      routingTurns.clear()
       heldTurns.clear()
       waitCounts.clear()
       pendingWaits.clear()
@@ -3394,6 +3528,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     forgetSession(sessionId) {
       billingChains.forget(sessionId)
       unplacedTurns.delete(sessionId)
+      routingTurns.delete(sessionId)
       clearTurn(sessionId)
       for (const [key, entry] of requestHandoffs) {
         if (entry.sessionID === sessionId) dropRequestHandoff(key)

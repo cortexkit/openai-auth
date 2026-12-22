@@ -208,6 +208,9 @@ test.each([
     try {
       expect(await env.send()).toBe('Bearer vault:a-token')
       const retry = await provider429(env, fiveHourLimit)
+      const ask = env.accountFor.mock.calls[0]?.[0]
+      expect(ask).toMatchObject({ request_id: expect.any(String) })
+      const requestId = (ask as { request_id: string }).request_id
       expect(report.mock.calls).toEqual([
         [
           {
@@ -215,6 +218,9 @@ test.each([
             outcome: 'exhausted',
             window: '5h',
             resets_at: at + 30_000,
+            request_id: requestId,
+            started_at_ms: at,
+            observed_at_ms: at,
           },
         ],
       ])
@@ -223,11 +229,13 @@ test.each([
       expect(env.accountFor).toHaveBeenCalledTimes(2)
       expect(env.accountFor.mock.calls[1]?.[0]).toMatchObject({
         mode: 'continue',
+        after: requestId,
         exhausted: {
           account: 'identity-0',
           credential_id: 'credential-0',
           limit_window: 'five_hour',
           resets_at_ms: at + 30_000,
+          started_at_ms: at,
         },
       })
       expect(result.decision.retry).toBe(shouldRetry)
@@ -290,6 +298,8 @@ test('05-transient-backoff: relay observation reply leaves the retry on A', asyn
         {
           ...antigravityCandidates[0],
           kind: 'transient_backoff',
+          request_id: expect.any(String),
+          started_at_ms: at,
           retry_at_ms: at + 8000,
           provider_code: 'rate_limit_exceeded',
         },

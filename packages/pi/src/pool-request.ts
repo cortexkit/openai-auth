@@ -148,6 +148,7 @@ export interface PiVaultRetry {
   credentialId: string
   identity: string | undefined
   accountKey: AccountKey | undefined
+  requestId?: string
 }
 
 type PiVaultDecision =

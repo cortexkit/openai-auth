@@ -67,6 +67,7 @@ test('fleet selection uses an eligible vault identity, not a plugin route id', a
       {
         provider: 'openai',
         modelId: 'gpt-6',
+        request_id: expect.any(String),
         hold_wait_max_s: 0,
         refusals: true,
         candidates: {
@@ -96,6 +97,7 @@ test.each([undefined, 'route-b'])(
       {
         provider: 'openai',
         modelId: 'gpt-6',
+        request_id: expect.any(String),
         hold_wait_max_s: 0,
         refusals: true,
         candidates: expect.objectContaining({
@@ -379,6 +381,7 @@ test.each([
         {
           provider: 'openai',
           modelId: 'gpt-6',
+          request_id: expect.any(String),
           hold_wait_max_s: expected,
           candidates: expect.objectContaining({
             view_digest: expect.any(String),
@@ -728,6 +731,7 @@ test('a proved seven-day usage limit reports exhaustion instead of backoff', () 
       outcome: 'exhausted',
       window: '7d',
       resets_at: 1797653100000,
+      observed_at_ms: expect.any(Number),
     },
   ])
   expect(feedback).toMatchObject({
@@ -764,6 +768,7 @@ test('body window minutes beat a named slot and use the relative provider reset'
       outcome: 'exhausted',
       window: '5h',
       resets_at: 1_900_000_030_000,
+      observed_at_ms: 1_900_000_000_000,
     },
   ])
 })
@@ -798,7 +803,12 @@ test.each([
         account_id: 'account-b',
         credential_id: 'credential-b',
         ...(window
-          ? { outcome: 'exhausted', window, resets_at: 1_900_000_100_000 }
+          ? {
+              outcome: 'exhausted',
+              window,
+              resets_at: 1_900_000_100_000,
+              observed_at_ms: 1_900_000_000_000,
+            }
           : {
               kind: 'transient_backoff',
               provider_code: 'usage_limit_reached',
@@ -841,6 +851,7 @@ test('classified exhaustion resolves slot minutes and keeps parsed-reset precede
       outcome: 'exhausted',
       window: '5h',
       resets_at: 1_900_000_000_000,
+      observed_at_ms: expect.any(Number),
     },
   ])
 })
@@ -884,6 +895,7 @@ test.each([undefined, 1_900_000_000])(
         credential_id: 'credential-b',
         outcome: 'exhausted',
         window: '5h',
+        observed_at_ms: expect.any(Number),
         ...(reset !== undefined ? { resets_at: 1_900_000_000_000 } : {}),
       },
     ])
@@ -985,6 +997,7 @@ test.each([
         outcome: 'exhausted',
         window,
         resets_at: 1_800_000_020_000,
+        observed_at_ms: 1_800_000_000_000,
       },
     ])
   },
@@ -1026,6 +1039,7 @@ test.each(['5h', '7d'])(
         outcome: 'exhausted',
         window,
         resets_at: 1_900_000_000_000,
+        observed_at_ms: expect.any(Number),
       },
     ])
   },
@@ -1059,6 +1073,7 @@ test('cached window minutes can name exhaustion, but only an explicit reset head
       outcome: 'exhausted',
       window: '7d',
       resets_at: 1_900_000_000_000,
+      observed_at_ms: expect.any(Number),
     },
   ])
 })
@@ -1095,6 +1110,7 @@ test('a quota code with a 7d window accepts an HTTP-date Retry-After', () => {
       outcome: 'exhausted',
       window: '7d',
       resets_at: 1_798_761_600_000,
+      observed_at_ms: expect.any(Number),
     },
   ])
 })
@@ -1148,6 +1164,7 @@ test('exhaustion without an explicit reset never borrows the cached reset', () =
       credential_id: 'credential-b',
       outcome: 'exhausted',
       window: '5h',
+      observed_at_ms: expect.any(Number),
     },
   ])
 })
