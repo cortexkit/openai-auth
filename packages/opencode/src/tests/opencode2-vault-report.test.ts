@@ -564,6 +564,7 @@ describe('OpenCode 2 reply usage', () => {
     const target = new OpenAiVault({ host: 'opencode', stateDir: directory })
     let enrolled = false
     let selected = 'a'
+    const served = new Map<string, ClaustrumScopedAttempt>()
     const openai = createOpenAIAdapter({
       source: poolSource,
       storage: async () => ({
@@ -588,11 +589,16 @@ describe('OpenCode 2 reply usage', () => {
         enrolled: () => enrolled,
         authority: async () => (enrolled ? 'vault' : 'local'),
         snapshot: () => undefined,
-        authorize: async (id) => ({
-          ...receipt(),
-          credentialId: `credential-${id}`,
-          accountIdentity: `account-${id}`,
-        }),
+        authorize: async (id) => {
+          const attempt = {
+            ...receipt(),
+            credentialId: `credential-${id}`,
+            accountIdentity: `account-${id}`,
+            personId: `person-${id}`,
+          }
+          served.set(id, attempt)
+          return attempt
+        },
         reportFailure: async () => {},
         recordSnapshot: async () => {},
         reportUsage: target.reportUsage.bind(target),
@@ -606,6 +612,7 @@ describe('OpenCode 2 reply usage', () => {
     openai.attach(installation)
     return {
       host,
+      served,
       select(id: string) {
         enrolled = true
         selected = id
@@ -667,6 +674,7 @@ describe('OpenCode 2 reply usage', () => {
         ['b', 'a'].map((id) => ({
           routeId: id,
           credentialId: `credential-${id}`,
+          receipt: fixture.served.get(id),
           reading: {
             provider: 'codex',
             observedAtMs: expect.any(Number),
@@ -675,6 +683,8 @@ describe('OpenCode 2 reply usage', () => {
           },
         })),
       )
+      expect(report.mock.calls[0]?.[0].receipt).toBe(fixture.served.get('b'))
+      expect(report.mock.calls[1]?.[0].receipt).toBe(fixture.served.get('a'))
     } finally {
       report.mockRestore()
       fixture.close()
@@ -727,6 +737,7 @@ describe('OpenCode 2 reply usage', () => {
         ['b', 'a'].map((id) => ({
           routeId: id,
           credentialId: `credential-${id}`,
+          receipt: fixture.served.get(id),
           reading: {
             provider: 'codex',
             observedAtMs: expect.any(Number),

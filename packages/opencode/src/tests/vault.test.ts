@@ -49,6 +49,7 @@ import {
   type MockDaemon,
   startMockDaemon,
   vaultLogin,
+  vaultSeatLogin,
 } from '../../../core/src/tests/fixtures/mock-claustrum.ts'
 import { vaultReceiptClock } from '../../../core/src/tests/fixtures/vault-receipt-clock'
 import { authDoctorChecks, readStoreIds } from '../auth/doctor'
@@ -380,6 +381,10 @@ describe('OpenCode 1 vault stream admission', () => {
           {
             routeId: vault.routes()[0]!.id,
             credentialId: 'oauth:openai:vault',
+            receipt: expect.objectContaining({
+              credentialId: 'oauth:openai:vault',
+              accountIdentity: 'chatgpt-vault',
+            }),
             reading: {
               provider: 'codex',
               observedAtMs: expect.any(Number),
@@ -517,19 +522,22 @@ describe('OpenCode 1 vault stream admission', () => {
         expect(sent[1]).not.toBe(sent[0])
         if (signal === 'quota') {
           expect(report).toHaveBeenCalledTimes(1)
+          const firstWasVault = sent[0] === `Bearer ${VAULT_ACCESS}`
+          const credentialId = firstWasVault
+            ? 'oauth:openai:vault'
+            : 'oauth:openai:other'
+          const account = firstWasVault ? 'chatgpt-vault' : 'chatgpt-other'
           expect(report.mock.calls[0]?.[0]).toEqual({
             routeId: expect.any(String),
-            credentialId:
-              sent[0] === `Bearer ${VAULT_ACCESS}`
-                ? 'oauth:openai:vault'
-                : 'oauth:openai:other',
+            credentialId,
+            receipt: expect.objectContaining({
+              credentialId,
+              accountIdentity: account,
+            }),
             reading: {
               provider: 'codex',
               observedAtMs: expect.any(Number),
-              account:
-                sent[0] === `Bearer ${VAULT_ACCESS}`
-                  ? 'chatgpt-vault'
-                  : 'chatgpt-other',
+              account,
               frame: {
                 type: 'codex.rate_limits',
                 rate_limits: {
@@ -654,6 +662,114 @@ describe('OpenCode 1 vault stream admission', () => {
       await hooks?.dispose?.()
       hooks = undefined
       await server.stop(true)
+    }
+  })
+
+  test('vault WebSocket quota follows a refreshed turn on its seat’s socket, and another seat opens a new socket', async () => {
+    const credentialId = 'oauth:openai:vault'
+    const workspace = 'chatgpt-workspace'
+    const first = vaultSeatLogin('person-a', workspace)
+    const refreshed = vaultSeatLogin('person-a', workspace, {
+      record_version: 2,
+      payload: first.payload.replace('.signature', '.refreshed'),
+    })
+    const other = vaultSeatLogin('person-b', workspace, { record_version: 3 })
+    const running = await startDaemon({ [credentialId]: first })
+    enroll()
+    seedPool(files, [{ id: 'main', quota: quotaMap(10) }])
+    installWire()
+    const relay = await installVaultRelay(running.connectionFile)
+    const upgrades: (string | null)[] = []
+    let turns = 0
+    const frame = {
+      type: 'codex.rate_limits',
+      rate_limits: {
+        primary: { used_percent: 37, window_minutes: 300 },
+        secondary: null,
+      },
+    }
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, server) {
+        const bearer = req.headers.get('authorization')
+        if (server.upgrade(req)) {
+          upgrades.push(bearer)
+          return
+        }
+        return new Response('websocket required', { status: 400 })
+      },
+      websocket: {
+        message(ws, message) {
+          const prewarm = JSON.parse(String(message)).generate === false
+          if (!prewarm && ++turns === 2) ws.send(JSON.stringify(frame))
+          ws.send(
+            JSON.stringify({
+              type: 'response.completed',
+              response: { id: prewarm ? 'prewarm' : `turn-${turns}` },
+            }),
+          )
+        },
+      },
+    })
+    const report = spyOn(ClaustrumConsumer.prototype, 'reportUsage')
+    try {
+      const { vault } = await plugin(
+        { ...PLACEHOLDER },
+        {
+          experimentalWebSockets: true,
+          codexApiEndpoint: new URL('/responses', server.url).href,
+        },
+      )
+      const fetch = await fetchOverride()
+      const turn = async (n: number) => {
+        const reply = await request(fetch, 'same-session', true)
+        expect(await reply.text()).toContain(`turn-${n}`)
+      }
+      await turn(1)
+      running.credentials[credentialId] = refreshed
+      await vault.refresh()
+      await turn(2)
+      expect(upgrades).toEqual([
+        `Bearer ${JSON.parse(first.payload).access_token}`,
+      ])
+      expect(report).toHaveBeenCalledTimes(1)
+      expect(report.mock.calls[0]?.[0].receipt).toMatchObject({
+        credentialId,
+        accountIdentity: workspace,
+        personId: 'person-a',
+        recordVersion: 2,
+      })
+      await waitFor(() => relay.usage[0], 'the refreshed turn’s usage report')
+      running.credentials[credentialId] = other
+      await vault.refresh()
+      await turn(3)
+      expect(upgrades).toEqual(
+        [first, other].map(
+          ({ payload }) => `Bearer ${JSON.parse(payload).access_token}`,
+        ),
+      )
+      expect(
+        relay.usage.map(({ credentialId, reading }) => ({
+          credentialId,
+          reading,
+        })),
+      ).toEqual([
+        {
+          credentialId,
+          reading: {
+            provider: 'codex',
+            observedAtMs: expect.any(Number),
+            account: workspace,
+            frame,
+          },
+        },
+      ])
+    } finally {
+      report.mockRestore()
+      await hooks?.dispose?.()
+      hooks = undefined
+      await server.stop(true)
+      await relay.close()
     }
   })
 })
@@ -1178,6 +1294,11 @@ describe('vault cachekeep', () => {
           {
             routeId,
             credentialId: 'oauth:openai:vault',
+            receipt: expect.objectContaining({
+              credentialId: 'oauth:openai:vault',
+              accountIdentity: 'chatgpt-vault',
+              recordVersion: 7,
+            }),
             reading: {
               provider: 'codex',
               observedAtMs: expect.any(Number),

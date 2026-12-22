@@ -17,10 +17,12 @@ import {
   waitForFirstQuotaReading,
 } from '../pool-routing'
 import { OpenAiVault } from '../vault'
+import { installVaultRelay } from './fixtures/host-vault'
 import {
   type MockDaemon,
   startMockDaemon,
   vaultLogin,
+  vaultSeatLogin,
 } from './fixtures/mock-claustrum'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -69,7 +71,7 @@ async function setup(enroll = true) {
     await daemon.stop()
     await rm(dir, { recursive: true, force: true })
   })
-  if (enroll) {
+  async function enrollVault() {
     await mkdir(join(dir, 'vault'), { mode: 0o700 })
     await writeFile(
       vault.paths.tokenPath,
@@ -78,10 +80,12 @@ async function setup(enroll = true) {
     )
     await vault.refresh()
   }
+  if (enroll) await enrollVault()
   return {
     dir,
     vault,
     daemon,
+    enrollVault,
     wham,
     get now() {
       return now
@@ -172,6 +176,77 @@ test('refreshes the roster after a 401 report changes the vault inventory', asyn
 })
 
 describe('vault reply usage reporting', () => {
+  test.each(['unchanged', 'another account', 'another person'] as const)(
+    'late reply quota with the credential serving %s',
+    async (rebind) => {
+      const { daemon, vault, enrollVault } = await setup(false)
+      const relay = await installVaultRelay(daemon.connectionFile)
+      try {
+        daemon.credentials.a = vaultSeatLogin('person-a', 'account-a')
+        await enrollVault()
+        const id = route(vault)
+        const served =
+          Promise.withResolvers<Parameters<OpenAiVault['reportUsage']>[2]>()
+        const reply = await vault.send(
+          id,
+          async (_token, receipt) => {
+            served.resolve(receipt)
+            return new Response('served by account-a', {
+              headers: { 'x-codex-primary-used-percent': '42' },
+            })
+          },
+          { site: 'model' },
+        )
+        if (!reply) throw new Error('Vault did not serve the reply')
+        const receipt = await served.promise
+        expect(receipt).toMatchObject({
+          credentialId: 'a',
+          accountIdentity: 'account-a',
+          personId: 'person-a',
+        })
+        if (rebind !== 'unchanged') {
+          const account =
+            rebind === 'another account' ? 'account-c' : 'account-a'
+          const person = rebind === 'another person' ? 'person-b' : 'person-a'
+          daemon.credentials.a = vaultSeatLogin(person, account, {
+            record_version: 2,
+          })
+          await vault.refresh()
+          expect(await vault.authorize(route(vault, account))).toMatchObject({
+            credentialId: 'a',
+            accountIdentity: account,
+            personId: person,
+          })
+        }
+        vault.reportUsage(id, { headers: reply.headers }, receipt)
+        await vault.dispose()
+        expect(
+          relay.usage.map(({ credentialId, reading }) => ({
+            credentialId,
+            reading,
+          })),
+        ).toEqual(
+          rebind === 'unchanged'
+            ? [
+                {
+                  credentialId: 'a',
+                  reading: {
+                    provider: 'codex',
+                    observedAtMs: expect.any(Number),
+                    account: 'account-a',
+                    headers: { 'x-codex-primary-used-percent': '42' },
+                  },
+                },
+              ]
+            : [],
+        )
+      } finally {
+        await vault.dispose()
+        await relay.close()
+      }
+    },
+  )
+
   test('headers allowlist forwards only x-codex quota metadata', async () => {
     const env = await setup()
     const id = route(env.vault)
@@ -200,6 +275,7 @@ describe('vault reply usage reporting', () => {
           {
             routeId: id,
             credentialId: 'a',
+            receipt,
             reading: {
               provider: 'codex',
               observedAtMs: env.now,
@@ -231,6 +307,10 @@ describe('vault reply usage reporting', () => {
     ).mockImplementation(() => {})
     const firstStarted = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
+    const receipts = new Map<
+      string,
+      Parameters<OpenAiVault['reportUsage']>[2]
+    >()
     const frame = {
       type: 'codex.rate_limits',
       rate_limits: { primary: { used_percent: 31 } },
@@ -239,6 +319,7 @@ describe('vault reply usage reporting', () => {
       const first = env.vault.send(
         route(env.vault),
         async (_token, receipt) => {
+          receipts.set('a', receipt)
           firstStarted.resolve()
           await release.promise
           env.vault.reportUsage(route(env.vault), { frame }, receipt)
@@ -251,6 +332,7 @@ describe('vault reply usage reporting', () => {
       const second = await env.vault.send(
         secondId,
         async (_token, receipt) => {
+          receipts.set('b', receipt)
           env.vault.reportUsage(secondId, { frame }, receipt)
           return new Response('second')
         },
@@ -264,6 +346,7 @@ describe('vault reply usage reporting', () => {
         {
           routeId: secondId,
           credentialId: 'b',
+          receipt: receipts.get('b'),
           reading: {
             provider: 'codex',
             observedAtMs: env.now - 10,
@@ -274,6 +357,7 @@ describe('vault reply usage reporting', () => {
         {
           routeId: route(env.vault),
           credentialId: 'a',
+          receipt: receipts.get('a'),
           reading: {
             provider: 'codex',
             observedAtMs: env.now,

@@ -832,7 +832,7 @@ export class OpenAiVault {
     )
   }
 
-  /** Forward only reply quota metadata, using the receipt from that send. */
+  /** Forward only reply quota metadata, with the original serving receipt. */
   reportUsage(
     routeId: string,
     reply: { headers: Headers } | { frame: unknown },
@@ -853,6 +853,7 @@ export class OpenAiVault {
       this.#consumer.reportUsage({
         routeId,
         credentialId: receipt.credentialId,
+        receipt,
         reading: {
           provider: 'codex',
           observedAtMs: (this.#options.now ?? Date.now)(),

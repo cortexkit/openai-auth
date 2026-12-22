@@ -1501,6 +1501,19 @@ describe('Pi and the Claustrum vault', () => {
         authorization: 'secret',
         'set-cookie': 'secret',
       }
+      const receipts: Parameters<OpenAiVault['reportUsage']>[2][] = []
+      const vaultSend = target.send.bind(target)
+      const serve = spyOn(target, 'send').mockImplementation(
+        (id, dispatch, options) =>
+          vaultSend(
+            id,
+            (token, receipt) => {
+              if (options.site === 'model') receipts.push(receipt)
+              return dispatch(token, receipt)
+            },
+            options,
+          ),
+      )
       const report = spyOn(
         ClaustrumConsumer.prototype,
         'reportUsage',
@@ -1510,11 +1523,13 @@ describe('Pi and the Claustrum vault', () => {
       try {
         const events = await send(runtime)
         expect(events.at(-1)?.type).toBe('done')
+        expect(receipts).toHaveLength(1)
         expect(report.mock.calls).toEqual([
           [
             {
               routeId: target.routes()[0]!.id,
               credentialId: 'oauth:openai:vault',
+              receipt: receipts[0],
               reading: {
                 provider: 'codex',
                 observedAtMs: expect.any(Number),
@@ -1524,8 +1539,10 @@ describe('Pi and the Claustrum vault', () => {
             },
           ],
         ])
+        expect(report.mock.calls[0]?.[0].receipt).toBe(receipts[0])
       } finally {
         report.mockRestore()
+        serve.mockRestore()
         target.close()
       }
     })
@@ -2118,6 +2135,7 @@ describe('Pi and the Claustrum vault', () => {
             {
               routeId: target.routes()[0]!.id,
               credentialId: 'oauth:openai:vault',
+              receipt: dispatch.receipt,
               reading: {
                 provider: 'codex',
                 observedAtMs: expect.any(Number),
