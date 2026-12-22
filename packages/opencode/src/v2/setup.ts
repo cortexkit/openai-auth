@@ -168,6 +168,7 @@ import { acquireSessionAccounts } from './session-accounts'
 import { setupTrace } from './setup-trace'
 import { acquireSessionPins } from './shared-pins'
 import { acquireSidebarPublisher } from './sidebar-publisher'
+import { installSocketWatch, isCodexSocket } from './socket-watch'
 import {
   type ObservedStreamFrame,
   StreamDeltas,
@@ -188,7 +189,7 @@ const CLEANUP_PHASES = [
   ['migration lifecycle'],
   ['limits and pool'],
   ['sidebar'],
-  ['auth methods', 'model rules', 'provider settings'],
+  ['auth methods', 'model rules', 'provider settings', 'socket watch'],
   ['migration drain', 'pool drain', 'session saves', 'cache keep'],
   ['settings registration'],
   ['settings snapshot'],
@@ -1438,6 +1439,15 @@ async function initializeOpenAIAuth(
     log,
   })
   cleanup.defer('adapter', () => openai.dispose())
+  cleanup.defer(
+    'socket watch',
+    installSocketWatch({
+      owns: (url) =>
+        isCodexSocket(url, getSettings(configPath).codexApiEndpoint),
+      onDead: (fields) =>
+        log.info('codex socket lost its network path; closing it', fields),
+    }),
+  )
   setupTrace('before installPoolHooks', directory)
   const installation = await installPoolHooks(
     ctx,

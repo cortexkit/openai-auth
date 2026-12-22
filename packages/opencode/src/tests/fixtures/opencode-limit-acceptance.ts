@@ -29,6 +29,7 @@ import {
   type RejectMode,
   startMockCodex,
 } from './opencode2-mock-codex'
+import { startTcpRelay } from './tcp-relay'
 
 export const POLICY_NOW = Date.now()
 
@@ -53,6 +54,10 @@ type Input = {
   blockedAlternative?: boolean
   allExhausted?: boolean
   mixed?: boolean
+  /** Lose a connection's network path once it has carried this text. */
+  freezeAfter?: string
+  /** Keep the endpoint unreachable for this long after that. */
+  outageMs?: number
   turns: LimitTurn[]
 }
 
@@ -225,6 +230,13 @@ export async function runLimitAcceptance(input: Input) {
     },
   )
   env.OPENAI_AUTH_E2E_MOCK_URL = mock.url
+  const relay = input.freezeAfter
+    ? await startTcpRelay(Number(new URL(mock.url).port), {
+        freezeAfter: input.freezeAfter,
+        outageMs: input.outageMs,
+      })
+    : undefined
+  const codexURL = relay ? `http://127.0.0.1:${relay.port}` : mock.url
   const runtimeDir = runtimeStateDir(env.XDG_STATE_HOME, configDir)
   mkdirSync(runtimeDir, { recursive: true })
   // Seed the old location so the real runtime-layout migration, not the
@@ -292,7 +304,9 @@ export async function runLimitAcceptance(input: Input) {
             providers: {
               openai: {
                 settings: {
-                  baseURL: `${mock.url}/v1`,
+                  // The plugin moves only the host's default URL to the
+                  // Codex endpoint, which is the relay here.
+                  ...(relay ? {} : { baseURL: `${mock.url}/v1` }),
                   transport: input.transport ?? 'http',
                 },
                 models: { 'gpt-5.5': { name: 'GPT-5.5 (mock)' } },
@@ -310,7 +324,7 @@ export async function runLimitAcceptance(input: Input) {
       ...config,
       webSockets: input.transport === 'websocket',
       responsesLite: false,
-      codexApiEndpoint: `${mock.url}/backend-api/codex/responses`,
+      codexApiEndpoint: `${codexURL}/backend-api/codex/responses`,
     }),
   )
   return runHost(input, {
@@ -322,7 +336,7 @@ export async function runLimitAcceptance(input: Input) {
     wrapper,
     runtimeDir,
     releaseRoster: rosterGate.resolve,
-  })
+  }).finally(() => relay?.stop())
 }
 
 function wrapperSource(input: Input): string {
