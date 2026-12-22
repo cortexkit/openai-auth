@@ -59,10 +59,7 @@ import {
 import { CommandError } from '@cortexkit/common-auth/commands'
 import { PrivateFileError } from '@cortexkit/common-auth/fs'
 import { projectQuota, type QuotaMap } from '@cortexkit/common-auth/quota'
-import {
-  normalizeInsulaCodexQuota,
-  preserveInsulaUnlimited,
-} from './insula-quota'
+import { normalizeInsulaCodexQuota, settleInsulaQuota } from './insula-quota'
 import { createLogger } from './logger'
 import { extractAccountIdFromClaims, parseJwtClaims } from './oauth'
 import { observationFromSnapshot } from './pool-quota'
@@ -910,7 +907,7 @@ export class OpenAiVault {
       if (fallback) return fallback
       if (cached !== undefined && row?.accountIdentity) {
         const observation = observationFromSnapshot(
-          preserveInsulaUnlimited(
+          settleInsulaQuota(
             cached,
             this.routes().find((route) => route.id === routeId)?.quota,
           ),
@@ -960,7 +957,7 @@ export class OpenAiVault {
             : await this.#consumer.cachedInsulaQuota(attempt)
           if (cached !== undefined) {
             const observation = observationFromSnapshot(
-              preserveInsulaUnlimited(
+              settleInsulaQuota(
                 cached,
                 this.routes().find((route) => route.id === routeId)?.quota,
               ),

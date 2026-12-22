@@ -120,14 +120,21 @@ describe('insula codex normalization', () => {
     },
   )
 
-  test('absence of an individual pool explicitly clears spend control', () => {
-    expect(normalizeInsulaCodexQuota(entry, context)?.spendControlCleared).toBe(
-      true,
-    )
-    expect(
-      normalizeInsulaCodexQuota({ ...entry, spend: [] }, context)
-        ?.spendControlCleared,
-    ).toBe(true)
+  test('a missing credit limit clears a personal plan only', () => {
+    const cleared = (accountInfo?: Record<string, unknown>) =>
+      normalizeInsulaCodexQuota(
+        { ...entry, spend: [], ...(accountInfo && { accountInfo }) },
+        context,
+      )?.spendControlCleared
+    for (const planType of ['plus', 'pro', 'promax', 'pro_max'])
+      expect(cleared({ planType })).toBe(true)
+    for (const accountInfo of [
+      undefined,
+      {},
+      { planType: 'team' },
+      { planType: 'enterprise' },
+    ])
+      expect(cleared(accountInfo)).toBeUndefined()
   })
 
   test('a reached zero spend limit is still a budget reading', () => {

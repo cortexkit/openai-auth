@@ -542,6 +542,41 @@ describe('vault insula quota', () => {
     expect(env.daemon.gets).toEqual([])
   })
 
+  test('a workspace credit limit outlives readings without it for an hour', async () => {
+    const env = await setup()
+    const id = route(env.vault)
+    const poll = async (spend: unknown[], planType = 'team') => {
+      env.daemon.insula = {
+        reply: {
+          result: [{ ...current(env.now), accountInfo: { planType }, spend }],
+        },
+      }
+      expect(await env.vault.pollQuota(id)).toEqual({ ok: true })
+      return env.vault.routes().find((row) => row.id === id)?.quota?.budget
+    }
+    const limit = {
+      id: 'individual_limit',
+      spendable: false,
+      total: { minor: 100, exponent: 0, unit: 'credit' },
+      remaining: { minor: 0, exponent: 0, unit: 'credit' },
+      resetsAt: new Date(env.now + 20 * 86_400_000).toISOString(),
+    }
+    const reported = await poll([limit])
+    expect(reported).toMatchObject({ kind: 'reading', reached: true })
+    env.advance(59 * 60_000)
+    expect(await poll([])).toEqual(reported)
+    env.advance(60_000)
+    expect(await poll([])).toMatchObject({ kind: 'cleared' })
+
+    // A limit that is reported again starts the hour anew.
+    env.advance(60_000)
+    expect(await poll([limit])).toMatchObject({ kind: 'reading' })
+    env.advance(60_000)
+    expect(await poll([])).toMatchObject({ kind: 'reading' })
+    env.advance(60_000)
+    expect(await poll([], 'pro')).toMatchObject({ kind: 'cleared' })
+  })
+
   test('an absent insula credits pool preserves the previous reading without refreshing its time', async () => {
     const env = await setup()
     const id = route(env.vault)

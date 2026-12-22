@@ -90,10 +90,43 @@ function creditsReading(
   }
 }
 
-/** A legacy balance-less Insula pool cannot contradict an explicit unlimited reading. */
-export function preserveInsulaUnlimited<
-  T extends OAuthQuotaSnapshot & { insulaCreditsUnlimitedUnstated?: true },
+/**
+ * Plans of a single person, on which insula always knows whether a credit
+ * limit exists: a reading without one means there is none.
+ */
+const PERSONAL_PLANS: ReadonlySet<unknown> = new Set([
+  'guest',
+  'free',
+  'go',
+  'plus',
+  'pro',
+  'prolite',
+  'pro_lite',
+  'promax',
+  'pro_max',
+])
+
+/**
+ * How long a workspace credit limit is remembered without being reported.
+ * Insula reads such a limit at most every 15 minutes and keeps the last one
+ * through failed reads, so after an hour a missing limit was removed rather
+ * than not read yet, as it is right after insula restarts.
+ */
+const UNREPORTED_BUDGET_MS = 60 * 60_000
+
+/** Facts for `settleInsulaQuota` only; never written into a quota observation. */
+export interface InsulaQuotaGaps {
+  insulaCreditsUnlimitedUnstated?: true
+  insulaBudgetUnstated?: true
+}
+
+/** Decide what an insula reading leaves open from the quota stored before it. */
+export function settleInsulaQuota<
+  T extends OAuthQuotaSnapshot & InsulaQuotaGaps,
 >(snapshot: T, quota: unknown): T {
+  let settled = snapshot
+  // A legacy pool without a balance cannot contradict an explicit unlimited
+  // reading.
   if (
     snapshot.insulaCreditsUnlimitedUnstated &&
     snapshot.credits &&
@@ -102,8 +135,19 @@ export function preserveInsulaUnlimited<
     isRecord(quota.credits) &&
     quota.credits.unlimited === true
   )
-    return { ...snapshot, credits: { ...snapshot.credits, unlimited: true } }
-  return snapshot
+    settled = { ...settled, credits: { ...snapshot.credits, unlimited: true } }
+  const checkedAt = snapshot.primary?.checkedAt
+  if (
+    snapshot.insulaBudgetUnstated &&
+    checkedAt !== undefined &&
+    isRecord(quota) &&
+    isRecord(quota.budget) &&
+    quota.budget.kind === 'reading' &&
+    typeof quota.budget.checkedAt === 'number' &&
+    checkedAt - quota.budget.checkedAt >= UNREPORTED_BUDGET_MS
+  )
+    settled = { ...settled, spendControlCleared: true }
+  return settled
 }
 
 /** Convert Codex quota while preserving when insula fetched it, not when the cache was read. */
@@ -111,11 +155,7 @@ export function normalizeInsulaCodexQuota(
   entry: InsulaUsageEntry,
   context: InsulaQuotaContext,
 ):
-  | (OAuthQuotaSnapshot & {
-      primary: AccountQuotaWindow
-      /** Normalization metadata only; never written into a quota observation. */
-      insulaCreditsUnlimitedUnstated?: true
-    })
+  | (OAuthQuotaSnapshot & InsulaQuotaGaps & { primary: AccountQuotaWindow })
   | undefined {
   const primary = windowReading(entry.usage?.primary, context.fetchedAt)
   if (!primary || !Number.isFinite(context.fetchedAt)) return undefined
@@ -130,6 +170,9 @@ export function normalizeInsulaCodexQuota(
     ? entry.spend.find((value) => isRecord(value) && value.id === 'credits')
     : undefined
   const credits = creditsReading(creditsPool, context.fetchedAt)
+  const personal =
+    isRecord(entry.accountInfo) &&
+    PERSONAL_PLANS.has(entry.accountInfo.planType)
   const available = isRecord(entry.savedResets)
     ? entry.savedResets.availableCount
     : undefined
@@ -148,6 +191,9 @@ export function normalizeInsulaCodexQuota(
         resetCreditsAvailable: available,
       }),
     ...(spendControl && { spendControl }),
-    ...(!pool && { spendControlCleared: true }),
+    ...(!pool &&
+      (personal
+        ? { spendControlCleared: true as const }
+        : { insulaBudgetUnstated: true as const })),
   }
 }
