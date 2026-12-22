@@ -178,7 +178,13 @@ async function ready() {
         ? true
         : undefined,
     'first roster and quota',
-  )
+  ).catch((error: unknown) => {
+    const state = [...vaults].map((vault) => vault.snapshot())
+    const log = readFileSync(join(dir, 'test.log'), 'utf8')
+    throw new Error(
+      `${error}\nquota passes: ${quotaPasses}, lists: ${daemon.lists}\n${JSON.stringify(state)}\n${log}`,
+    )
+  })
 }
 
 async function send(fetchImpl: typeof fetch) {
