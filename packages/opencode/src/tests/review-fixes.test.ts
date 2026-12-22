@@ -316,10 +316,9 @@ describe('#6 readJsonIfPresent error handling', () => {
 // MUST 1 (R2) — refresh-file-lock: fencing-token eviction marker
 //
 // Deterministic race test: two contenders (A and C), coordinated through the
-// onStep hook, race over a stale refresh lock. C renames the fresh eviction
-// marker that A created after winning the mkdir. The ownsEvictionMarker()
-// checks in the critical section must detect the theft and let exactly one
-// contender acquire the lock.
+// onStep hook, race over a stale refresh lock. C measures the stale eviction
+// marker, then A replaces it with its own. C must back off instead of taking
+// A's marker away.
 // ---------------------------------------------------------------------------
 
 // Seed a stale lock + stale eviction-marker directory (back-dated past EVICT_TTL).
@@ -339,14 +338,13 @@ async function seedStaleRefreshLock(lockPath: string, name: string) {
   return { lockFile, evictPath }
 }
 
-// Count leftover eviction-marker entries for a lock name (should be 0 once the winner releases).
+// Count the folders that evictors left beside a lock (0 once the winner releases).
 async function countRefreshLockLeaks(lockPath: string, name: string) {
   const { readdir } = await import('node:fs/promises')
   const { basename, dirname: pathDirname } = await import('node:path')
   const lockFile = `${lockPath}.${name}.lock`
-  const prefix = `${basename(lockFile)}.evicting`
   const entries = await readdir(pathDirname(lockFile))
-  return entries.filter((entry) => entry.startsWith(prefix) || entry === prefix)
+  return entries.filter((entry) => entry.startsWith(`${basename(lockFile)}.`))
     .length
 }
 
@@ -358,28 +356,8 @@ function deferred() {
   return { promise, resolve }
 }
 
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`timed out after ${ms}ms`)),
-          ms,
-        )
-      }),
-    ])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
-
 describe('MUST 1 (R2) — fencing-token eviction marker: single winner under 3rd-race interleaving', () => {
-  it('refresh file lock stale-marker steal has a single winner under forced recreate race', async () => {
-    // Deterministic seam test: reproduces the 3rd interleaving where contender C
-    // renames the FRESH eviction-marker directory that contender A (the mkdir-winner)
-    // created. The four ownsEvictionMarker() fence checks must detect the theft.
+  it('a contender that measured the stale marker leaves its replacement alone, so there is a single winner', async () => {
     const { acquireRefreshFileLock } = await import(
       '@cortexkit/openai-auth-core/internal'
     )
@@ -390,13 +368,9 @@ describe('MUST 1 (R2) — fencing-token eviction marker: single winner under 3rd
     await seedStaleRefreshLock(lockPath, name)
 
     const cSawStaleMarker = deferred()
-    const releaseCFromStaleMarker = deferred()
-    const cClaimedMarker = deferred()
-    const releaseCFromClaim = deferred()
-    const cConfirmedStaleLock = deferred()
-    const releaseCFromStaleLock = deferred()
+    const releaseC = deferred()
     const aAcquiredMarker = deferred()
-    const releaseAFromMarker = deferred()
+    const releaseA = deferred()
 
     const contenderC = acquireRefreshFileLock({
       name,
@@ -405,21 +379,13 @@ describe('MUST 1 (R2) — fencing-token eviction marker: single winner under 3rd
       onStep: async (step) => {
         if (step === 'stale-marker-stat') {
           cSawStaleMarker.resolve()
-          await releaseCFromStaleMarker.promise
-        }
-        if (step === 'stale-marker-claimed') {
-          cClaimedMarker.resolve()
-          await releaseCFromClaim.promise
-        }
-        if (step === 'stale-lock-confirmed') {
-          cConfirmedStaleLock.resolve()
-          await releaseCFromStaleLock.promise
+          await releaseC.promise
         }
       },
     })
+    await cSawStaleMarker.promise
 
-    await withTimeout(cSawStaleMarker.promise, 1_000)
-
+    // A replaces the stale marker that C has measured with its own.
     const contenderA = acquireRefreshFileLock({
       name,
       ttlMs,
@@ -427,26 +393,18 @@ describe('MUST 1 (R2) — fencing-token eviction marker: single winner under 3rd
       onStep: (step) => {
         if (step === 'eviction-marker-acquired') {
           aAcquiredMarker.resolve()
-          return releaseAFromMarker.promise
+          return releaseA.promise
         }
       },
     })
+    await aAcquiredMarker.promise
 
-    await withTimeout(aAcquiredMarker.promise, 1_000)
-    releaseCFromStaleMarker.resolve()
-    await withTimeout(cClaimedMarker.promise, 1_000)
-    releaseCFromClaim.resolve()
-    await withTimeout(cConfirmedStaleLock.promise, 1_000)
-
-    releaseAFromMarker.resolve()
-    const aLock = await withTimeout(contenderA, 1_000)
-    releaseCFromStaleLock.resolve()
-    const cLock = await withTimeout(contenderC, 1_000)
-    const winners = [aLock, cLock].filter(Boolean)
-
-    await Promise.all(winners.map((lock) => lock?.release()))
-
-    expect(winners).toHaveLength(1)
+    releaseC.resolve()
+    expect(await contenderC).toBeNull()
+    releaseA.resolve()
+    const lock = await contenderA
+    expect(lock).not.toBeNull()
+    await lock?.release()
     expect(await countRefreshLockLeaks(lockPath, name)).toBe(0)
   })
 
