@@ -54,7 +54,9 @@ describe('packed package on plain Node', () => {
     expect(
       existsSync(join(home, '.local', 'share', 'opencode', 'auth.json')),
     ).toBe(false)
-  })
+    // npx starts npm and then the setup, which takes over 5 s on a busy
+    // machine. The spawn's own 30 s limit is the one that should end it.
+  }, 35_000)
 
   test('the consumer has no @cortexkit/common-auth to fall back on', () => {
     expect(
