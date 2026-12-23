@@ -69,7 +69,7 @@
     "@cortexkit/common-auth": "^0.76.2",
     "@cortexkit/openai-auth-core": "workspace:*",
     "@cortexkit/opencode-sidebar": "0.3.0",
-    "@opencode/plugin": "2.5.1"
+    "@opencode/plugin": "2.6.5"
   },
   "dependencies": {
     "@cortexkit/claustrum-client": "^0.27.2",
