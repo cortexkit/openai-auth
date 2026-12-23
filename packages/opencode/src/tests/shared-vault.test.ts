@@ -182,7 +182,7 @@ async function ready() {
     const state = [...vaults].map((vault) => vault.snapshot())
     const log = readFileSync(join(dir, 'test.log'), 'utf8')
     throw new Error(
-      `${error}\nquota passes: ${quotaPasses}, lists: ${daemon.lists}\n${JSON.stringify(state)}\n${log}`,
+      `${error}\nquota passes: ${quotaPasses}, unfinished passes: ${vaultPolls.size}, lists: ${daemon.lists}, gets: ${daemon.gets.length}, usage reads: ${wire.polls.length}, connections: ${daemon.connections}\n${JSON.stringify(state)}\n${log}`,
     )
   })
 }
