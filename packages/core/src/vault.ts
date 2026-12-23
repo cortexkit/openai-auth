@@ -349,6 +349,8 @@ export class OpenAiVault {
   #closed = false
   /** Settles once this instance's first roster discovery has, either way. */
   readonly #firstRoster = Promise.withResolvers<void>()
+  /** Settles once a roster discovery leaves this instance an account to route. */
+  readonly #firstRoutes = Promise.withResolvers<void>()
   #authority: 'host' | 'vault' | 'local' | 'unreadable' | 'unknown' = 'unknown'
   #authorityKey: string | undefined
 
@@ -580,7 +582,7 @@ export class OpenAiVault {
   /**
    * Remembers a discovery the consumer reports, so `refresh` can wait out one
    * that was already running when it was called, and `firstRoster` settles
-   * once the first one ends.
+   * once the first one ends. `firstRoutes` settles once one brings an account.
    */
   #track(discovery: Promise<VaultRosterFile | undefined>): void {
     if (this.#discovery === discovery) return
@@ -589,6 +591,7 @@ export class OpenAiVault {
       .finally(() => {
         if (this.#discovery === discovery) this.#discovery = undefined
         this.#firstRoster.resolve()
+        if (this.routes().length > 0) this.#firstRoutes.resolve()
       })
       .catch(() => {})
   }
@@ -609,6 +612,16 @@ export class OpenAiVault {
    */
   firstRoster(): Promise<void> {
     return this.#firstRoster.promise
+  }
+
+  /**
+   * Resolves once a roster discovery has left this instance at least one
+   * account that may route. The first discovery can fail (the vault is still
+   * starting) or list no account, so this can settle long after `firstRoster`,
+   * and it stays pending for an instance that never gets an account.
+   */
+  firstRoutes(): Promise<void> {
+    return this.#firstRoutes.promise
   }
 
   /**

@@ -156,10 +156,16 @@ export function acquireOpenCodeVault(
       // than refreshing, which would deliberately start another discovery.
       owned.vault.start()
       const first = owned.vault.firstRoster()
-      void first.finally(() => {
-        owned.firstRoster.resolve()
-        void pollQuota()
-      })
+      void first.finally(() => owned.firstRoster.resolve())
+      // The first list can fail (the vault is still starting) or name no
+      // account. The startup quota pass waits for the first accounts instead,
+      // so they don't show without quota until the interval below comes round.
+      // A vault from an older plugin copy has no firstRoutes().
+      const accounts =
+        typeof owned.vault.firstRoutes === 'function'
+          ? owned.vault.firstRoutes()
+          : first
+      void accounts.then(pollQuota)
       owned.quotaPoll = setInterval(pollQuota, QUOTA_POLL_INTERVAL_MS)
       owned.quotaPoll.unref?.()
     },

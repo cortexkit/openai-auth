@@ -605,6 +605,94 @@ describe('one host vault per process', () => {
     expect(secondReads).toBeGreaterThan(liveBefore)
   })
 
+  // Holds the vault's roster timer, so a test decides when the vault is listed
+  // again. The 60 s quota timer stays real and never fires inside a test.
+  function leaseWithHeldRosterTimer() {
+    const ticks: Array<() => void> = []
+    const lease = acquireOpenCodeVault(
+      {
+        host: 'opencode',
+        stateDir,
+        connectionFile: () => daemon.connectionFile,
+        pollIntervalMs: 5_000,
+        fetchImpl: () => globalThis.fetch,
+        setTimeoutImpl: ((run: () => void, delay: number) => {
+          if (delay !== 5_000) return setTimeout(run, delay)
+          ticks.push(run)
+          return { unref() {} }
+        }) as unknown as typeof setTimeout,
+      },
+      {
+        configPath: join(dir, 'openai-auth.json'),
+        statePath: join(dir, 'openai-auth-state.json'),
+      },
+    )
+    cleanups.push(() => lease.release())
+    return {
+      lease,
+      async tick() {
+        const run = await waitFor(() => ticks.shift(), 'held roster timer')
+        run()
+      },
+      ticked: () =>
+        waitFor(() => (ticks.length ? true : undefined), 'roster tick end'),
+    }
+  }
+
+  test('a vault that is down at the first list gets its startup quota pass when it is back', async () => {
+    daemon.outage = 'transport_error'
+    const { lease, tick, ticked } = leaseWithHeldRosterTimer()
+    lease.start()
+    await lease.firstRoster
+    await ticked()
+    expect(lease.vault.snapshot()).toBeUndefined()
+    expect(quotaPasses).toBe(0)
+
+    daemon.outage = undefined
+    await tick()
+    await ready()
+    expect(quotaPasses).toBe(1)
+
+    // A changed account list is not another startup.
+    daemon.credentials['oauth:openai:second'] = vaultLogin('chatgpt-second')
+    await ticked()
+    await tick()
+    await ticked()
+    expect(lease.vault.routes()).toHaveLength(2)
+    expect(quotaPasses).toBe(1)
+  })
+
+  test('a host that is local at startup gets its quota pass when it is enrolled', async () => {
+    const { tokenPath } = vaultPaths(stateDir, 'opencode')
+    const token = readFileSync(tokenPath)
+    rmSync(tokenPath)
+    const { lease, tick, ticked } = leaseWithHeldRosterTimer()
+    lease.start()
+    await lease.firstRoster
+    await ticked()
+    expect(await lease.vault.authority()).toBe('local')
+    expect(quotaPasses).toBe(0)
+
+    writeFileSync(tokenPath, token, { mode: 0o600 })
+    await tick()
+    await ready()
+    expect(quotaPasses).toBe(1)
+  })
+
+  test('a vault released before its first accounts starts no quota pass', async () => {
+    daemon.outage = 'transport_error'
+    const { lease, tick, ticked } = leaseWithHeldRosterTimer()
+    lease.start()
+    await lease.firstRoster
+    await ticked()
+    daemon.outage = undefined
+    await tick()
+    await lease.release()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(quotaPasses).toBe(0)
+    expect(wire.polls).toEqual([])
+  })
+
   test('fourteen concurrent loaders have one consumer and no roster lock warning', async () => {
     await Promise.all(Array.from({ length: 14 }, () => plugin()))
     await ready()

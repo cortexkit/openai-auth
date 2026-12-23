@@ -9,6 +9,7 @@ import {
 import { join, resolve } from 'node:path'
 import type { CommandApplyRequest } from '@cortexkit/common-auth/commands'
 import { placeholderSecret } from '@cortexkit/common-auth/opencode2'
+import { OpenAiVault } from '@cortexkit/openai-auth-core/internal'
 import { menuAction } from '../../../core/src/tests/fixtures/menu-action'
 import {
   startMockDaemon,
@@ -219,6 +220,11 @@ async function vaultFixture(
   })
   cleanups.push(() => daemon.stop())
   const connectionFile = () => daemon.connectionFile
+  // Enrolling below brings the first vault accounts, which start a quota pass.
+  // Its reading would publish the sidebar at a moment these tests don't control
+  // and give the accounts the quota they are expected to lack.
+  const poll = spyOn(OpenAiVault.prototype, 'pollStale').mockResolvedValue([])
+  cleanups.push(() => poll.mockRestore())
   const f = await fixture(connectionFile, true, ['main'], observation, shared)
   const options = {
     host: 'opencode' as const,
