@@ -51,6 +51,8 @@ export type Identity = MockAccount | 'none'
 /** How the next agent-loop request of an account is refused. */
 export type RejectMode =
   | 'usage-limit'
+  /** A usage limit that names its window, which proves it to routing. */
+  | 'proved-limit'
   | 'short-limit'
   | 'failed-before-output'
   | 'failed-after-text'
@@ -63,6 +65,8 @@ export type RejectMode =
   | 'unauthorized'
   | 'stream-error-missing-type'
   | 'stream-error-plain-type'
+  /** Not a refusal: answers with one completed `read` tool call. */
+  | 'tool-call'
 
 export interface WireRecord {
   readonly transport: 'http' | 'ws'
@@ -185,6 +189,11 @@ const USAGE_LIMIT = {
   resets_in_seconds: 1800,
 }
 
+const usageLimit = (mode: 'usage-limit' | 'proved-limit') =>
+  mode === 'proved-limit'
+    ? { ...USAGE_LIMIT, limit_window_minutes: 300 }
+    : USAGE_LIMIT
+
 const toSSE = (events: unknown[]) =>
   events
     .map(
@@ -192,25 +201,6 @@ const toSSE = (events: unknown[]) =>
         `event: ${(event as { type: string }).type}\ndata: ${JSON.stringify(event)}\n\n`,
     )
     .join('')
-
-const quotaHeaders = (identity: Identity): Record<string, string> =>
-  identity === 'none'
-    ? {}
-    : {
-        'x-codex-primary-used-percent': String(MOCK_ACCOUNTS[identity].used),
-        'x-codex-primary-window-minutes': '300',
-      }
-
-const quotaFrame = (identity: Identity) => ({
-  type: 'codex.rate_limits',
-  rate_limits: {
-    primary:
-      identity === 'none'
-        ? null
-        : { used_percent: MOCK_ACCOUNTS[identity].used, window_minutes: 300 },
-    secondary: null,
-  },
-})
 
 /** One agent-loop request as sent: its headers and its parsed body. */
 export interface WireSample {
@@ -246,6 +236,8 @@ export function startMockCodex(
     now?: () => number
     resetMs?: number
     used?: Partial<Record<MockAccount, number>>
+    /** Used percent in replies and quota polls, read at each use so a test can move it. */
+    quota?: Partial<Record<MockAccount, number>>
     /** Deliver each SSE event separately so the host can cancel after completion, before EOF. */
     httpStream?: { terminalDelayMs: number; holdBeforeTerminal?: boolean }
   } = {},
@@ -254,6 +246,25 @@ export function startMockCodex(
   const samples: WireSample[] = []
   const cuts: MockCodex['cuts'] = []
   const httpStreams: MockCodex['httpStreams'] = []
+  const usedNow = (account: MockAccount) =>
+    options.quota?.[account] ?? MOCK_ACCOUNTS[account].used
+  const quotaHeaders = (identity: Identity): Record<string, string> =>
+    identity === 'none'
+      ? {}
+      : {
+          'x-codex-primary-used-percent': String(usedNow(identity)),
+          'x-codex-primary-window-minutes': '300',
+        }
+  const quotaFrame = (identity: Identity) => ({
+    type: 'codex.rate_limits',
+    rate_limits: {
+      primary:
+        identity === 'none'
+          ? null
+          : { used_percent: usedNow(identity), window_minutes: 300 },
+      secondary: null,
+    },
+  })
   const parse = (text: string): unknown => {
     try {
       return JSON.parse(text)
@@ -320,6 +331,24 @@ export function startMockCodex(
     })
     return events
   }
+  const toolCallEvents = (id: string) => {
+    const events = failedEvents(
+      'failed-after-tool',
+      id,
+      '{"path":"sentinel.txt"}',
+    ).slice(0, -1)
+    const { item } = events.at(-1) as { item: unknown }
+    const completed = responseEvents('', id).at(-1) as {
+      response: Record<string, unknown>
+    }
+    return [
+      ...events,
+      {
+        ...completed,
+        response: { ...completed.response, output: [item] },
+      },
+    ]
+  }
   const carriesForbidden = (headers: Headers) =>
     [...headers.values()].some((value) =>
       forbidden.some((secret) => value.includes(secret)),
@@ -373,24 +402,25 @@ export function startMockCodex(
         const token = /^Bearer (.+)$/i.exec(
           request.headers.get('authorization') ?? '',
         )?.[1]
-        const account = Object.values(MOCK_ACCOUNTS).find(
-          (entry) => entry.token === token,
+        const entry = Object.entries(MOCK_ACCOUNTS).find(
+          ([, entry]) => entry.token === token,
         )
-        if (!account) return new Response('{}', { status: 401 })
+        if (!entry) return new Response('{}', { status: 401 })
+        const account = entry[0] as MockAccount
         return Response.json({
           rate_limit: {
             primary_window: {
-              used_percent:
-                options.used?.[
-                  Object.entries(MOCK_ACCOUNTS).find(
-                    ([, entry]) => entry === account,
-                  )?.[0] as MockAccount
-                ] ?? account.used,
+              used_percent: options.used?.[account] ?? usedNow(account),
               limit_window_seconds: 18_000,
               reset_at: Math.floor(Date.now() / 1000) + 7200,
             },
           },
         })
+      }
+      if (new URL(request.url).pathname === '/e2e/reopen') {
+        // The stand-in for routing opens B again in the same moment it names B.
+        if (options.quota) options.quota.B = 0
+        return new Response('ok')
       }
       const body = await request.text()
       if (
@@ -423,9 +453,16 @@ export function startMockCodex(
         forbiddenSeen,
         ...(rejected ? { rejected } : {}),
       })
-      if (rejected === 'usage-limit' || rejected === 'short-limit') {
+      if (
+        rejected === 'usage-limit' ||
+        rejected === 'proved-limit' ||
+        rejected === 'short-limit'
+      ) {
         return Response.json(
-          { error: rejected === 'short-limit' ? shortLimit() : USAGE_LIMIT },
+          {
+            error:
+              rejected === 'short-limit' ? shortLimit() : usageLimit(rejected),
+          },
           { status: 429, headers: quotaHeaders(identity) },
         )
       }
@@ -474,10 +511,10 @@ export function startMockCodex(
           },
         )
       }
-      const events = responseEvents(
-        `MOCK-HTTP-REPLY-${index}-${identity}`,
-        `r${index}`,
-      )
+      const events =
+        rejected === 'tool-call'
+          ? toolCallEvents(`r${index}`)
+          : responseEvents(`MOCK-HTTP-REPLY-${index}-${identity}`, `r${index}`)
       let responseBody: BodyInit = toSSE(events)
       if (options.httpStream) {
         const timing = {
@@ -491,14 +528,14 @@ export function startMockCodex(
         responseBody = new ReadableStream<Uint8Array>({
           async start(controller) {
             for (const event of events) {
-              if (event.type === 'response.completed') {
+              const { type } = event as { type: string }
+              if (type === 'response.completed') {
                 if (stream.holdBeforeTerminal) return
                 await Bun.sleep(stream.terminalDelayMs)
               } else await Bun.sleep(10)
               if (cancelled) return
               controller.enqueue(new TextEncoder().encode(toSSE([event])))
-              if (event.type === 'response.completed')
-                timing.terminalAt = Date.now()
+              if (type === 'response.completed') timing.terminalAt = Date.now()
             }
             // Keep EOF separate from the terminal event. The host may cancel
             // after consuming completion instead of asking for the next chunk.
@@ -542,11 +579,16 @@ export function startMockCodex(
         })
         const send = (event: unknown) => socket.send(JSON.stringify(event))
         send(quotaFrame(identity))
-        if (rejected === 'usage-limit' || rejected === 'short-limit') {
+        if (
+          rejected === 'usage-limit' ||
+          rejected === 'proved-limit' ||
+          rejected === 'short-limit'
+        ) {
           send({
             type: 'error',
             status: 429,
-            error: rejected === 'short-limit' ? shortLimit() : USAGE_LIMIT,
+            error:
+              rejected === 'short-limit' ? shortLimit() : usageLimit(rejected),
           })
           return
         }
@@ -597,10 +639,12 @@ export function startMockCodex(
           else setImmediate(cut)
           return
         }
-        for (const event of responseEvents(
-          `MOCK-WS-REPLY-${index}-${identity}`,
-          `ws${connection}_${index}`,
-        ))
+        for (const event of rejected === 'tool-call'
+          ? toolCallEvents(`ws${connection}_${index}`)
+          : responseEvents(
+              `MOCK-WS-REPLY-${index}-${identity}`,
+              `ws${connection}_${index}`,
+            ))
           send(event)
       },
     },

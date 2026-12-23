@@ -69,6 +69,8 @@ const HOUR = 3600_000
 type Transport = 'http' | 'websocket'
 type Turn = {
   reject?: { account: MockAccount; mode: RejectMode }
+  /** Several scripted replies, each used by the account's next request. */
+  replies?: Array<{ account: MockAccount; mode: RejectMode }>
   /** The model variant (reasoning effort) this turn is sent with. */
   variant?: string
   /** Withdraw the model list the host was started with just before this turn. */
@@ -271,11 +273,26 @@ async function runCli(
   return { exit: child.exitCode, stdout: out.join(''), stderr: err.join('') }
 }
 
+type SavedResetTrace = {
+  at: number
+  sessionID: string
+  /** Set on a question. */
+  ask?: Record<string, unknown> & {
+    mode?: string
+    exhausted?: { account?: string }
+    candidates?: { accounts: Array<{ account_id: string }> }
+  }
+  /** Set on a wait report. */
+  wait?: { phase: 'start' | 'end'; reason: string; outcome?: string }
+}
+
 interface ScenarioResult {
   readonly reportedModels: EditableModel[]
   readonly reportedChunkTimeout?: number | false
   readonly configDiagnostics: string[]
   readonly routingAsks: Array<Record<string, unknown>>
+  /** What the saved-reset stand-in for routing was asked and told, in order. */
+  readonly savedReset: SavedResetTrace[]
   readonly billingReports: Array<Record<string, unknown>>
   readonly httpStreams: MockCodex['httpStreams']
   readonly destinations: string[]
@@ -356,6 +373,13 @@ async function runScenario(input: {
   billing?: boolean
   /** Refuse primary requests through a stand-in Thalamus accessor. */
   routingRefusal?: boolean
+  /**
+   * Serve accounts V and B from the hosted vault, with a stand-in for routing
+   * that starts the first turn on B and moves it to V when B is used up. When
+   * V is used up too, routing answers `concurrency_full` with
+   * `reason: "saved_reset"` `waits` times, then reopens B and names it.
+   */
+  savedReset?: { waits: number; waitMs: number; interrupt?: boolean }
   /** Stream HTTP events separately; optionally abort the session before its terminal event. */
   httpStream?: { terminalDelayMs: number; abortBeforeTerminal?: boolean }
   /**
@@ -370,7 +394,13 @@ async function runScenario(input: {
   const project = join(root, 'project')
   mkdirSync(project, { recursive: true })
   spawnSync('git', ['init', '-q'], { cwd: project })
+  const quota: Partial<Record<MockAccount, number>> = {}
+  if (input.savedReset) {
+    writeFileSync(join(project, 'sentinel.txt'), 'TOOL-SENTINEL\n')
+    quota.B = 100
+  }
   const mock: MockCodex = startMockCodex([PLACEHOLDER], {
+    quota,
     ...(input.httpStream
       ? {
           httpStream: {
@@ -459,6 +489,24 @@ async function runScenario(input: {
   if (input.billing) env.OPENAI_AUTH_E2E_BILLING = join(root, 'billing.jsonl')
   if (input.routingRefusal)
     env.OPENAI_AUTH_E2E_ROUTING_REFUSAL = join(root, 'routing-refusal.jsonl')
+  const savedResetTrace = join(root, 'saved-reset.jsonl')
+  const readSavedReset = () =>
+    existsSync(savedResetTrace)
+      ? readFileSync(savedResetTrace, 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as SavedResetTrace)
+      : []
+  if (input.savedReset) {
+    const { waits, waitMs } = input.savedReset
+    env.OPENAI_AUTH_E2E_SAVED_RESET = JSON.stringify({
+      trace: savedResetTrace,
+      waits,
+      waitMs,
+      first: MOCK_ACCOUNTS.B.id,
+      second: MOCK_ACCOUNTS.V.id,
+    })
+  }
   // The pool is seeded where versions before the move kept it; the plugin
   // moves its runtime files into the state home at its first start.
   seedPool(configDir, input.accounts, input.mode)
@@ -495,6 +543,15 @@ async function runScenario(input: {
             'oauth:openai:work': vaultLogin(MOCK_ACCOUNTS.V.id, {
               record_version: VAULT_RECORD_VERSION,
             }),
+            ...(input.savedReset
+              ? {
+                  'oauth:openai:other': vaultLogin(MOCK_ACCOUNTS.B.id, {
+                    payload: JSON.stringify({
+                      access_token: MOCK_ACCOUNTS.B.token,
+                    }),
+                  }),
+                }
+              : {}),
           },
     })
     env.OPENAI_AUTH_E2E_CLAUSTRUM = daemon.connectionFile
@@ -685,6 +742,8 @@ async function runScenario(input: {
     }
     for (const [index, turn] of input.turns.entries()) {
       if (turn.reject) mock.reject(turn.reject.account, turn.reject.mode)
+      for (const reply of turn.replies ?? [])
+        mock.reject(reply.account, reply.mode)
       if (turn.withdrawModelList) {
         writeTrust('withdrawn')
         // A trusted answer may be reused for one second.
@@ -703,6 +762,10 @@ async function runScenario(input: {
         `Turn ${index + 1}: say hello.`,
       ]
       let aborted = false
+      const interrupted =
+        input.savedReset?.interrupt && index === input.turns.length - 1
+          ? interruptSavedReset(readSavedReset, serverURL)
+          : undefined
       const result = await runCli(args, project, env, async (line) => {
         if (!input.httpStream?.abortBeforeTerminal || aborted || !line.trim())
           return
@@ -720,6 +783,11 @@ async function runScenario(input: {
           throw new Error(`session interrupt answered ${response.status}`)
         await response.body?.cancel()
       })
+      if (interrupted) {
+        await interrupted
+        // Long enough for several more questions, had the wait gone on.
+        await Bun.sleep(3 * (input.savedReset?.waitMs ?? 0))
+      }
       exits.push(result.exit)
       stdout.push(result.stdout)
       clientLog.push(`--- turn ${index + 1} stderr ---\n${result.stderr}`)
@@ -821,7 +889,9 @@ async function runScenario(input: {
           .split('\n')
           .map((line) => JSON.parse(line))
       : []
+  const savedReset = readSavedReset()
   const diagnostics = [
+    `saved reset: ${JSON.stringify(savedReset)}`,
     `exported credential: ${exported}`,
     `destinations: ${JSON.stringify(destinations)}`,
     `runtime files: ${JSON.stringify(runtime)}`,
@@ -859,6 +929,7 @@ async function runScenario(input: {
       line.includes('configuration normalization diagnostic'),
     ),
     routingAsks,
+    savedReset,
     billingReports,
     httpStreams: mock.httpStreams,
     destinations,
@@ -876,6 +947,36 @@ async function runScenario(input: {
     diagnostics,
     reloadTrace,
     heartbeatLayouts,
+  }
+}
+
+/** Interrupts the session once routing has made its request wait twice. */
+async function interruptSavedReset(
+  read: () => SavedResetTrace[],
+  serverURL: string,
+) {
+  const deadline = Date.now() + 60_000
+  for (;;) {
+    const waits = read().filter(
+      ({ ask }) => ask?.exhausted?.account === MOCK_ACCOUNTS.V.id,
+    )
+    const [, second] = waits
+    if (second) {
+      const response = await fetch(
+        `${serverURL}/api/session/${second.sessionID}/interrupt`,
+        {
+          method: 'POST',
+          headers: { authorization: `Basic ${btoa(`opencode:${PASSWORD}`)}` },
+        },
+      )
+      await response.body?.cancel()
+      if (!response.ok)
+        throw new Error(`session interrupt answered ${response.status}`)
+      return
+    }
+    if (Date.now() > deadline)
+      throw new Error('routing never made the request wait')
+    await Bun.sleep(50)
   }
 }
 
@@ -1082,6 +1183,109 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
       throw new Error(`${String(error)}\n${result.diagnostics}`)
     }
   }, 240_000)
+
+  // Counts only the questions after V was used up: the feature's own wait.
+  const savedResetAsks = (result: ScenarioResult) =>
+    result.savedReset.filter(
+      ({ ask }) => ask?.exhausted?.account === MOCK_ACCOUNTS.V.id,
+    )
+  const savedResetWaits = (result: ScenarioResult) =>
+    result.savedReset.flatMap(({ wait }) =>
+      wait?.reason === 'account_free' ? wait : [],
+    )
+  const savedResetTurns: Turn[] = [
+    { reject: { account: 'B', mode: 'proved-limit' } },
+    {
+      replies: [
+        { account: 'V', mode: 'tool-call' },
+        { account: 'V', mode: 'proved-limit' },
+      ],
+    },
+  ]
+  for (const transport of ['http', 'websocket'] as const) {
+    test(`${transport}: a tool turn whose last account is used up waits for a saved reset and finishes on the reopened account`, async () => {
+      // Set the number of 2.5-second waits higher to hold the retry hook for
+      // as long as a real reset can take.
+      const waits = Number(process.env.OPENAI_AUTH_E2E_SAVED_RESET_WAITS ?? 2)
+      const result = await runScenario({
+        transport,
+        accounts: [],
+        turns: savedResetTurns,
+        vault: true,
+        hostedVault: true,
+        plugin: vaultPlugin,
+        savedReset: { waits, waitMs: 2_500 },
+      })
+      verify(result, () => {
+        expect(result.exits).toEqual([0, 0])
+        expectOnlyPoolAccountsOnWire(result)
+        expect(pick(primaries(result.wire), 'identity', 'rejected')).toEqual([
+          'B:proved-limit',
+          'V:',
+          'V:tool-call',
+          'V:proved-limit',
+          'B:',
+        ])
+        const asks = savedResetAsks(result)
+        expect(asks).toHaveLength(waits + 1)
+        expect(asks.at(-1)!.at - asks[0]!.at).toBeGreaterThanOrEqual(
+          waits * 2_500,
+        )
+        for (const { ask } of asks) {
+          expect(ask).toMatchObject({
+            mode: 'continue',
+            waits_for_capacity: true,
+            request_id: asks[0]!.ask!.request_id,
+          })
+          // B still carries the limit mark and the 100% reading of turn one.
+          expect(
+            ask!
+              .candidates!.accounts.map((account) => account.account_id)
+              .sort(),
+          ).toEqual([MOCK_ACCOUNTS.B.id, MOCK_ACCOUNTS.V.id])
+        }
+        const reports = savedResetWaits(result)
+        expect(reports.map(({ phase, outcome }) => outcome ?? phase)).toEqual(
+          Array(waits).fill(['start', 'resumed']).flat(),
+        )
+        // The reopened account got the finished tool call once, with its result.
+        const sent = JSON.stringify(result.samples.at(-1)?.body)
+        expect(sent.match(/"type":"function_call"/g)).toHaveLength(1)
+        expect(sent.match(/"type":"function_call_output"/g)).toHaveLength(1)
+        expect(result.stdout[1]).toContain('TOOL-SENTINEL')
+        expect(result.stdout[1]).toContain('-B')
+      })
+    }, 240_000)
+
+    test(`${transport}: interrupting a wait for a saved reset ends it and sends nothing`, async () => {
+      const result = await runScenario({
+        transport,
+        accounts: [],
+        turns: savedResetTurns,
+        vault: true,
+        hostedVault: true,
+        plugin: vaultPlugin,
+        savedReset: { waits: 100, waitMs: 2_500, interrupt: true },
+      })
+      verify(result, () => {
+        expect(pick(primaries(result.wire), 'identity', 'rejected')).toEqual([
+          'B:proved-limit',
+          'V:',
+          'V:tool-call',
+          'V:proved-limit',
+        ])
+        expect(savedResetAsks(result)).toHaveLength(2)
+        const reports = savedResetWaits(result)
+        expect(reports.map(({ phase, outcome }) => outcome ?? phase)).toEqual([
+          'start',
+          'resumed',
+          'start',
+          'cancelled',
+        ])
+        expect(result.diagnostics).not.toMatch(/unhandled ?rejection/i)
+      })
+    }, 240_000)
+  }
 
   for (const transport of ['http', 'websocket'] as const)
     test(`${transport}: a model list withdrawn between turns ends the next turn with the refusal and sends nothing`, async () => {
@@ -1555,6 +1759,25 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
         `    appendFileSync(process.env.OPENAI_AUTH_E2E_ROUTING_REFUSAL, JSON.stringify(request) + '\\n')`,
         `    return { refused: { code: 'account_selection_final', retry_after_secs: 500, routing_code: 'private-account-429' } }`,
         `  } })`,
+        `}`,
+        `if (process.env.OPENAI_AUTH_E2E_SAVED_RESET) {`,
+        `  const plan = JSON.parse(process.env.OPENAI_AUTH_E2E_SAVED_RESET)`,
+        `  let usedUp = false`,
+        `  let waited = 0`,
+        `  globalThis[Symbol.for('cortexkit.routing')] = (sessionID) => {`,
+        `    const trace = (row) => appendFileSync(plan.trace, JSON.stringify({ at: Date.now(), sessionID, ...row }) + '\\n')`,
+        `    return {`,
+        `      async accountFor(ask) {`,
+        `        trace({ ask })`,
+        `        if (ask.mode !== 'continue') return { account_id: usedUp ? plan.second : plan.first }`,
+        `        if (ask.exhausted.account === plan.first) { usedUp = true; return { account_id: plan.second } }`,
+        `        if (waited++ < plan.waits) return { refused: { code: 'concurrency_full', reason: 'saved_reset', resets_at_ms: Date.now() + plan.waitMs } }`,
+        `        await fetch(process.env.OPENAI_AUTH_E2E_MOCK_URL + '/e2e/reopen', { method: 'POST' })`,
+        `        return { account_id: plan.first }`,
+        `      },`,
+        `      report(payload) { if (payload.kind === 'wait') trace({ wait: payload }) },`,
+        `    }`,
+        `  }`,
         `}`,
         `if (process.env.OPENAI_AUTH_E2E_BILLING) {`,
         `  globalThis[Symbol.for('cortexkit.routing')] = () => ({ report(payload) {`,

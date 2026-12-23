@@ -143,6 +143,9 @@ export function fixture(
   const reportUsage = mock<
     NonNullable<OpenAIAdapterDeps['vault']>['reportUsage']
   >(() => {})
+  const requestReading = mock(
+    (_id: string): Promise<unknown> | undefined => undefined,
+  )
   const pins = new SessionPins()
   const storage: AccountStorage = {
     version: 1,
@@ -179,7 +182,7 @@ export function fixture(
       reportFailure: async () => {},
       recordSnapshot: async () => {},
       reportUsage,
-      requestReading: () => {},
+      requestReading,
       grantReach: () => undefined,
       name: 'openai-auth-opencode',
     },
@@ -204,6 +207,7 @@ export function fixture(
     request,
     source,
     reportUsage,
+    requestReading,
   }
 }
 
@@ -214,6 +218,7 @@ export async function placementRequest(
     report?: (payload: Record<string, unknown>) => unknown
     now?: () => number
     log?: OpenAIAdapterDeps['log']
+    limits?: OpenAIAdapterDeps['limits']
     mode?: 'ordered' | 'sticky-balanced'
     sessionAccounts?: OpenAIAdapterDeps['sessionAccounts']
     extraTimerDelays?: readonly number[]
@@ -233,6 +238,7 @@ export async function placementRequest(
   }))
   const env = fixture(true, options.mode ?? 'sticky-balanced', options.now, {
     log: options.log,
+    limits: options.limits,
     sessionAccounts: options.sessionAccounts,
   })
   const host = fakeOpenCode2Host()
@@ -282,6 +288,7 @@ export async function placementRequest(
         throw new Error('request sent before the placement wait')
       return wait
     },
+    waits,
     /** The wait numbered `index` from zero, once it is scheduled. */
     async nthWaitBeforeSend(index: number, sent: Promise<string | null>) {
       for (;;) {

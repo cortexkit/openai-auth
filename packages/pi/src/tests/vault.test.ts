@@ -19,6 +19,7 @@ import {
 } from '@cortexkit/common-auth/claustrum'
 import type { PolicyFacts } from '@cortexkit/common-auth/limits'
 import { projectQuota } from '@cortexkit/common-auth/quota'
+import { SIGN_IN_REQUIRED_MESSAGE } from '@cortexkit/common-auth/routing-accessor'
 import {
   type AccountPaths,
   KILLSWITCH_FLOORS_SCHEMA,
@@ -124,6 +125,8 @@ let codexBodies: (BodyInit | null | undefined)[]
 let codexStatus: (token: string) => number
 let codexReplyHeaders: Record<string, string>
 let codexErrorBody: string
+/** Used percent every quota poll reports, when a test sets it. */
+let whamUsed: number | undefined
 const routingKey = Symbol.for('cortexkit.routing')
 const originalRouting = Object.getOwnPropertyDescriptor(globalThis, routingKey)
 
@@ -143,7 +146,10 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return response
   }
   if (url === WHAM_URL)
-    return whamOk(token === chatgptAccessToken('chatgpt-below-floor') ? 75 : 10)
+    return whamOk(
+      whamUsed ??
+        (token === chatgptAccessToken('chatgpt-below-floor') ? 75 : 10),
+    )
   return new Response('unexpected', { status: 500 })
 }) as typeof fetch
 
@@ -159,6 +165,7 @@ beforeEach(() => {
   codexStatus = () => 200
   codexReplyHeaders = {}
   codexErrorBody = '{}'
+  whamUsed = undefined
 })
 
 afterEach(async () => {
@@ -640,6 +647,233 @@ describe('Pi Thalamus placement', () => {
       )
       expect(typeof codexBodies[0]).toBe('string')
       expect(codexBodies[1]).toBe(codexBodies[0])
+    })
+  })
+})
+
+describe('Pi waits for a saved reset after a limit', () => {
+  const savedReset = () => ({
+    refused: {
+      code: 'concurrency_full',
+      reason: 'saved_reset',
+      resets_at_ms: Date.now() + 5_000,
+    },
+  })
+  const live = chatgptAccessToken('chatgpt-live')
+  const main = chatgptAccessToken('chatgpt-main')
+
+  /** Places on `chatgpt-live`, whose replies `limited` can refuse, then gives `answers`. */
+  function limitedPlacement(answers: (() => unknown)[], limited = 1) {
+    const asks: Record<string, unknown>[] = []
+    const reports = observeRouting((ask) => {
+      if (ask.mode !== 'continue') return { account_id: 'chatgpt-live' }
+      asks.push(ask)
+      return answers[asks.length - 1]?.()
+    })
+    codexStatus = () => (codexTokens.length <= limited ? 429 : 200)
+    codexErrorBody = JSON.stringify({ error: provedLimit })
+    const outcomes = () =>
+      reports
+        .filter((report) => report.kind === 'wait')
+        .map((report) => report.outcome ?? report.phase)
+    return { asks, outcomes }
+  }
+
+  test.each([true, false])(
+    'the used-up account serves again when routing names it (screen: %s)',
+    async (screen) => {
+      const { asks, outcomes } = limitedPlacement([
+        savedReset,
+        savedReset,
+        () => ({ account_id: 'chatgpt-live' }),
+      ])
+      const waits: number[] = []
+      const texts: (string | undefined)[] = []
+      await withHostedPlacement(
+        async (runtime) => {
+          if (screen) runtime.setWorkingMessage = (text) => texts.push(text)
+          const events = await send(runtime, placementOptions)
+          expect(events.at(-1)?.type).toBe('done')
+          expect(codexTokens).toEqual([live, live])
+          expect(asks).toHaveLength(3)
+          for (const ask of asks)
+            expect(ask).toMatchObject({
+              waits_for_capacity: true,
+              request_id: asks[0]?.request_id,
+              candidates: {
+                accounts: expect.arrayContaining([
+                  expect.objectContaining({ account_id: 'chatgpt-main' }),
+                  expect.objectContaining({ account_id: 'chatgpt-live' }),
+                ]),
+              },
+            })
+          expect(waits).toHaveLength(2)
+          expect(outcomes()).toEqual(['start', 'resumed', 'start', 'resumed'])
+          expect(texts.filter(Boolean)).toEqual(
+            screen ? Array(2).fill('Waiting for an account to come free') : [],
+          )
+          expect(texts.at(-1)).toBeUndefined()
+        },
+        {},
+        {
+          waitForPi: async (delay, { setWorkingMessage }) => {
+            waits.push(delay)
+            setWorkingMessage('countdown')
+            return 'elapsed'
+          },
+        },
+      )
+    },
+  )
+
+  test('an account this request already tried is offered and used again', async () => {
+    const { asks } = limitedPlacement(
+      [
+        () => ({ account_id: 'chatgpt-main' }),
+        savedReset,
+        () => ({ account_id: 'chatgpt-live' }),
+      ],
+      2,
+    )
+    await withHostedPlacement(
+      async (runtime) => {
+        expect((await send(runtime, placementOptions)).at(-1)?.type).toBe(
+          'done',
+        )
+        expect(codexTokens).toEqual([live, main, live])
+        expect(asks).toHaveLength(3)
+      },
+      {},
+      { waitForPi: async () => 'elapsed' },
+    )
+  })
+
+  test.each([
+    [
+      'routing gives up',
+      { code: 'account_limit_exhausted' },
+      VAULT_ROUTING_REFUSAL_MESSAGE,
+    ],
+    [
+      'the account needs a sign-in',
+      { code: 'account_selection_refused', routing_code: 'auth_required' },
+      SIGN_IN_REQUIRED_MESSAGE,
+    ],
+  ] as const)(
+    'when %s after the wait, the request ends once with its text',
+    async (_case, refused, text) => {
+      limitedPlacement([savedReset, () => ({ refused })])
+      await withHostedPlacement(
+        async (runtime) => {
+          const events = await send(runtime, placementOptions)
+          expect(events.filter((event) => event.type === 'error')).toHaveLength(
+            1,
+          )
+          expect(errorMessage(events)).toBe(text)
+          expect(codexTokens).toEqual([live])
+        },
+        {},
+        { waitForPi: async () => 'elapsed' },
+      )
+    },
+  )
+
+  test.each([
+    ['Escape', 'cancelled'],
+    ['a new prompt', 'abandoned'],
+    ['shutdown', 'abandoned'],
+  ] as const)(
+    '%s ends the wait at once and sends nothing',
+    async (event, outcome) => {
+      const { asks, outcomes } = limitedPlacement([savedReset])
+      const controller = new AbortController()
+      await withHostedPlacement(async (runtime) => {
+        const texts: (string | undefined)[] = []
+        runtime.setWorkingMessage = (text) => texts.push(text)
+        const events = send(runtime, {
+          ...placementOptions,
+          signal: controller.signal,
+        })
+        // Pi's own countdown runs here, so its timer has to stop as well.
+        while (!texts.some(Boolean)) await Bun.sleep(1)
+        const stoppedAt = performance.now()
+        let next: Promise<unknown> | undefined
+        if (event === 'Escape') controller.abort()
+        else if (event === 'a new prompt') {
+          codexStatus = () => 200
+          next = send(runtime, placementOptions)
+        } else void runtime.dispose()
+        const last = (await events).at(-1)
+        expect(performance.now() - stoppedAt).toBeLessThan(2_000)
+        expect(last).toMatchObject({
+          type: 'error',
+          reason: event === 'Escape' ? 'aborted' : 'error',
+        })
+        await next
+        expect(asks).toHaveLength(1)
+        expect(outcomes()).toEqual(['start', outcome])
+        expect(texts.at(-1)).toBeUndefined()
+        expect(codexTokens).toEqual(next ? [live, live] : [live])
+      })
+    },
+  )
+
+  test.each([
+    ['is reopened', 0],
+    ['stays used up', 100],
+  ] as const)(
+    'below the minimum, the named account waits for a new reading and %s',
+    async (_case, used) => {
+      const { outcomes } = limitedPlacement([
+        savedReset,
+        () => {
+          whamUsed = used
+          return { account_id: 'chatgpt-live' }
+        },
+      ])
+      codexReplyHeaders = {
+        'x-codex-primary-used-percent': '100',
+        'x-codex-primary-window-minutes': '300',
+        'x-codex-primary-reset-at': String(
+          Math.floor(Date.now() / 1000) + 3_600,
+        ),
+      }
+      await withHostedPlacement(
+        async (runtime) => {
+          await mutateAccounts((current) => {
+            current.killswitch = {
+              enabled: true,
+              schema: 'floors-v1',
+              defaults: { primary: 25, secondary: 0 },
+            }
+            return current
+          }, paths)
+          const events = await send(runtime, placementOptions)
+          expect(outcomes().slice(0, 2)).toEqual(['start', 'resumed'])
+          if (used === 0) {
+            expect(events.at(-1)?.type).toBe('done')
+            expect(codexTokens).toEqual([live, live])
+          } else {
+            expect(errorMessage(events)).toBe(VAULT_ROUTING_REFUSAL_MESSAGE)
+            expect(codexTokens).toEqual([live])
+          }
+        },
+        {},
+        { firstReadingWaitMs: 1_500, waitForPi: async () => 'elapsed' },
+      )
+    },
+  )
+
+  test('a request that keeps hitting limits on the accounts routing names ends', async () => {
+    limitedPlacement(
+      Array(20).fill(() => ({ account_id: 'chatgpt-live' })),
+      20,
+    )
+    await withHostedPlacement(async (runtime) => {
+      expect(errorMessage(await send(runtime, placementOptions))).toBe(
+        VAULT_ROUTING_REFUSAL_MESSAGE,
+      )
+      expect(codexTokens).toHaveLength(11)
     })
   })
 })

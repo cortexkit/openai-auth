@@ -329,6 +329,8 @@ export class OpenAiVault {
   readonly #options: OpenAiVaultOptions
   readonly #consumer: ClaustrumConsumer<VaultInsulaQuota>
   readonly #pulls = new Map<string, Promise<unknown>>()
+  /** The latest reading of each route that is still being stored. */
+  readonly #storing = new Map<string, Promise<void>>()
   readonly #quotaPolls = new Map<
     string,
     Promise<{ ok: boolean; error?: string }>
@@ -836,12 +838,24 @@ export class OpenAiVault {
   ): Promise<void> {
     const observation = observationFromSnapshot(snapshot, checkedAt, complete)
     if (!observation) return Promise.resolve()
-    return this.#consumer.recordQuota(routeId, observation, receipt).then(
-      (kept) => {
-        if (!kept) log.debug('vault quota reading not kept', { routeId })
-      },
-      (error: unknown) => this.#fail('vault quota write failed', error),
-    )
+    const stored = this.#consumer
+      .recordQuota(routeId, observation, receipt)
+      .then(
+        (kept) => {
+          if (!kept) log.debug('vault quota reading not kept', { routeId })
+        },
+        (error: unknown) => this.#fail('vault quota write failed', error),
+      )
+      .finally(() => {
+        if (this.#storing.get(routeId) === stored) this.#storing.delete(routeId)
+      })
+    this.#storing.set(routeId, stored)
+    return stored
+  }
+
+  /** Settles once the route's latest reading, if one is on its way, is stored. */
+  readingStored(routeId: string): Promise<void> {
+    return this.#storing.get(routeId) ?? Promise.resolve()
   }
 
   /** Forward only reply quota metadata, with the original serving receipt. */

@@ -126,6 +126,7 @@ import {
   reportVaultRoutingLimit,
   type SessionDispatch,
   sameChatgptIdentity,
+  settleRoutedReading,
   startVaultRoutingWait,
   ttlForModel,
   VAULT_ROUTING_REFUSAL_MESSAGE,
@@ -138,6 +139,7 @@ import {
   type VaultRoutingResponse,
   vaultModeNoRouteCause,
   vaultModeRefusalText,
+  vaultRoutingFloors,
   vaultRoutingPlacementRetryMs,
   vaultRoutingStreamFailed,
   vaultRoutingStreamMayFail,
@@ -205,7 +207,7 @@ export const OPENAI_HOST_RETRY_LIMIT = 10
  */
 export const DEFAULT_LIMIT_MARK_MS = 60_000
 
-/** The WebSocket handshake supplies no request signal to cancel a capacity wait. */
+/** Neither the WebSocket handshake nor the retry hook supplies a request signal to cancel a capacity wait. */
 const CAPACITY_WAIT_WITHOUT_SIGNAL_MS = 600_000
 
 // Thalamus, the runner that starts these OpenCode 2 hosts and owns routing,
@@ -282,7 +284,7 @@ export type VaultAccess = Pick<
   | 'name'
 > &
   // The roster file names the vault whose rate-limit marks this host shares.
-  Partial<Pick<OpenAiVault, 'paths'>>
+  Partial<Pick<OpenAiVault, 'paths' | 'readingStored'>>
 
 /**
  * What one send went out with, carried as the attempt's `data`: the pool
@@ -299,6 +301,14 @@ type RoutingChoice = RoutingQuestion & {
   accountIdentity: string | undefined
 }
 type RoutingTurn = { choice?: RoutingChoice }
+
+/** The wait after a confirmed limit, which belongs to the turn that hit it. */
+interface LimitWait {
+  signal: AbortSignal
+  /** Set when the person stopped the turn, or a new prompt replaced it. */
+  outcome?: 'cancelled' | 'abandoned'
+  stop(outcome: 'cancelled' | 'abandoned'): void
+}
 
 export type OpenAIAttemptData =
   | {
@@ -375,6 +385,11 @@ export interface OpenAIAdapter {
   ): void
   /** A user prompt starts a new turn; retries and auxiliary requests do not. */
   beginTurn(sessionId: string): void
+  /**
+   * The person stopped the session's run. The host gives the retry hook no
+   * signal for that, so a wait running there has to be ended from outside.
+   */
+  interruptSession(sessionId: string): void
   dispose(): void
   /** Drops a session's pin and remembered account. */
   forgetSession(sessionId: string): void
@@ -694,6 +709,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     Pick<ClaustrumScopedAttempt, 'accountIdentity' | 'credentialId'> & {
       choice?: RoutingQuestion
       turn: RoutingTurn | undefined
+      /** Routing named the account without a hold, as in a placement. */
+      picked: boolean
     }
   >()
   const billing = new WeakMap<Attempt<OpenAIAttemptData>, VaultBillingAttempt>()
@@ -929,8 +946,169 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     waits.add(finish)
     return finish
   }
+  const limitWaits = new Map<string, Set<LimitWait>>()
+  const startLimitWait = (sessionId: string): LimitWait => {
+    const controller = new AbortController()
+    const wait: LimitWait = {
+      signal: controller.signal,
+      stop(outcome) {
+        wait.outcome ??= outcome
+        controller.abort()
+      },
+    }
+    const waits = limitWaits.get(sessionId) ?? new Set()
+    limitWaits.set(sessionId, waits.add(wait))
+    return wait
+  }
+  const endLimitWait = (sessionId: string, wait: LimitWait) => {
+    const waits = limitWaits.get(sessionId)
+    if (waits?.delete(wait) && waits.size === 0) limitWaits.delete(sessionId)
+  }
+  const stopLimitWaits = (
+    sessionId: string,
+    outcome: 'cancelled' | 'abandoned',
+  ) => {
+    for (const wait of limitWaits.get(sessionId) ?? []) wait.stop(outcome)
+  }
+  const routingRefusal = (
+    input: ChooseAccountInput,
+    message = VAULT_ROUTING_REFUSAL_MESSAGE,
+  ) =>
+    new OpenCode2AuthError({
+      kind: 'no-account',
+      providerID: OPENAI_PROVIDER_ID,
+      sessionID: input.sessionID,
+      requestKind: input.kind,
+      message,
+    })
+  /**
+   * One wait for routing to have an account, at the start of a turn or after a
+   * confirmed limit. Each sleep is reported to Thalamus. Without a signal from
+   * the request, the whole wait has an upper limit of its own.
+   */
+  const routingCapacityWait = (
+    input: ChooseAccountInput & { requestSignal?: AbortSignal },
+    turn?: LimitWait,
+  ) => {
+    const deadline = input.requestSignal ? undefined : new AbortController()
+    const signals = [input.signal, deadline?.signal, turn?.signal].filter(
+      (signal) => signal !== undefined,
+    )
+    const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0]
+    let timer: ReturnType<typeof setTimeout> | undefined
+    // Whether the latest routing wait is for routing to select an account,
+    // so the upper limit can say the turn ended waiting for one.
+    let selecting = false
+    const stopped = () =>
+      turn?.outcome ??
+      (input.requestSignal?.aborted ? 'cancelled' : 'abandoned')
+    const wait = {
+      signal,
+      waited: false,
+      selectionWaited: false,
+      stopped,
+      /**
+       * Starts the upper limit at the first question, not at the first
+       * reported sleep; a repeated placement keeps the same one. A limit that
+       * ends a wait for routing to select an account ends the turn as an
+       * account wait, with the fixed text Thalamus recognises, so the next
+       * send tries again. Any other is a plain routing refusal.
+       */
+      start() {
+        if (!deadline || timer !== undefined) return
+        timer = setTimeout(
+          () =>
+            deadline.abort(
+              selecting
+                ? routingRefusal(input, SELECTION_WAIT_ENDED_MESSAGE)
+                : routingRefusal(input),
+            ),
+          CAPACITY_WAIT_WITHOUT_SIGNAL_MS,
+        )
+        timer.unref()
+      },
+      answered() {
+        selecting = false
+      },
+      end() {
+        if (timer !== undefined) clearTimeout(timer)
+      },
+      options: {
+        now,
+        sleep: async (
+          delayMs: number,
+          capacityWaitSignal: AbortSignal | undefined,
+          { reason, cause }: { reason: string; cause?: string },
+        ) => {
+          wait.waited = true
+          selecting = reason === 'selection'
+          if (selecting) wait.selectionWaited = true
+          if (cause) log?.debug('routing asks this request to wait', { cause })
+          // A new user prompt abandons a selection wait. Stop it
+          // instead of asking again for a turn that has moved on.
+          const abandoned = new AbortController()
+          const signal = capacityWaitSignal
+            ? AbortSignal.any([capacityWaitSignal, abandoned.signal])
+            : abandoned.signal
+          const end = startWait(
+            input,
+            'account_free',
+            now(),
+            delayMs,
+            selecting
+              ? (outcome) => {
+                  if (outcome === 'abandoned')
+                    abandoned.abort(routingRefusal(input))
+                }
+              : undefined,
+          )
+          try {
+            // Platform timers fire early on delays longer than 2^31-1 ms.
+            let remaining = delayMs
+            do {
+              const next = Math.min(2_147_483_647, remaining)
+              await waitForRoutingRetry(next, signal)
+              remaining -= next
+            } while (remaining > 0)
+            end?.('resumed')
+          } catch (error) {
+            end?.(stopped())
+            throw error
+          }
+          // The model list can lose trust during a long wait. Check
+          // before asking routing again.
+          await assertCatalogTrusted()
+        },
+      },
+    }
+    return wait
+  }
+  /**
+   * The account routing picked from `offered`, as the vault lists it now.
+   * Undefined when its login changed since, or the person's own minimum no
+   * longer allows it: a stale pick is refused, never replaced.
+   */
+  const livePick = (
+    id: string,
+    offered: readonly VaultRoute[],
+    storage: AccountStorage | null,
+    at: number,
+  ): VaultRoute | undefined => {
+    const asked = offered.find((route) => route.id === id)
+    const live = vault?.routes().find((route) => route.id === id)
+    if (
+      !asked ||
+      !live ||
+      live.identity !== asked.identity ||
+      live.credentialId !== asked.credentialId ||
+      vaultRoutingFloors([live], storage, at).get(id) === false
+    )
+      return undefined
+    return { ...live, quota: live.quota }
+  }
   const clearTurn = (sessionId: string) => {
     for (const end of activeWaits.get(sessionId) ?? []) end('abandoned')
+    stopLimitWaits(sessionId, 'abandoned')
     waitCounts.delete(sessionId)
     for (const key of pendingWaits.keys())
       if (JSON.parse(key)[0] === sessionId) pendingWaits.delete(key)
@@ -1366,16 +1544,28 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     if (checkpoint && clearedRoutingHolds.has(checkpoint)) throw vaultRefusal()
     const wake = checkpoint && routingWakes.get(checkpoint)
     if (wake && checkpoint) {
-      const { targets } = selection
       routingWakes.delete(checkpoint)
       routingWakeEnds.get(checkpoint)?.('resumed')
       const accountId = checkpoint.accountKey.accountId
+      // An account routing named without a hold is routing's pick, so only the
+      // person's own minimum can still stop it, as at the start of a turn.
+      const picked =
+        wake.picked &&
+        (vault?.routes() ?? [])
+          .filter((route) => route.id === accountId)
+          .map((route): Target => ({ ...route, quota: route.quota }))
+      const targets = picked || selection.targets
+      const routing = routingInput(
+        targets,
+        storage,
+        at,
+        picked ? vaultRoutingFloors(picked, storage, at) : undefined,
+      )
       let unreachable = false
       const receipt =
         vaultMode &&
         targets.some((target) => target.id === accountId) &&
-        routingInput(targets, storage, at).killswitch.get(accountId) !==
-          false &&
+        routing.killswitch.get(accountId) !== false &&
         (await vault?.authorize(accountId, {
           signal: input.signal,
           onUnreachable: () => {
@@ -1390,7 +1580,6 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       )
         throw vaultRefusal(unreachable ? 'vault-unreachable' : 'vault-refused')
       // The wake overrides the old timed mark, not the account's current quota tier.
-      const routing = routingInput(targets, storage, at)
       const plan = planOrdered({
         ...routing,
         rows: routing.rows.filter((row) => row.id === accountId),
@@ -1425,36 +1614,13 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         pins.get(input.sessionID)
       const newTurn = primary && unplacedTurns.delete(input.sessionID)
       const place = newTurn || current === undefined
-      const routingRefusal = (message = VAULT_ROUTING_REFUSAL_MESSAGE) =>
-        new OpenCode2AuthError({
-          kind: 'no-account',
-          providerID: OPENAI_PROVIDER_ID,
-          sessionID: input.sessionID,
-          requestKind: input.kind,
-          message,
-        })
-      const deadline =
-        place && !input.requestSignal ? new AbortController() : undefined
-      const capacitySignal =
-        input.signal && deadline
-          ? AbortSignal.any([input.signal, deadline.signal])
-          : (input.signal ?? deadline?.signal)
-      let capacityTimer: ReturnType<typeof setTimeout> | undefined
-      // Whether the latest routing wait is for routing to select an account,
-      // so the ten-minute cap can say the turn ended waiting for one.
-      let waitingForSelection = false
-      // Missing or expired readings do not establish that a floor was breached.
-      const floorSettings = () =>
-        storage && {
-          ...storage,
-          quota: { ...storage.quota, failClosedOnUnknownQuota: false },
-        }
+      const wait = routingCapacityWait(input)
       try {
         for (let retried = false; ; retried = true) {
           const routes = (vault?.routes() ?? [])
             .filter((route) => route.kind === 'oauth')
             .map((route) => ({ ...route, quota: route.quota }))
-          const floors = poolKillswitchVerdicts(routes, floorSettings(), at)
+          const floors = vaultRoutingFloors(routes, storage, at)
           const eligible = routes.filter(
             (route) => floors.get(route.id) !== false,
           )
@@ -1467,26 +1633,9 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               break
             }
             const activity = limits?.activity.get(input.sessionID)
-            let capacityWaited = false
-            let selectionWaited = false
-            // Start at the first ask, not at the first reported sleep. Keep the
-            // same deadline if routing asks us to retry placement.
-            // A cap that ends a wait for routing to select an account ends the
-            // turn as an account wait, with the fixed text Thalamus
-            // recognises, so the next send tries again. Any other cap is a
-            // plain routing refusal.
-            if (deadline && capacityTimer === undefined) {
-              capacityTimer = setTimeout(
-                () =>
-                  deadline.abort(
-                    waitingForSelection
-                      ? routingRefusal(SELECTION_WAIT_ENDED_MESSAGE)
-                      : routingRefusal(),
-                  ),
-                CAPACITY_WAIT_WITHOUT_SIGNAL_MS,
-              )
-              capacityTimer.unref()
-            }
+            wait.waited = false
+            wait.selectionWaited = false
+            wait.start()
             const requestId = crypto.randomUUID()
             askedPlacement = true
             const answer = await chooseVaultRouting({
@@ -1504,68 +1653,25 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                   activity && limits?.accountKey(activity.accountKey.accountId),
                 maxSameAccountWait: storage?.routing?.maxSameAccountWait,
               },
-              signal: capacitySignal,
+              signal: wait.signal,
               // A run with no account yet waits while routing selects one;
               // a turn that already holds an account keeps using it.
               waitsForSelection: current === undefined,
-              capacityWait: {
-                now,
-                sleep: async (delayMs, capacityWaitSignal, { reason }) => {
-                  capacityWaited = true
-                  waitingForSelection = reason === 'selection'
-                  if (waitingForSelection) selectionWaited = true
-                  // A new user prompt abandons a selection wait. Stop it
-                  // instead of asking again for a turn that has moved on.
-                  const abandoned = new AbortController()
-                  const signal = capacityWaitSignal
-                    ? AbortSignal.any([capacityWaitSignal, abandoned.signal])
-                    : abandoned.signal
-                  const end = startWait(
-                    input,
-                    'account_free',
-                    now(),
-                    delayMs,
-                    waitingForSelection
-                      ? (outcome) => {
-                          if (outcome === 'abandoned')
-                            abandoned.abort(routingRefusal())
-                        }
-                      : undefined,
-                  )
-                  try {
-                    // Platform timers fire early on delays longer than 2^31-1 ms.
-                    let remaining = delayMs
-                    do {
-                      const next = Math.min(2_147_483_647, remaining)
-                      await waitForRoutingRetry(next, signal)
-                      remaining -= next
-                    } while (remaining > 0)
-                    end?.('resumed')
-                  } catch (error) {
-                    end?.(
-                      input.requestSignal?.aborted ? 'cancelled' : 'abandoned',
-                    )
-                    throw error
-                  }
-                  // The model list can lose trust during a long wait. Check
-                  // before asking routing again.
-                  await assertCatalogTrusted()
-                },
-              },
+              capacityWait: wait.options,
             })
-            waitingForSelection = false
-            capacitySignal?.throwIfAborted()
+            wait.answered()
+            wait.signal?.throwIfAborted()
             if (typeof answer === 'string')
               question = { requestId, modelId: input.modelID }
-            if (capacityWaited) {
-              // The capacity retry API reuses the original candidates without
-              // a refresh hook. Refuse a stale pick without replacing it.
+            if (wait.waited) {
+              // A placement keeps offering the accounts it first asked with.
+              // Refuse a stale pick without replacing it.
               storage = await readStorage()
-              capacitySignal?.throwIfAborted()
+              wait.signal?.throwIfAborted()
               at = now()
               selection = currentTargets(storage, at, vaultMode)
               if (
-                selectionWaited &&
+                wait.selectionWaited &&
                 typeof answer !== 'string' &&
                 !vault
                   ?.routes()
@@ -1583,35 +1689,22 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               }
               if (typeof answer === 'string') {
                 // A route offered before a capacity wait may no longer be eligible.
-                const offered = eligible.find((route) => route.id === answer)
-                const live = vault
-                  ?.routes()
-                  .find((route) => route.id === answer)
-                if (
-                  !offered ||
-                  !live ||
-                  live.identity !== offered.identity ||
-                  live.credentialId !== offered.credentialId ||
-                  poolKillswitchVerdicts([live], floorSettings(), at).get(
-                    answer,
-                  ) === false
-                )
-                  throw vaultRefusal()
-                routedTarget = { ...live, quota: live.quota }
+                routedTarget = livePick(answer, eligible, storage, at)
+                if (!routedTarget) throw vaultRefusal()
                 break
               }
             }
             if (typeof answer === 'string') account = answer
             else if (answer) {
               if (signInRequired(answer))
-                throw routingRefusal(SIGN_IN_REQUIRED_MESSAGE)
+                throw routingRefusal(input, SIGN_IN_REQUIRED_MESSAGE)
               const delayMs = !retried
                 ? vaultRoutingPlacementRetryMs(answer)
                 : undefined
-              if (delayMs === undefined) throw routingRefusal()
+              if (delayMs === undefined) throw routingRefusal(input)
               const cleared = new AbortController()
-              const signal = capacitySignal
-                ? AbortSignal.any([capacitySignal, cleared.signal])
+              const signal = wait.signal
+                ? AbortSignal.any([wait.signal, cleared.signal])
                 : cleared.signal
               const end = startWait(
                 input,
@@ -1619,7 +1712,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 now(),
                 delayMs,
                 (outcome) => {
-                  if (outcome === 'abandoned') cleared.abort(routingRefusal())
+                  if (outcome === 'abandoned')
+                    cleared.abort(routingRefusal(input))
                 },
               )
               try {
@@ -1627,7 +1721,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 signal.throwIfAborted()
                 end?.('resumed')
               } catch (error) {
-                end?.(input.requestSignal?.aborted ? 'cancelled' : 'abandoned')
+                end?.(wait.stopped())
                 throw error
               }
               await assertCatalogTrusted()
@@ -1645,7 +1739,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           break
         }
       } finally {
-        if (capacityTimer !== undefined) clearTimeout(capacityTimer)
+        wait.end()
       }
     }
     const firstReading =
@@ -1691,8 +1785,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             : 'resumed',
         )
     }
-    const { targets, quotaMinimumBlocked } = selection
-    const byId = new Map(targets.map((target) => [target.id, target]))
+    let { targets, quotaMinimumBlocked } = selection
+    let byId = new Map(targets.map((target) => [target.id, target]))
     let routing = routingInput(targets, storage, at)
     const admissionTiers = hasVaultRoutingAccessor()
       ? new Map<string, AdmissionTier>()
@@ -1718,8 +1812,6 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     const previousId = input.previousAccountId ?? input.rerouteFrom?.accountId
     const previousKey = previousId && limits?.accountKey(previousId)
     const signal = input.rerouteFrom?.limit as OpenAILimitSignal | undefined
-    let continued: string | undefined
-    let continuedRoute: VaultRoute | undefined
     if (
       routingEnabled &&
       input.phase === 'retry' &&
@@ -1735,6 +1827,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           'accountIdentity' | 'credentialId'
         >,
         choice: RoutingQuestion | undefined,
+        picked = false,
       ): ChooseAccountResult => {
         // The host cannot schedule an ordinary hold past its one-hour limit.
         // A veto is safer than retrying before the provider's backoff ends.
@@ -1748,7 +1841,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           decidedAt: now(),
           blockers: [],
         }
-        routingWakes.set(checkpoint, { ...receipt, choice, turn })
+        routingWakes.set(checkpoint, { ...receipt, choice, turn, picked })
         const end = startWait(
           input,
           'account_limit',
@@ -1785,57 +1878,119 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             : undefined,
         )
       if (feedback?.kind === 'exhausted') {
+        // The retry hook gets no signal for this run, so the wait is stopped
+        // through the session: its interruption, its next prompt or its end.
+        const limitWait = startLimitWait(input.sessionID)
+        const wait = routingCapacityWait(input, limitWait)
         const requestId = crypto.randomUUID()
-        const routes = vault?.routes() ?? []
-        const answer = await chooseVaultRouting({
-          vaultMode,
-          fresh: false,
-          requestId,
-          continuation: {
-            previousId: from,
-            exhausted: feedback.exhausted,
-            after: feedback.requestId,
-          },
-          sessionId: input.sessionID,
-          request: { modelId: input.modelID, kind: input.kind },
-          signal: input.signal,
-          routes,
-          routing,
-          wait: {
-            activity,
-            accountKey: limits?.accountKey(from),
-            maxSameAccountWait: setting,
-          },
-          eligibleIds: targets
-            .filter(
-              (target) =>
-                target.id !== from && !input.excluded?.includes(target.id),
-            )
-            .map((target) => target.id),
-        })
-        input.signal?.throwIfAborted()
-        if (typeof answer === 'string') {
-          continued = answer
-          continuedRoute = routes.find((route) => route.id === answer)
-          question = { requestId, modelId: input.modelID }
-        } else if (answer && 'holdMs' in answer)
-          return sameAccountHold(
-            answer.holdMs,
-            {
-              credentialId: feedback.exhausted.credentialId,
-              accountIdentity: feedback.exhausted.accountId,
+        let offered: VaultRoute[] = []
+        const offer = () => {
+          at = now()
+          offered = (vault?.routes() ?? [])
+            .filter((route) => route.kind === 'oauth')
+            .map((route) => ({ ...route, quota: route.quota }))
+          const killswitch = vaultRoutingFloors(offered, storage, at)
+          return { routes: offered, routing: { now: at, killswitch } }
+        }
+        wait.start()
+        try {
+          const answer = await chooseVaultRouting({
+            ...offer(),
+            currentOffer: async () => {
+              storage = await readStorage()
+              return offer()
             },
-            { requestId, modelId: input.modelID },
-          )
-        else if (answer) {
-          // The host has already read the provider response. A retry veto
-          // prevents another send but cannot replace the host's error text.
-          log?.warn(
-            signInRequired(answer)
-              ? SIGN_IN_REQUIRED_MESSAGE
-              : VAULT_ROUTING_REFUSAL_MESSAGE,
-          )
+            vaultMode,
+            fresh: false,
+            requestId,
+            continuation: {
+              previousId: from,
+              exhausted: feedback.exhausted,
+              after: feedback.requestId,
+            },
+            sessionId: input.sessionID,
+            request: { modelId: input.modelID, kind: input.kind },
+            signal: wait.signal,
+            capacityWait: wait.options,
+            wait: {
+              activity,
+              accountKey: limits?.accountKey(from),
+              maxSameAccountWait: setting,
+            },
+          })
+          wait.signal?.throwIfAborted()
+          if (typeof answer === 'string') {
+            await settleRoutedReading({
+              route: () => vault?.routes().find((route) => route.id === answer),
+              settings: readStorage,
+              readingStored: vault?.readingStored?.(answer),
+              requestReading: (id) => vault?.requestReading(id),
+              now,
+              signal: wait.signal,
+              startWait: () => {
+                const end = startWait(
+                  input,
+                  'quota_reading',
+                  now(),
+                  FIRST_QUOTA_READING_WAIT_MS,
+                )
+                return (resumed) => end?.(resumed ? 'resumed' : wait.stopped())
+              },
+            })
+            storage = await readStorage()
+            wait.signal?.throwIfAborted()
+            at = now()
+            selection = currentTargets(storage, at, vaultMode)
+            targets = selection.targets
+            quotaMinimumBlocked = selection.quotaMinimumBlocked
+            byId = new Map(targets.map((target) => [target.id, target]))
+            routing = routingInput(targets, storage, at)
+            const pick = livePick(answer, offered, storage, at)
+            if (!pick?.credentialId) {
+              log?.warn(vaultRefusal().message)
+              return { hostRetry: 'veto' }
+            }
+            question = { requestId, modelId: input.modelID }
+            // The host only sends to the refused account again through a hold.
+            if (answer === from)
+              return sameAccountHold(
+                0,
+                {
+                  credentialId: pick.credentialId,
+                  accountIdentity: pick.identity,
+                },
+                question,
+                true,
+              )
+            routedTarget = pick
+          } else if (answer && 'holdMs' in answer)
+            return sameAccountHold(
+              answer.holdMs,
+              {
+                credentialId: feedback.exhausted.credentialId,
+                accountIdentity: feedback.exhausted.accountId,
+              },
+              { requestId, modelId: input.modelID },
+            )
+          else if (answer) {
+            // The host has already read the provider response. A retry veto
+            // prevents another send but cannot replace the host's error text.
+            log?.warn(
+              signInRequired(answer)
+                ? SIGN_IN_REQUIRED_MESSAGE
+                : VAULT_ROUTING_REFUSAL_MESSAGE,
+            )
+            return { hostRetry: 'veto' }
+          }
+        } catch (error) {
+          input.signal?.throwIfAborted()
+          if (!wait.signal?.aborted) throw error
+          // A stopped turn needs no reason; the upper limit is a refusal.
+          if (!limitWait.outcome) log?.warn(VAULT_ROUTING_REFUSAL_MESSAGE)
           return { hostRetry: 'veto' }
+        } finally {
+          wait.end()
+          endLimitWait(input.sessionID, limitWait)
         }
       }
     }
@@ -1984,7 +2139,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     const previous = candidates.find(
       (candidate) => previousKey && sameAccount(candidate.account, previousKey),
     )
-    if (input.phase === 'retry' && signal && previous && !continued) {
+    if (input.phase === 'retry' && signal && previous && !routedTarget) {
       const hold = openAiHoldFacts({
         candidate: previous,
         activity,
@@ -2179,7 +2334,6 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     let plannedPin: StickyPin | undefined
     let reservation: PinReservation | undefined
     let accountId: string | undefined
-    let explicitPick: string | undefined
     let routingChoice: RoutingChoice | undefined
     const reserveAccount = (id: string) => {
       const checkedAt = routedTarget
@@ -2207,9 +2361,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         plannedPin = undefined
         if (routedTarget) {
           accountId = routedTarget.id
-          // Local admission describes billing, but cannot redirect routing's pick.
+          // Local admission describes billing, but cannot redirect routing's
+          // pick, and an old limit mark says nothing about how it is billed.
           const plan = planOrdered({
             ...routing,
+            rateLimitMarks: new Map(),
             requestPull: () => {},
             placement: 'roster',
             mainId: null,
@@ -2268,7 +2424,6 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             : undefined,
           admissionTiers,
         )
-        accountId ??= continued
         if (accountId === undefined || refused.has(accountId)) {
           if (resetWake) break
           // With no alternative, keep the refused account for the host's own
@@ -2306,36 +2461,6 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           reservation = reserveAccount(accountId)
           if (routedTarget) plannedPin = reservation.pin
         }
-        if (continued) {
-          const preferred = continued
-          continued = undefined
-          if (preferred !== accountId || mode === 'sticky-balanced') {
-            if (reservation) pins.rollback(reservation)
-            reservation = undefined
-            if (mode === 'sticky-balanced') {
-              const stickyPins = new Map(
-                pins.placementSnapshot(input.sessionID),
-              )
-              accountId =
-                chooseSticky(
-                  routing,
-                  targets,
-                  storage,
-                  input.sessionID,
-                  skip,
-                  primary,
-                  stickyPins,
-                  preferred,
-                  admissionTiers,
-                ) ?? preferred
-              plannedPin = stickyPins.get(input.sessionID) ?? plannedPin
-            } else accountId = preferred
-            if (primary && mode === 'sticky-balanced')
-              reservation = reserveAccount(accountId)
-          }
-          explicitPick = preferred
-          accountId = preferred
-        }
         const row = byId.get(accountId)?.row
         if (row) {
           if (source.usableToken(row) !== undefined) break
@@ -2355,11 +2480,10 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           })
           input.signal?.throwIfAborted()
           if (receipt) {
-            const offered = continuedRoute ?? routedTarget
             routingChoice = question
-              ? offered?.id === accountId &&
-                offered.credentialId === receipt.credentialId &&
-                offered.identity === receipt.accountIdentity
+              ? routedTarget?.id === accountId &&
+                routedTarget.credentialId === receipt.credentialId &&
+                routedTarget.identity === receipt.accountIdentity
                 ? bindQuestion(question, accountId, receipt)
                 : undefined
               : !askedPlacement &&
@@ -2375,7 +2499,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             })
             break
           }
-          if (routedTarget || explicitPick === accountId) {
+          if (routedTarget) {
             const refusal = vaultRefusal(
               unreachable ? 'vault-unreachable' : 'vault-refused',
             )
@@ -3488,9 +3612,14 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         if (oldest !== undefined) unplacedTurns.delete(oldest)
       }
     },
+    interruptSession(sessionId) {
+      stopLimitWaits(sessionId, 'cancelled')
+    },
     dispose: () => {
       for (const waits of activeWaits.values())
         for (const end of waits) end('abandoned')
+      for (const sessionId of limitWaits.keys())
+        stopLimitWaits(sessionId, 'abandoned')
       unplacedTurns.clear()
       routingTurns.clear()
       heldTurns.clear()

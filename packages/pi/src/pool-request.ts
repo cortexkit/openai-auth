@@ -149,6 +149,11 @@ export interface PiVaultRetry {
   identity: string | undefined
   accountKey: AccountKey | undefined
   requestId?: string
+  /**
+   * Routing named this account without a hold, so it's routing's pick: only
+   * the person's own minimum can still stop it, not the plugin's quota plan.
+   */
+  picked?: true
 }
 
 type PiVaultDecision =
@@ -194,7 +199,6 @@ export interface PiRouteContext<A extends RouteAttempt> {
   afterVaultLimit?(
     account: RouteAccount,
     feedback: VaultRoutingFeedback,
-    routing: PoolRoutingInput,
   ): Promise<PiVaultDecision | undefined>
   /** The session pin ledger: decides (and, when asked, records) a session's pin. */
   placePin(input: StickyPinPlacement): { accountId: string } | undefined
@@ -562,11 +566,7 @@ async function settleAfterSend<A extends RouteAttempt>(
   attempt: A,
 ): Promise<PiRouteResult<A> | undefined> {
   if (!ctx.cancelled?.() && attempt.vaultFeedback && ctx.afterVaultLimit) {
-    const decision = await ctx.afterVaultLimit(
-      account,
-      attempt.vaultFeedback,
-      routingInput(ctx, ctx.accounts()),
-    )
+    const decision = await ctx.afterVaultLimit(account, attempt.vaultFeedback)
     if (decision) return decision
   }
   // Asking vault routing can take a while, so the caller may cancel meanwhile.

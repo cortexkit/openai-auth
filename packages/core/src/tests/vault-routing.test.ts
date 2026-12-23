@@ -1,10 +1,12 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import type { QuotaReceipt } from '@cortexkit/common-auth/claustrum'
 import * as routingClient from '@cortexkit/common-auth/routing-accessor'
+import type { AccountStorage } from '../accounts'
 import {
   chooseVaultRouting,
   reportVaultRouting,
   reportVaultRoutingLimit,
+  settleRoutedReading,
   startVaultRoutingWait,
 } from '../vault-routing'
 
@@ -364,7 +366,6 @@ test.each([
     expect(
       await chooseVaultRouting({
         ...request,
-        eligibleIds: ['route-b'],
         wait: {
           activity: {
             accountKey,
@@ -412,7 +413,6 @@ test('a continue hold beyond the remaining cache lifetime is refused', async () 
     await chooseVaultRouting({
       ...request,
       fresh: false,
-      eligibleIds: ['route-b'],
       continuation: {
         previousId: 'route-a',
         exhausted: {
@@ -469,43 +469,228 @@ test('a cancelled continuation discards a late routing choice', async () => {
   )
 })
 
-test('a continue asks with the held route but does not offer confirmed exhausted alternatives', async () => {
+const continuation = (now: number) => ({
+  previousId: 'route-a',
+  after: 'earlier-question',
+  exhausted: {
+    accountId: 'account-a',
+    credentialId: 'credential-a',
+    limitWindow: 'five_hour' as const,
+    observedAtMs: now,
+  },
+})
+
+test('a continue offers accounts the plugin marked as used up, but none below the minimum', async () => {
   const request = input()
-  const alternate = request.routing.rows[1]!.quota
-  Object.assign(alternate, {
-    budget: { kind: 'reading', reached: false, checkedAt: request.routing.now },
+  const [first, second] = request.routes
+  request.routes.push({
+    id: 'route-c',
+    identity: 'account-c',
+    credentialId: 'credential-c',
   })
-  Object.assign(alternate.limits[0]!, {
+  request.routing.rateLimitMarks.set('route-b', request.routing.now + 60_000)
+  Object.assign(request.routing.rows[1]!.quota.limits[0]!, {
     usedPercent: 100,
-    resetsAt: new Date(request.routing.now + 60000).toISOString(),
+    resetsAt: new Date(request.routing.now + 60_000).toISOString(),
   })
-  const accountFor = mock(async (_ask: unknown) => ({
-    account_id: 'account-b',
-  }))
-  Reflect.set(globalThis, key, () => ({ accountFor }))
+  request.routing.killswitch.set('route-a', false).set('route-c', false)
+  const { asks } = selectionAnswers([{ account_id: 'account-b' }])
   expect(
     await chooseVaultRouting({
       ...request,
-      eligibleIds: ['route-b'],
-      continuation: {
-        previousId: 'route-a',
-        exhausted: {
-          accountId: 'account-a',
-          credentialId: 'credential-a',
-          limitWindow: 'five_hour',
-          observedAtMs: request.routing.now,
+      continuation: continuation(request.routing.now),
+    }),
+  ).toBe('route-b')
+  expect(asks[0]).toMatchObject({
+    candidates: {
+      // The exhausted account itself stays: routing has to be able to name it.
+      accounts: [first, second].map((route) => ({
+        account_id: route?.identity,
+        credential_id: route?.credentialId,
+      })),
+    },
+  })
+})
+
+test('a continue waits for a saved reset, reading the accounts again before each question', async () => {
+  const request = input()
+  const { now } = request.routing
+  const saved = {
+    refused: {
+      code: 'concurrency_full',
+      reason: 'saved_reset',
+      resets_at_ms: now + 5_000,
+    },
+  }
+  const { asks } = selectionAnswers([saved, saved, { account_id: 'account-a' }])
+  const waits: unknown[] = []
+  const offers = [
+    [{ ...request.routes[0]!, credentialId: 'renewed' }, request.routes[1]!],
+    [{ ...request.routes[0]!, credentialId: 'renewed' }],
+  ]
+  expect(
+    await chooseVaultRouting({
+      ...request,
+      requestId: 'question',
+      continuation: continuation(now),
+      // No same-account wait is allowed; waiting for capacity ignores that.
+      wait: { maxSameAccountWait: 0 },
+      capacityWait: {
+        now: () => now,
+        sleep: async (ms, _signal, details) => {
+          waits.push([ms, details])
+        },
+      },
+      currentOffer: async () => ({
+        routes: offers.shift()!,
+        routing: request.routing,
+      }),
+    }),
+  ).toBe('route-a')
+  expect(waits).toEqual(
+    Array(2).fill([5_000, { reason: 'capacity', cause: 'saved_reset' }]),
+  )
+  expect(asks).toHaveLength(3)
+  for (const ask of asks)
+    expect(ask).toMatchObject({
+      mode: 'continue',
+      request_id: 'question',
+      after: 'earlier-question',
+      waits_for_capacity: true,
+    })
+  expect(
+    asks.map((ask) =>
+      (
+        ask.candidates as { accounts: { credential_id: string }[] }
+      ).accounts.map((account) => account.credential_id),
+    ),
+  ).toEqual([
+    ['credential-a', 'credential-b'],
+    ['renewed', 'credential-b'],
+    ['renewed'],
+  ])
+})
+
+test('a hold answered after a capacity wait is judged by the cache life left then', async () => {
+  const request = input()
+  let now = request.routing.now
+  const accountKey = {
+    namespace: 'vault',
+    accountId: 'route-a',
+    incarnation: '1',
+  }
+  selectionAnswers([
+    { refused: { code: 'concurrency_full', resets_at_ms: now + 40_000 } },
+    { account_id: 'account-a', hold: { retry_after_ms: 30_000 } },
+  ])
+  expect(
+    await chooseVaultRouting({
+      ...request,
+      continuation: continuation(now),
+      wait: {
+        activity: { accountKey, lastAcceptedAt: now, ttlMs: 60_000 },
+        accountKey,
+        maxSameAccountWait: 'max',
+      },
+      capacityWait: {
+        now: () => now,
+        sleep: async (ms) => {
+          now += ms
         },
       },
     }),
-  ).toBeUndefined()
-  expect(accountFor).toHaveBeenCalledWith(
-    expect.objectContaining({
-      candidates: expect.objectContaining({
-        accounts: [{ account_id: 'account-a', credential_id: 'credential-a' }],
-      }),
+  ).toEqual({ refused: { code: 'account_selection_refused' } })
+})
+
+const usedUp = (now: number, credits = false) => ({
+  limits: [
+    {
+      scope: 'all',
+      label: 'primary',
+      kind: 'reading' as const,
+      checkedAt: now - 1_000,
+      usedPercent: 100,
+      windowMinutes: 300,
+      resetsAt: new Date(now + 3_600_000).toISOString(),
+    },
+  ],
+  ...(credits
+    ? {
+        credits: {
+          kind: 'reading' as const,
+          checkedAt: now - 1_000,
+          hasCredits: true,
+          unlimited: true,
+        },
+      }
+    : {}),
+})
+const minimum = {
+  version: 1,
+  accounts: [],
+  killswitch: {
+    enabled: true,
+    schema: 'floors-v1',
+    defaults: { primary: 25, secondary: 0 },
+  },
+} as AccountStorage
+
+test.each([
+  ['below the minimum', minimum, false],
+  ['served by prepaid credits', null, true],
+] as const)(
+  'a routed account that its old reading puts %s waits for the new reading',
+  async (_case, settings, credits) => {
+    const now = Date.now()
+    const route = { id: 'route-a', quota: usedUp(now, credits) }
+    const requested: string[] = []
+    const ends: boolean[] = []
+    await settleRoutedReading({
+      route: () => route,
+      settings: async () => settings,
+      now: () => now,
+      requestReading: async (id) => {
+        requested.push(id)
+        route.quota.limits[0]!.usedPercent = 0
+      },
+      startWait: () => (resumed) => ends.push(resumed),
+    })
+    expect(requested).toEqual(['route-a'])
+    expect(ends).toEqual([true])
+  },
+)
+
+test('a routed account whose reading blocks nothing is used at once', async () => {
+  const now = Date.now()
+  const requestReading = mock(() => {})
+  await settleRoutedReading({
+    route: () => ({ id: 'route-a', quota: usedUp(now) }),
+    settings: async () => null,
+    now: () => now,
+    requestReading,
+  })
+  expect(requestReading).not.toHaveBeenCalled()
+})
+
+test('aborting ends the wait for a routed reading at once', async () => {
+  const now = Date.now()
+  const controller = new AbortController()
+  const reason = new Error('stopped by the user')
+  const ends: boolean[] = []
+  await expect(
+    settleRoutedReading({
+      route: () => ({ id: 'route-a', quota: usedUp(now) }),
+      settings: async () => minimum,
+      now: () => now,
+      requestReading: () => {
+        controller.abort(reason)
+        return new Promise(() => {})
+      },
+      signal: controller.signal,
+      startWait: () => (resumed) => ends.push(resumed),
     }),
-    expect.anything(),
-  )
+  ).rejects.toBe(reason)
+  expect(ends).toEqual([false])
 })
 
 test.each([
@@ -575,7 +760,7 @@ test.each([
   }
 })
 
-test.each(['killswitch', 'refused', 'not-in-request'])(
+test.each(['killswitch', 'refused'])(
   '%s account cannot be admitted by fleet advice',
   async (kind) => {
     Reflect.set(globalThis, key, () => ({
@@ -584,12 +769,7 @@ test.each(['killswitch', 'refused', 'not-in-request'])(
     const request = input()
     if (kind === 'killswitch') request.routing.killswitch.set('route-b', false)
     if (kind === 'refused') request.routes.pop()
-    expect(
-      await chooseVaultRouting({
-        ...request,
-        eligibleIds: kind === 'not-in-request' ? ['route-a'] : undefined,
-      }),
-    ).toBeUndefined()
+    expect(await chooseVaultRouting(request)).toBeUndefined()
   },
 )
 
@@ -615,7 +795,13 @@ test.each(['local', 'warm', 'retry', 'no-session', 'no-candidates', 'blocked'])(
         routes: kind === 'no-candidates' ? [] : request.routes,
         routing:
           kind === 'blocked'
-            ? { ...request.routing, rows: [] }
+            ? {
+                ...request.routing,
+                killswitch: new Map([
+                  ['route-a', false],
+                  ['route-b', false],
+                ]),
+              }
             : request.routing,
         request: {
           ...request.request,

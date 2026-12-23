@@ -106,7 +106,7 @@ test('session deletion arrives through a filtered subscription and forgets the s
   try {
     // The installer takes deletion and, in a separate subscription so one
     // refused stream can't stop the other, the run-end events that release
-    // held retries; setup's own loop takes only deletion.
+    // held retries; setup's own loop takes deletion and interruption.
     const requested = subscribe.mock.calls.map(
       ([options]) =>
         (options as { types?: readonly string[] } | undefined)?.types ?? [],
@@ -118,7 +118,7 @@ test('session deletion arrives through a filtered subscription and forgets the s
         'session.execution.failed',
         'session.execution.interrupted',
       ],
-      ['session.deleted'],
+      ['session.deleted', 'session.execution.interrupted'],
     ])
     const filtered = subscribe.mock.calls.find(([options]) =>
       (options as { types?: readonly string[] } | undefined)?.types?.includes(

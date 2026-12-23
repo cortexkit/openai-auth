@@ -1604,17 +1604,20 @@ async function initializeOpenAIAuth(
   setupTrace('after installControlPlane', directory)
 
   // A deleted session's pin, remembered account, mirror and keep-warm target
-  // go with it. The host filters the subscription at its bus, so all other
-  // bus traffic is never encoded for this listener. Hosts that predate the
-  // filter ignore it and deliver everything; the check below still applies.
+  // go with it. An interrupted run ends its wait for an account. The host
+  // filters the subscription at its bus, so all other bus traffic is never
+  // encoded for this listener. Hosts that predate the filter ignore it and
+  // deliver everything; the checks below still apply.
   const abort = new AbortController()
   cleanup.defer('session events', () => abort.abort())
   void (async () => {
     try {
       for await (const event of ctx.event.subscribe({
-        types: ['session.deleted'],
+        types: ['session.deleted', 'session.execution.interrupted'],
         signal: abort.signal,
       })) {
+        if (event.type === 'session.execution.interrupted')
+          openai.interruptSession(event.data.sessionID)
         if (event.type === 'session.deleted') {
           openai.forgetSession(event.data.sessionID)
           cacheKeep.forget(event.data.sessionID)
@@ -1623,7 +1626,7 @@ async function initializeOpenAIAuth(
       }
     } catch (error) {
       if (!abort.signal.aborted)
-        log.warn('stopped listening for session deletion', {
+        log.warn('stopped listening for session events', {
           error: error instanceof Error ? error.message : String(error),
         })
     }
