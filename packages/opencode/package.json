@@ -75,7 +75,7 @@
     "@cortexkit/claustrum-client": "^0.27.2",
     "@cortexkit/private-files": "^0.2.2",
     "@cortexkit/subc-client": "^0.29.0",
-    "@opentui/core": ">=0.9.13",
+    "@opentui/core": ">=0.9.19",
     "@opentui/solid": ">=0.9.13",
     "ai": "^7.1.5",
     "jsonc-parser": "^3.3.1",
