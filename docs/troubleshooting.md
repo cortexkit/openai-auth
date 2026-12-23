@@ -7,7 +7,7 @@ The OpenCode plugin writes a leveled, secret-redacting, size-rotating log:
 | Setting | Where | Default | Purpose |
 | --- | --- | --- | --- |
 | Log level | Diagnostics section of the plugin's [`/openai` slash-command menu](commands.md#the-openai-command) or `OPENCODE_OPENAI_AUTH_LOG_LEVEL` | `info` | One of `error`, `warn`, `info`, `debug`, `trace`. The menu changes it immediately, without a restart, and saves it. |
-| Log file | `OPENCODE_OPENAI_AUTH_LOG_FILE` | OS temp dir: `opencode-openai-auth.log` (Windows: `opencode-openai-auth/opencode-openai-auth.log` inside the temp dir) | Destination file. It rotates at 5 MB, keeping three older generations. On Windows, a custom path must be in a folder only that user can access. A refused write drops log lines, not requests or commands; shutdown warns at most once. |
+| Log file | `OPENCODE_OPENAI_AUTH_LOG_FILE` | `opencode-openai-auth.log`, on Linux in `~/.local/state/cortexkit/openai-auth/` (or `$XDG_STATE_HOME/cortexkit/openai-auth/`), on macOS in the OS temp dir. On Windows `opencode-openai-auth/opencode-openai-auth.log` in the OS temp dir | Destination file. It rotates at 5 MB, keeping three older generations. On Windows, a custom path must be in a folder only that user can access. A refused write drops log lines, not requests or commands; shutdown warns at most once. |
 
 Token values and authorization and cookie headers are redacted from the log. Conversation and request bodies are never written to it; request dumps are a separate, explicit opt-in.
 
@@ -21,7 +21,7 @@ CORTEXKIT_OPENAI_AUTH_DUMP=1 opencode
 
 On Windows, the one-run command is `cmd /c "set CORTEXKIT_OPENAI_AUTH_DUMP=1&& opencode"`.
 
-Dumps produce `.body.json`, `.meta.json` and, when request metadata is available, `.request.json` files. By default they go into `opencode-openai-auth-dumps` in the OS temporary directory. To choose a directory, set `dump_dir` in shared settings (`dumpDir` in a legacy store) or use `OPENCODE_OPENAI_AUTH_DUMP_DIR`.
+Dumps produce `.body.json`, `.meta.json` and, when request metadata is available, `.request.json` files. By default they go into `opencode-openai-auth-dumps`, on Linux in `~/.local/state/cortexkit/openai-auth/` and on macOS and Windows in the OS temporary directory. To choose a directory, set `dump_dir` in shared settings (`dumpDir` in a legacy store) or use `OPENCODE_OPENAI_AUTH_DUMP_DIR`.
 
 OpenCode 1 and 2 share a default **512 MiB** dump retention cap. To change it, set `dump_max_bytes` in shared settings (`dumpMaxBytes` in a legacy store) or use `OPENCODE_OPENAI_AUTH_DUMP_MAX_BYTES`. Use a nonnegative integer byte count; `0` disables cleanup. Invalid values use the default with one warning. The background sweep evicts the oldest whole dumps, at most once every five minutes after successful writes. Recent dumps are protected for one minute, and the newest write is kept, so usage can exceed the cap. Another eligible successful write must trigger a sweep to reclaim excess bytes; while idle, the excess can persist. Unrelated files are not removed. The Diagnostics dump line shows the directory's current size and cap when you open `/openai`; it does not scan the directory during requests. See [Configuration](configuration.md#opencode-transport-and-diagnostics-settings) for default paths on Linux, macOS and Windows.
 

@@ -9,7 +9,7 @@
 // file value; otherwise the default.
 
 import { readFileSync, statSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
   type AccountStorage,
@@ -25,6 +25,7 @@ import {
   type SettingsView,
   unreadSettingsView,
 } from '@cortexkit/openai-auth-core/settings-snapshot'
+import { defaultDiagnosticsDir } from './diagnostics-dir'
 import { createLogger } from './logger'
 import { PackageVersion } from './version'
 
@@ -293,7 +294,7 @@ function resolve(configPath: string): ResolvedSettings {
       process.env[ENV.dumpDir]?.trim() ||
       (typeof config.dumpDir === 'string' && config.dumpDir.trim()
         ? config.dumpDir.trim()
-        : join(tmpdir(), 'opencode-openai-auth-dumps')),
+        : join(defaultDiagnosticsDir(), 'opencode-openai-auth-dumps')),
     dumpMaxBytes: resolveDumpMaxBytes(config.dumpMaxBytes),
     codexApiEndpoint: resolveCodexEndpoint(config.codexApiEndpoint),
   }

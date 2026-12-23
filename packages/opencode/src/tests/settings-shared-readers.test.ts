@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as fs from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { openSettings } from '@cortexkit/common-auth/settings'
 import {
@@ -34,6 +33,7 @@ import {
   routableRows,
   servePoolRequest,
 } from '../core/pool-request'
+import { defaultDiagnosticsDir } from '../diagnostics-dir'
 import { flushForTest } from '../logger'
 import { type PoolRowSeed, quotaMap, seedPool } from './fixtures/pool-install'
 
@@ -284,11 +284,11 @@ describe('shared OpenCode transport readers', () => {
   })
 
   it.each([undefined, '', '   '])(
-    'resolves dump directory %j to the named temporary folder',
+    'resolves dump directory %j to the default folder',
     async (dumpDir) => {
       await shared(dumpDir === undefined ? {} : { dump_dir: dumpDir })
       expect(getSettings().dumpDir).toBe(
-        join(tmpdir(), 'opencode-openai-auth-dumps'),
+        join(defaultDiagnosticsDir(), 'opencode-openai-auth-dumps'),
       )
     },
   )
@@ -370,7 +370,7 @@ describe('shared OpenCode transport readers', () => {
       rawWebSocket: false,
       responsesLite: false,
       dump: false,
-      dumpDir: join(tmpdir(), 'opencode-openai-auth-dumps'),
+      dumpDir: join(defaultDiagnosticsDir(), 'opencode-openai-auth-dumps'),
       dumpMaxBytes: DEFAULT_DUMP_MAX_BYTES,
       codexApiEndpoint: DEFAULT_CODEX_API_ENDPOINT,
     })
