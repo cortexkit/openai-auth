@@ -6,7 +6,10 @@ import {
   mergeQuotaObservation,
   type QuotaObservation,
 } from '@cortexkit/common-auth/quota'
-import type { PoolRow } from '@cortexkit/common-auth/store'
+import type {
+  OpenPoolStoreOptions,
+  PoolRow,
+} from '@cortexkit/common-auth/store'
 import {
   buildRefreshOperationError,
   hashRefreshToken,
@@ -16,6 +19,44 @@ import {
 const LOCAL_REFRESH_RETRY_MS = 30_000
 const PENDING_OBSERVATIONS_PER_ROW = 8
 const PENDING_OBSERVATION_MAX_AGE_MS = 30 * 60_000
+
+/**
+ * Longest a pool source's shutdown waits for writes that own a store lock:
+ * the same two seconds common-auth gives background vault work at shutdown.
+ */
+export const POOL_LOCK_RELEASE_WAIT_MS = 2_000
+
+/**
+ * Counts the lock files this process's pool stores own. A process that exits
+ * with one leaves it behind, and every other process must then wait until it
+ * expires (10 seconds). `PoolStore.close()` doesn't rule that out: it returns
+ * once its queued quota is written, which can be before that write has given
+ * its locks back, and it doesn't wait for a token refresh or a quota poll.
+ */
+export class HeldPoolLocks {
+  private held = 0
+  private readonly waiting = new Set<() => void>()
+
+  /** The `onLockEvent` of every store whose locks are counted. */
+  readonly observe: NonNullable<OpenPoolStoreOptions['onLockEvent']> = ({
+    type,
+  }) => {
+    if (type === 'acquired') this.held++
+    else if (type === 'released') this.held--
+    if (this.held > 0) return
+    for (const resolve of this.waiting) resolve()
+    this.waiting.clear()
+  }
+
+  /**
+   * Resolves once no lock is owned. An operation still waiting for its first
+   * lock isn't counted, so a lock another process holds never delays this.
+   */
+  released(): Promise<void> {
+    if (this.held === 0) return Promise.resolve()
+    return new Promise((resolve) => this.waiting.add(resolve))
+  }
+}
 
 export type PoolRefreshBackoff = {
   nextRetryAt: number

@@ -1,10 +1,55 @@
 import { describe, expect, it, spyOn } from 'bun:test'
-import { rmSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
+import { lockPathFor } from '@cortexkit/common-auth/fs'
 import * as poolStores from '@cortexkit/common-auth/store'
 import { PoolAccountSource } from '../core/pool-account-source'
 import { poolFiles, seedPool } from './fixtures/opencode2-host'
 
 describe('pool source disposal', () => {
+  it('waits for a quota write that still owns the store locks', async () => {
+    const files = poolFiles()
+    seedPool(files, 'main-first', [{ id: 'main' }])
+    const writing = Promise.withResolvers<void>()
+    const finishWrite = Promise.withResolvers<void>()
+    const source = new PoolAccountSource({
+      paths: files.paths,
+      refreshProvider: async () => {
+        throw new Error('no refresh expected')
+      },
+      pullQuota: async () => ({
+        checkedAt: Date.now(),
+        readings: [{ label: 'primary', usedPercent: 1 }],
+      }),
+      store: {
+        onStep: async (step) => {
+          if (step !== 'after-config-write') return
+          writing.resolve()
+          await finishWrite.promise
+        },
+      },
+    })
+    let closing: Promise<void> | undefined
+    try {
+      await source.load()
+      await writing.promise
+      let closed = false
+      closing = source.dispose().then(() => {
+        closed = true
+      })
+      await source.poolStore().close()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(closed).toBe(false)
+      finishWrite.resolve()
+      await closing
+      expect(existsSync(lockPathFor(files.configPath, 'save'))).toBe(false)
+    } finally {
+      finishWrite.resolve()
+      await closing
+      await source.dispose()
+      rmSync(files.dir, { recursive: true, force: true })
+    }
+  })
+
   it('settled joins a read that exceeded the request budget', async () => {
     const files = poolFiles()
     seedPool(files, 'main-first', [{ id: 'main' }])

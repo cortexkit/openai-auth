@@ -46,12 +46,14 @@ import {
   applyPendingPoolObservations,
   type PoolRefreshBackoff as BackoffEntry,
   poolFileKey as fileKey,
+  HeldPoolLocks,
   hashRefreshToken,
   mergePoolObservation,
   nextPoolRefreshBackoff,
   type OAuthQuotaSnapshot,
   poolOAuthAccess as oauthAccess,
   type PoolPendingObservation as PendingObservation,
+  POOL_LOCK_RELEASE_WAIT_MS,
   poolRefreshBackoffFor,
   refreshBeforeExpiryMs,
   rememberPoolObservation,
@@ -98,6 +100,8 @@ export interface PiPoolSourceDeps {
   now?: () => number
   readBudgetMs?: number
   pullRetryMs?: number
+  /** Overrides `POOL_LOCK_RELEASE_WAIT_MS`, the longest `dispose` takes (tests). */
+  disposeWaitMs?: number
   /** Pass-through store options (tests). */
   store?: Partial<
     Pick<
@@ -178,6 +182,7 @@ export class PiPoolSource {
   private store: (AccountPaths & { store: PoolStore }) | undefined
   private immediateStore: typeof this.store
   private readonly stores = new Set<PoolStore>()
+  private readonly locks = new HeldPoolLocks()
   private disposal: Promise<void> | undefined
   private initializing:
     | { configPath: string; promise: Promise<void> }
@@ -275,6 +280,7 @@ export class PiPoolSource {
         })
       },
       logger: this.log,
+      onLockEvent: this.locks.observe,
       ...this.deps.store,
       onStep: async (step, info) => {
         await this.deps.store?.onStep?.(step, info)
@@ -483,6 +489,10 @@ export class PiPoolSource {
       })
       throw error
     }
+    // Recording the reading would take the store's locks again, which this
+    // process may not live to release.
+    if (this.disposed)
+      throw new Error('the quota poll ended after the pool was closed')
     this.pollOutcomes.set(request.id, { id: request.id, ok: true })
     const row = this.snapshot.rows.find((r) => r.id === request.id)
     if (
@@ -683,7 +693,10 @@ export class PiPoolSource {
             ? { identity: outcome.identity }
             : {}),
         }))
-        await this.restampSeat(id, outcome, refreshedEpoch, paths)
+        // The restamp is a second locked write; after shutdown began it is left
+        // to the next refresh, like one that failed.
+        if (!this.disposed)
+          await this.restampSeat(id, outcome, refreshedEpoch, paths)
         return
       }
       if (outcome.status === 'identity-contradicted') {
@@ -843,13 +856,23 @@ export class PiPoolSource {
     return this.deps.vaultMode?.() === true
   }
 
-  /** Stop admission, submit accepted snapshots, then drain each serving store. */
+  /**
+   * Stop admission, submit accepted snapshots, drain each serving store, then
+   * let every write that already owns a store lock finish and release it, so
+   * the next Pi doesn't wait for the lock to expire. A write still waiting for
+   * its first lock is dropped. Takes at most `POOL_LOCK_RELEASE_WAIT_MS`.
+   */
   dispose(): Promise<void> {
     this.disposed = true
-    this.disposal ??= (async () => {
-      await Promise.allSettled([...this.writes.values()])
-      await Promise.all([...this.stores].map((store) => store.close()))
-    })()
+    this.disposal ??= settleWithinBudget(
+      (async () => {
+        await Promise.allSettled([...this.writes.values()])
+        await Promise.all([...this.stores].map((store) => store.close()))
+        await this.locks.released()
+      })(),
+      this.deps.disposeWaitMs ?? POOL_LOCK_RELEASE_WAIT_MS,
+      () => undefined,
+    )
     return this.disposal
   }
 

@@ -49,6 +49,7 @@ import {
   chatgptWorkspaceOf,
   extractChatgptSeatFromClaims,
   poolFileKey as fileKey,
+  HeldPoolLocks,
   hashRefreshToken,
   mergePoolObservation,
   nextPoolRefreshBackoff,
@@ -56,6 +57,7 @@ import {
   type OpenAiLimitsRequest,
   poolOAuthAccess as oauthAccess,
   type PoolPendingObservation as PendingObservation,
+  POOL_LOCK_RELEASE_WAIT_MS,
   parseJwtClaims,
   poolLimitsBinding,
   poolRefreshBackoffFor,
@@ -244,6 +246,7 @@ export class PoolAccountSource {
     | undefined
   private immediateStore: typeof this.store
   private readonly stores = new Set<PoolStore>()
+  private readonly locks = new HeldPoolLocks()
   private disposal: Promise<void> | undefined
   private readonly refreshing = new Map<string, Promise<void>>()
   private readonly backoff = new Map<string, BackoffEntry>()
@@ -391,6 +394,7 @@ export class PoolAccountSource {
         })
       },
       logger: this.log,
+      onLockEvent: this.locks.observe,
       ...this.deps.store,
       onStep: async (step, info) => {
         await this.deps.store?.onStep?.(step, info)
@@ -1154,13 +1158,18 @@ export class PoolAccountSource {
   // Lifecycle
   // -------------------------------------------------------------------------
 
-  /** Stop admission, submit accepted snapshots, then drain each serving store. */
+  /**
+   * Stop admission, submit accepted snapshots, drain each serving store, then
+   * give writes that already own a store lock a bounded time to release it, so
+   * the next process doesn't wait for the lock to expire.
+   */
   dispose(): Promise<void> {
     this.disposed = true
     this.disposal ??= (async () => {
       await Promise.allSettled([...this.writes.values()])
       await Promise.all([...this.retiredLimits, this.limits?.owner.dispose()])
       await Promise.all([...this.stores].map((store) => store.close()))
+      await settlesWithin(this.locks.released(), POOL_LOCK_RELEASE_WAIT_MS)
     })()
     return this.disposal
   }
