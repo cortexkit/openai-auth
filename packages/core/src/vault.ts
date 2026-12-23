@@ -837,7 +837,9 @@ export class OpenAiVault {
     const observation = observationFromSnapshot(snapshot, checkedAt, complete)
     if (!observation) return Promise.resolve()
     return this.#consumer.recordQuota(routeId, observation, receipt).then(
-      () => {},
+      (kept) => {
+        if (!kept) log.debug('vault quota reading not kept', { routeId })
+      },
       (error: unknown) => this.#fail('vault quota write failed', error),
     )
   }
