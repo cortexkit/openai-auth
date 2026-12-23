@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { poolFiles, seedPool } from './fixtures/opencode2-host'
@@ -60,6 +61,8 @@ function start(
     OPENCODE_OPENAI_AUTH_FILE: files.configPath,
     OPENCODE_OPENAI_AUTH_STATE_FILE: files.statePath,
     OPENCODE_OPENAI_AUTH_LOG_FILE: logFile,
+    // The menu shows this path; by default it is in each root's own state home.
+    OPENCODE_OPENAI_AUTH_DUMP_DIR: join(tmpdir(), 'no-dumps'),
     OPENCODE_OPENAI_AUTH_MODELS_CACHE: join(root, 'models.json'),
     OPENCODE_OPENAI_AUTH_SIDEBAR_STATE_FILE: join(root, 'sidebar.json'),
     CLAUSTRUM_SUBC_CONNECTION: join(root, 'no-vault.json'),

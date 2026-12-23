@@ -18,6 +18,7 @@ import {
   parseLogLevel,
   setupLogger,
 } from '@cortexkit/openai-auth-core/tui-support'
+import { defaultDiagnosticsDir } from './diagnostics-dir'
 
 export {
   applySettingsLogLevel,
@@ -35,7 +36,7 @@ export function getLogFile(): string {
     process.env.OPENCODE_OPENAI_AUTH_LOG_FILE ??
     (process.platform === 'win32'
       ? join(tmpdir(), 'opencode-openai-auth', 'opencode-openai-auth.log')
-      : join(tmpdir(), 'opencode-openai-auth.log'))
+      : join(defaultDiagnosticsDir(), 'opencode-openai-auth.log'))
   )
 }
 

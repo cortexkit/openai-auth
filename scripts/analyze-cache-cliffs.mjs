@@ -3,10 +3,14 @@
 import { Database } from 'bun:sqlite'
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
+import { defaultDiagnosticsDir } from '../packages/opencode/src/diagnostics-dir.ts'
 
-const DEFAULT_DUMP_DIR = join(tmpdir(), 'opencode-openai-auth-dumps')
+const DEFAULT_DUMP_DIR = join(
+  defaultDiagnosticsDir(),
+  'opencode-openai-auth-dumps',
+)
 
 const args = parseArgs(process.argv.slice(2))
 const sessionID = args.session ?? args.s
