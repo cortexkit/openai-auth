@@ -90,6 +90,7 @@ import {
   chatgptSeatOfToken,
   chatgptWorkspaceOf,
   chooseVaultRouting,
+  codexFrameHeaders,
   codexRequestURL,
   decideOpenAiLimit,
   decideOpenAiTerminal,
@@ -649,28 +650,6 @@ function routedFrameLimit(
     429,
     reading,
   )
-}
-
-function frameRoutingHeaders(
-  initial: Headers | undefined,
-  body: Record<string, unknown>,
-): Headers {
-  const headers = new Headers(initial)
-  if (isRecord(body.headers)) {
-    for (const [key, value] of Object.entries(body.headers)) {
-      if (
-        ['retry-after', 'retry-after-ms'].includes(key.toLowerCase()) &&
-        (typeof value === 'string' || typeof value === 'number')
-      ) {
-        try {
-          headers.set(key, String(value))
-        } catch {
-          // Invalid frame headers must not suppress the refusal itself.
-        }
-      }
-    }
-  }
-  return headers
 }
 
 /** Quota from the `x-codex-*` response headers; undefined when there are none. */
@@ -3223,7 +3202,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       ) {
         let headers: Headers | undefined
         const readHeaders = () =>
-          (headers ??= frameRoutingHeaders(
+          (headers ??= codexFrameHeaders(
             routingResponses.get(attempt)?.headers,
             event,
           ))
@@ -3475,7 +3454,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           isRecord(body) &&
           vaultRoutingStreamFailed(body)
         ) {
-          const headers = frameRoutingHeaders(response?.headers, body)
+          const headers = codexFrameHeaders(response?.headers, body)
           const feedback = reportVaultRouting(attempt.sessionID, data.receipt, {
             ...metadata,
             status: limit.status,

@@ -2397,6 +2397,20 @@ test.each([
     resetAfterMs: 600_000_000,
   },
   {
+    transport: 'ws',
+    // The window is named only in the headers inside the frame.
+    frame: {
+      type: 'error',
+      error: { type: 'usage_limit_reached', resets_in_seconds: 600_000 },
+      headers: {
+        'X-Codex-Primary-Used-Percent': '100',
+        'X-Codex-Primary-Window-Minutes': '10080',
+      },
+    },
+    code: undefined,
+    resetAfterMs: 600_000_000,
+  },
+  {
     transport: 'sse',
     frame: { type: 'error', error: { code: 'rate_limit_exceeded' } },
     code: 'rate_limit_exceeded',

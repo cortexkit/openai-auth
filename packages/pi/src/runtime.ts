@@ -60,6 +60,7 @@ import {
   chatgptWorkspaceOf,
   chooseVaultRouting,
   classifyOpenAiLimitBody,
+  codexFrameHeaders,
   codexRefreshFn,
   createLogger,
   createSessionActivityStore,
@@ -2223,10 +2224,21 @@ export class PiOpenAIRuntime {
           // The bound WebSocket records quota before pi-ai dispatches this callback.
           if (httpStatus !== undefined || !useWebSocketShim)
             mergeReading(this.recordQuotaEvent(quotaDispatch, event))
+          // Over WebSocket, the provider refuses a request with an `error`
+          // frame that carries the status and headers of the HTTP refusal.
+          if (
+            isRecord(event) &&
+            event.type === 'error' &&
+            isRecord(event.headers)
+          ) {
+            headers = codexFrameHeaders(headers, event)
+            this.recordHeaders(quotaDispatch, Object.fromEntries(headers))
+            mergeReading(normalizeQuotaHeaders(headers))
+          }
           if (
             accountKey &&
             isRecord(event) &&
-            event.type === 'response.failed'
+            (event.type === 'response.failed' || event.type === 'error')
           ) {
             const signal = classifyOpenAiLimitBody({
               account: accountKey,

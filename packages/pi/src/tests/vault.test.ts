@@ -726,6 +726,102 @@ describe('Pi waits for a saved reset after a limit', () => {
     },
   )
 
+  // Pi's default transport. The frame is the backend's refusal as recorded,
+  // with the window in the body, in the headers, or in both.
+  test.each([
+    ['the body', { limit_window_minutes: 300 }, {}],
+    ['the headers', {}, { 'X-Codex-Primary-Window-Minutes': '300' }],
+  ])(
+    'over WebSocket, a refusal that names its window in %s waits too',
+    async (_where, inBody, inHeaders) => {
+      const resetsAt = Math.floor(Date.now() / 1000) + 3_600
+      const { asks, outcomes } = limitedPlacement([
+        savedReset,
+        () => ({ account_id: 'chatgpt-live' }),
+      ])
+      const tokens: string[] = []
+      const server = Bun.serve<string>({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch(request, server) {
+          const data = request.headers.get('authorization') ?? ''
+          if (server.upgrade(request, { data })) return
+          return new Response(null, { status: 400 })
+        },
+        websocket: {
+          message(socket) {
+            tokens.push(socket.data)
+            socket.send(
+              JSON.stringify(
+                tokens.length === 1
+                  ? {
+                      type: 'error',
+                      error: {
+                        type: 'usage_limit_reached',
+                        message: 'The usage limit has been reached',
+                        plan_type: 'pro',
+                        resets_at: resetsAt,
+                        resets_in_seconds: 3_600,
+                        ...inBody,
+                      },
+                      status_code: 429,
+                      headers: {
+                        'X-Codex-Primary-Used-Percent': '100',
+                        ...inHeaders,
+                      },
+                    }
+                  : {
+                      type: 'response.completed',
+                      response: { id: 'r', status: 'completed', output: [] },
+                    },
+              ),
+            )
+          },
+        },
+      })
+      try {
+        await withHostedPlacement(
+          async (runtime) => {
+            const stream = runtime.stream(
+              { ...MODEL, baseUrl: server.url.href },
+              CONTEXT,
+              {
+                ...placementOptions,
+                transport: 'websocket-cached',
+                fetch: fakeFetch,
+                apiKey: VAULT_PLACEHOLDER_KEY,
+              },
+            )
+            const types: string[] = []
+            for await (const event of stream) types.push(event.type)
+            expect(types.at(-1)).toBe('done')
+          },
+          {},
+          {
+            installWebSocket: installRawCodexWebSocket,
+            waitForPi: async () => 'elapsed',
+          },
+        )
+        expect(tokens).toEqual([`Bearer ${live}`, `Bearer ${live}`])
+        expect(codexTokens).toEqual([])
+        expect(asks).toHaveLength(2)
+        expect(asks[0]).toMatchObject({
+          mode: 'continue',
+          waits_for_capacity: true,
+          exhausted: {
+            account: 'chatgpt-live',
+            limit_window: 'five_hour',
+            resets_at_ms: resetsAt * 1000,
+          },
+        })
+        expect(outcomes()).toEqual(['start', 'resumed'])
+      } finally {
+        closeOpenAICodexWebSocketSessions(placementOptions.sessionId)
+        await server.stop(true)
+      }
+    },
+  )
+
   test('an account this request already tried is offered and used again', async () => {
     const { asks } = limitedPlacement(
       [

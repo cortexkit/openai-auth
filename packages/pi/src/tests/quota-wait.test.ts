@@ -357,6 +357,11 @@ describe('Pi routed Codex transport limits', () => {
       'OA-58 WebSocket confirmed usage limit moves the sticky session without a fitting cache',
       'OA-58 WebSocket confirmed usage limit holds for a fitting cache',
     ],
+    [
+      'WebSocket error frame',
+      'OA-58 WebSocket error frame with a usage limit moves the sticky session without a fitting cache',
+      'OA-58 WebSocket error frame with a usage limit holds for a fitting cache',
+    ],
   ] as const) {
     for (const fitting of [false, true]) {
       test(fitting ? hold : move, async () => {
@@ -372,12 +377,18 @@ describe('Pi routed Codex transport limits', () => {
             return 'elapsed'
           },
         })
-        const frame =
-          '{"type":"response.failed","response":{"error":{"code":"usage_limit_reached","message":"provider limit on A","resets_at":1900000060}}}'
+        const refusal =
+          transport === 'WebSocket error frame'
+            ? // The backend refuses before any other frame, as on HTTP.
+              [
+                '{"type":"error","status_code":429,"error":{"type":"usage_limit_reached","message":"provider limit on A","resets_at":1900000060}}',
+              ]
+            : [
+                ...heldFrames,
+                '{"type":"response.failed","response":{"error":{"code":"usage_limit_reached","message":"provider limit on A","resets_at":1900000060}}}',
+              ]
         const framesFor = (token: string) =>
-          refusing && token === MAIN
-            ? [...heldFrames, frame]
-            : [...textFrames, completed]
+          refusing && token === MAIN ? refusal : [...textFrames, completed]
         reply = (token) => {
           if (transport === 'SSE') return withSseFrames(framesFor(token))
           if (!refusing || token !== MAIN) return ok()
@@ -392,8 +403,9 @@ describe('Pi routed Codex transport limits', () => {
             { status: 429 },
           )
         }
-        const peer =
-          transport === 'WebSocket' ? withWebSocketPeer(framesFor) : undefined
+        const peer = transport.startsWith('WebSocket')
+          ? withWebSocketPeer(framesFor)
+          : undefined
         try {
           const opts: SimpleStreamOptions = {
             sessionId,

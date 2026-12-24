@@ -1,6 +1,30 @@
 import { RESPONSES_LITE_HEADER } from './codex-lite'
 import { isRecord } from './util/record'
 
+/**
+ * The headers of a refusal that arrives inside a stream. A WebSocket has no
+ * response of its own per request, so the backend puts the quota headers of the
+ * HTTP reply into the `headers` member of its `error` frame. They replace
+ * `initial`, which is older: the headers of the handshake.
+ */
+export function codexFrameHeaders(
+  initial: Headers | undefined,
+  frame: Record<string, unknown>,
+): Headers {
+  const headers = new Headers(initial)
+  if (!isRecord(frame.headers)) return headers
+  for (const [key, value] of Object.entries(frame.headers)) {
+    if (!/^(?:retry-after(?:-ms)?|x-codex-.+)$/i.test(key)) continue
+    if (typeof value !== 'string' && typeof value !== 'number') continue
+    try {
+      headers.set(key, String(value))
+    } catch {
+      // Invalid frame headers must not suppress the refusal itself.
+    }
+  }
+  return headers
+}
+
 // Codex marks Responses Lite per transport. WebSocket requests carry a
 // request-scoped client_metadata key; HTTP requests carry a header instead.
 export function hasWebSocketResponsesLiteMetadata(
