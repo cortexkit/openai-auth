@@ -1865,8 +1865,15 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         let offered: VaultRoute[] = []
         const offer = () => {
           at = now()
+          // A reply already shown can only go on with its own account, so
+          // nobody waits here for another one.
           offered = (vault?.routes() ?? [])
-            .filter((route) => route.kind === 'oauth')
+            .filter(
+              (route) =>
+                route.kind === 'oauth' &&
+                (input.pinnedAccountId === undefined ||
+                  route.id === input.pinnedAccountId),
+            )
             .map((route) => ({ ...route, quota: route.quota }))
           const killswitch = vaultRoutingFloors(offered, storage, at)
           return { routes: offered, routing: { now: at, killswitch } }

@@ -310,9 +310,11 @@ describe('OpenCode 2 interrupted-read continuation', () => {
       expect(f.pins.snapshot()).toEqual(before)
       expect(f.pins.placementSnapshot()).toEqual(before)
       expect(f.drops).toEqual([])
+      // The continuation showed output too, so its own lost read continues.
       await f.interrupt(next)
-      expect(await f.continueStep()).toEqual({ retry: false })
-      expect(f.sameAccount).toHaveLength(1)
+      expect(await f.continueStep()).toEqual({ retry: true, delay: 1234 })
+      expect(f.sameAccount).toHaveLength(2)
+      expect(f.choices).toHaveLength(1)
     } finally {
       await f.installation.dispose()
     }

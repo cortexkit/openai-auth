@@ -2359,6 +2359,101 @@ test.each([
   },
 )
 
+test('a cut reply at its limit asks routing only for the account that showed it', async () => {
+  const at = Date.now()
+  const key = Symbol.for('cortexkit.routing')
+  const continued: Array<{ candidates?: { accounts?: unknown[] } }> = []
+  Reflect.set(globalThis, key, () => ({
+    accountFor: async (request: Record<string, unknown>) => {
+      if (request.mode === 'continue') continued.push(request)
+      return { account_id: 'account-b' }
+    },
+    report: async () => {},
+  }))
+  const env = fixture(true, 'ordered', () => at)
+  env.routes.push({
+    ...env.routes[0]!,
+    id: 'vault:c',
+    identity: 'account-c',
+    credentialId: 'credential-c',
+  })
+  const host = fakeOpenCode2Host()
+  const installation = await installOpenCode2Auth(host.ctx, env.openai.adapter)
+  env.openai.attach(installation)
+  const requestScope = scope('cut-session')
+  const headers = { authorization: `Bearer ${placeholderSecret('openai')}` }
+  const send = async () => {
+    await host.fire('model.request', {
+      ...requestScope,
+      headers: { ...headers },
+    })
+    const { request } = await host.fire('http.request', {
+      ...requestScope,
+      request: new Request('https://codex.test/v1/responses', {
+        method: 'POST',
+        body: '{}',
+        headers,
+      }),
+    })
+    return request
+  }
+  try {
+    const { response } = await host.fire('http.response', {
+      ...requestScope,
+      request: await send(),
+      response: new Response(
+        new ReadableStream<Uint8Array>({
+          start: (controller) =>
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n',
+              ),
+            ),
+          pull: (controller) => controller.error(new Error('ECONNRESET')),
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      ),
+    })
+    await expect(response.text()).rejects.toThrow()
+    const retry = (attempt: number, error: Record<string, unknown>) =>
+      host.fire('retry', {
+        ...requestScope,
+        attempt,
+        decision: { retry: true, delay: 0 },
+        error,
+      })
+    expect(
+      (await retry(2, { type: 'provider.transport', message: 'lost' })).decision
+        .retry,
+    ).toBe(true)
+    const limit = {
+      error: {
+        type: 'usage_limit_reached',
+        limit_window_minutes: 300,
+        resets_in_seconds: 600,
+      },
+    }
+    await host.fire('http.response', {
+      ...requestScope,
+      request: await send(),
+      response: Response.json(limit, { status: 429 }),
+    })
+    await retry(3, {
+      type: 'api',
+      message: JSON.stringify(limit),
+      status: 429,
+    })
+    expect(continued).toHaveLength(1)
+    expect(continued[0]?.candidates?.accounts).toEqual([
+      { account_id: 'account-b', credential_id: 'credential-b' },
+    ])
+  } finally {
+    await installation.dispose()
+    env.openai.dispose()
+    Reflect.deleteProperty(globalThis, key)
+  }
+})
+
 test.each([
   {
     transport: 'ws',
