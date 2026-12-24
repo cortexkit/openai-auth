@@ -534,8 +534,12 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
       // upgrade, so an admission 429 there is invisible to parseRateLimitSignal.
       // Fall back to HTTP — which surfaces the real status — on any upgrade
       // failure for the standard client. The raw client classifies its own
-      // upgrade 429s above and keeps its mark-and-reroute path.
-      if (OpenAIWebSocket.isUpgradeFailure(error) && !rawWebSocket) {
+      // upgrade 429s above and keeps its mark-and-reroute path. A server it
+      // could not verify is asked over HTTP too, which reports the reason.
+      if (
+        OpenAIWebSocket.isTlsRefusal(error) ||
+        (OpenAIWebSocket.isUpgradeFailure(error) && !rawWebSocket)
+      ) {
         entry.fallback = true
       }
 

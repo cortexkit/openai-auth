@@ -199,9 +199,19 @@ export function markOversizedFrame<T extends object>(error: T): T {
   return error
 }
 
+// Upgrade failures of a server the raw client could not verify. The next socket
+// would end the same way, and HTTP reports the reason.
+const tlsRefusals = new WeakSet<object>()
+
+export function isTlsRefusal(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && tlsRefusals.has(error)
+}
+
 function upgradeFailure(message: string, cause?: unknown): Error {
   const error = new Error(message, cause === undefined ? undefined : { cause })
   upgradeFailures.add(error)
+  if ((cause as { tlsRefused?: unknown } | undefined)?.tlsRefused === true)
+    tlsRefusals.add(error)
   return error
 }
 

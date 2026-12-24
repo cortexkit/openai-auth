@@ -14,6 +14,7 @@
 // addEventListener/removeEventListener for "open"|"message"|"error"|"close",
 // send(string), close(), and a `url` field. Text frames only on receive.
 
+import { checkServerIdentity, type PeerCertificate } from 'node:tls'
 import { dumpDiagnostic } from './dump'
 import { rejectedUpgradeEvent, rejectedUpgradeStatus } from './raw-ws-upgrade'
 
@@ -43,6 +44,9 @@ type Listener = (event: unknown) => void
 type BunSocket = {
   write(data: Uint8Array | string): number
   end(): void
+  /** False on a TLS socket whose certificate was refused. */
+  authorized?: boolean
+  getPeerCertificate?(): PeerCertificate | null
 }
 
 type BunConnect = (opts: unknown) => Promise<unknown>
@@ -57,6 +61,8 @@ export class RawWebSocket {
   url: string
   readyState = 0 // CONNECTING
   private socket: BunSocket | undefined
+  /** Nothing is written before this, not even a close frame. */
+  private mayWrite = false
   private readonly sessionID: string | undefined
   private listeners: Record<string, Set<Listener>> = {
     open: new Set(),
@@ -167,15 +173,41 @@ export class RawWebSocket {
         | BunConnect
         | undefined
       if (!connectFn) throw new Error('Bun.connect is not available')
+      const secure = u.protocol === 'https:'
+      const start = (s: BunSocket) => {
+        // The caller can give up while the connection is being made.
+        if (this.readyState !== 0) {
+          s.end()
+          return
+        }
+        this.mayWrite = true
+        this.enqueueWrite(new TextEncoder().encode(request))
+      }
       this.socket = (await connectFn({
         hostname: host,
         port,
-        tls: u.protocol === 'https:' ? { serverName: host } : undefined,
+        tls: secure
+          ? { serverName: host, rejectUnauthorized: true }
+          : undefined,
         socket: {
+          // On a TLS socket this comes before the server's certificate.
           open: (s: BunSocket) => {
             this.socket = s
-            this.enqueueWrite(new TextEncoder().encode(request))
+            if (!secure) start(s)
           },
+          // Bun 1.3 calls the handshake a success, and the socket authorized,
+          // even when it reports a certificate error here, and it doesn't
+          // check the host name at all. So everything is checked again before
+          // the upgrade, which carries the account's token.
+          ...(secure && {
+            handshake: (s: BunSocket, ok: boolean, error: unknown) => {
+              if (this.mayWrite) return
+              const refusal =
+                error || !ok || s.authorized === false || hostNameError(host, s)
+              if (refusal) this.refuseServer(s, refusal)
+              else start(s)
+            },
+          }),
           data: (_s: unknown, d: Uint8Array) => this.onData(d),
           drain: () => this.flushWrites(),
           error: (_s: unknown, e: unknown) => {
@@ -205,6 +237,20 @@ export class RawWebSocket {
       void this.log('connect_exception', { message })
       this.emit('error', { message })
     }
+  }
+
+  /** Ends a connection whose server could not be verified, with nothing sent. */
+  private refuseServer(socket: BunSocket, reason: unknown): void {
+    if (this.readyState === 0) {
+      this.readyState = 3
+      const { code } = reason as { code?: unknown }
+      const message = `WebSocket TLS handshake refused${typeof code === 'string' ? ` (${code})` : ''}`
+      void this.log('handshake_refused', { message })
+      this.emit('error', { message, code, tlsRefused: true })
+    }
+    // Last, because end() can run the close handler synchronously, and its
+    // bare 1006 would hide the reason.
+    socket.end()
   }
 
   private onData(d: Uint8Array): void {
@@ -390,7 +436,7 @@ export class RawWebSocket {
 
   private flushWrites(): void {
     const socket = this.socket
-    if (!socket) return
+    if (!socket || !this.mayWrite) return
     while (this.writeQueue.length > 0) {
       const next = this.writeQueue[0]!
       const written = socket.write(next)
@@ -426,6 +472,17 @@ export class RawWebSocket {
       url: this.url,
       ...data,
     })
+  }
+}
+
+/** The error of a certificate that names another host, or of one that can't be read. */
+function hostNameError(host: string, socket: BunSocket): unknown {
+  try {
+    const certificate = socket.getPeerCertificate?.()
+    if (!certificate) return true
+    return checkServerIdentity(host.replace(/^\[|\]$/g, ''), certificate)
+  } catch (error) {
+    return error ?? true
   }
 }
 
