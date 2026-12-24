@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:https'
-import { connect, createServer as createTcpServer } from 'node:net'
+import { connect, createServer as createTcpServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PiSlot } from '@cortexkit/common-auth/pi-slot'
@@ -249,21 +249,26 @@ describe('Pi model requests', () => {
     await new Promise<void>((resolve) =>
       server.listen(0, '127.0.0.1', () => resolve()),
     )
-    cleanups.push(
-      () => new Promise<void>((resolve) => server.close(() => resolve())),
-    )
     // Bun reports no refused connection to the TLS server, so count them before it.
     let connections = 0
+    const relayed: Socket[] = []
     const front = createTcpServer((socket) => {
       connections++
       const target = connect((server.address() as { port: number }).port)
+      relayed.push(socket, target)
       for (const end of [socket, target]) end.on('error', () => {})
       socket.pipe(target).pipe(socket)
     })
     await new Promise<void>((resolve) =>
       front.listen(0, '127.0.0.1', () => resolve()),
     )
-    cleanups.push(() => front.close())
+    cleanups.push(async () => {
+      front.close()
+      // A refused handshake can leave its connection half open, and the TLS
+      // server closes only once every connection is gone.
+      for (const socket of relayed) socket.destroy()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    })
     const { port } = front.address() as { port: number }
     const { send } = start()
     let calls = 0
