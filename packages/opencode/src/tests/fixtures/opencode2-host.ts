@@ -298,6 +298,10 @@ export function fakeOpenCode2Host(
       name: string,
       draft: T,
     ): Promise<T> {
+      // OpenCode 2 names the agent in every session hook, also for a retry,
+      // and common-auth finds a retry's request by it.
+      if (name === 'retry' && !('agent' in draft))
+        Object.assign(draft, { agent: scope().agent })
       for (const hook of hooks) {
         if (hook.name !== name || hook.disposed) continue
         if (hook.providerID && hook.providerID !== draft.model.providerID)
