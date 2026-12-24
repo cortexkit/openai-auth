@@ -469,20 +469,25 @@ function resetFromRetryAfter(
   return Number.isFinite(date) ? date : undefined
 }
 
-/** Report only classified account exhaustion, never an HTTP status or error text alone. */
-export function reportVaultRoutingLimit(
-  sessionId: string | undefined,
-  receipt: QuotaReceipt | undefined,
+/** What a refusal carries besides the limit it names. */
+type LimitEvidence = Pick<VaultRoutingResponse, 'body' | 'quota' | 'now'> & {
+  headers?: Headers
+}
+
+/** A 5-hour or weekly limit the provider confirmed as used up. */
+export interface ProvedLimit {
+  window: '5h' | '7d'
+  resetsAt?: number
+}
+
+/**
+ * The 5-hour or weekly limit a named usage limit proves. An HTTP status, an
+ * error text or a limit whose window stays unknown proves nothing.
+ */
+export function provedLimit(
   limit: { window: string; resetAt?: number },
-  options: Pick<
-    VaultRoutingResponse,
-    'body' | 'quota' | 'now' | 'requestId' | 'startedAtMs'
-  > & {
-    headers?: Headers
-  } = {},
-): VaultRoutingExhausted | undefined {
-  if (!hasVaultRoutingAccessor() || !sessionId || !receipt?.accountIdentity)
-    return undefined
+  options: LimitEvidence = {},
+): ProvedLimit | undefined {
   if (
     !USAGE_LIMIT_CODES.has(limit.window) &&
     !['primary', 'secondary', '5h', '7d'].includes(limit.window)
@@ -543,6 +548,57 @@ export function reportVaultRoutingLimit(
   const resetsAt =
     reset ??
     (options.headers ? resetFromRetryAfter(options.headers, now) : undefined)
+  return { window, ...(resetsAt !== undefined ? { resetsAt } : {}) }
+}
+
+/** The usage limit a refusal names, by its own code or by the quota slot of a failed frame. */
+function namedUsageLimit(
+  response: Pick<VaultRoutingResponse, 'body' | 'limit'>,
+): string | undefined {
+  const envelope = isRecord(response.body) ? response.body : undefined
+  const body = isRecord(envelope?.response) ? envelope.response : envelope
+  const detail = isRecord(body?.error) ? body.error : body
+  const usage = [response.limit?.window, detail?.code, detail?.type].find(
+    (value): value is string =>
+      typeof value === 'string' && USAGE_LIMIT_CODES.has(value),
+  )
+  return (
+    usage ??
+    (envelope?.type === 'response.failed' &&
+    isRecord(body?.failed) &&
+    typeof body.failed.rate_limit_reached_type === 'string'
+      ? body.failed.rate_limit_reached_type
+      : undefined)
+  )
+}
+
+/** The limit a provider response proves. Only a 429 can prove one. */
+export function provedResponseLimit(
+  response: Pick<
+    VaultRoutingResponse,
+    'status' | 'headers' | 'limit' | 'body' | 'quota' | 'now'
+  >,
+): ProvedLimit | undefined {
+  const window = response.status === 429 ? namedUsageLimit(response) : undefined
+  return window === undefined
+    ? undefined
+    : provedLimit({ window, resetAt: response.limit?.resetAt }, response)
+}
+
+/** Report only classified account exhaustion, never an HTTP status or error text alone. */
+export function reportVaultRoutingLimit(
+  sessionId: string | undefined,
+  receipt: QuotaReceipt | undefined,
+  limit: { window: string; resetAt?: number },
+  options: LimitEvidence &
+    Pick<VaultRoutingResponse, 'requestId' | 'startedAtMs'> = {},
+): VaultRoutingExhausted | undefined {
+  if (!hasVaultRoutingAccessor() || !sessionId || !receipt?.accountIdentity)
+    return undefined
+  const now = options.now ?? Date.now()
+  const proved = provedLimit(limit, { ...options, now })
+  if (!proved) return undefined
+  const { window, resetsAt } = proved
   reportRouting({
     sessionId,
     accountId: receipt.accountIdentity,
@@ -588,24 +644,14 @@ export function reportVaultRouting(
     const envelope = isRecord(response.body) ? response.body : undefined
     const body = isRecord(envelope?.response) ? envelope.response : envelope
     const detail = isRecord(body?.error) ? body.error : body
-    const reason = response.limit?.window
     const code = typeof detail?.code === 'string' ? detail.code : undefined
     const type =
       typeof detail?.type === 'string' &&
       !['error', 'response.failed'].includes(detail.type)
         ? detail.type
         : undefined
-    const usage = [reason, code, type].find(
-      (value) => value !== undefined && USAGE_LIMIT_CODES.has(value),
-    )
-    const frameWindow =
-      envelope?.type === 'response.failed' &&
-      isRecord(body?.failed) &&
-      typeof body.failed.rate_limit_reached_type === 'string'
-        ? body.failed.rate_limit_reached_type
-        : undefined
-    const provedWindow = usage ?? frameWindow
-    if (status === 429 && provedWindow) {
+    const provedWindow = status === 429 ? namedUsageLimit(response) : undefined
+    if (provedWindow) {
       const exhausted = reportVaultRoutingLimit(
         sessionId,
         receipt,

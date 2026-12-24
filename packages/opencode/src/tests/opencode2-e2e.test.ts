@@ -50,6 +50,7 @@ import {
   openCodeHostLogTail,
 } from './fixtures/opencode2-control-plane'
 import {
+  encryptedReasoningOf,
   MOCK_ACCOUNTS,
   type MockAccount,
   type MockCodex,
@@ -1567,6 +1568,116 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
             'TOOL-SENTINEL',
           )
         }
+      })
+    }, 240_000)
+  }
+
+  for (const transport of ['http', 'websocket'] as const) {
+    /** The parts of a request body that an account switch could get wrong. */
+    const history = (sample: WireSample | undefined) => {
+      const { input, previous_response_id } = bodyOf(sample)
+      const sent = (type: string) => input.filter((item) => item.type === type)
+      return {
+        reasoning: sent('reasoning').map(
+          (item) => (item as { encrypted_content?: string }).encrypted_content,
+        ),
+        calls: sent('function_call').length,
+        results: sent('function_call_output').length,
+        chained: previous_response_id !== undefined,
+      }
+    }
+
+    test(`${transport}: a cut reply whose account is used up finishes on the other account`, async () => {
+      const result = await acceptance({
+        transport,
+        // The mock closes a WebSocket itself; an HTTP body needs the relay.
+        ...(transport === 'http' ? { cutAfterShown: 'DO-NOT-REPLAY' } : {}),
+        turns: [
+          {
+            replies: [
+              'reasoned-tool-call',
+              'reasoned-cut-after-text',
+              'proved-limit',
+            ],
+          },
+          {},
+        ],
+      })
+      if (process.env.OPENAI_AUTH_OPENCODE2_E2E_VERBOSE === '1')
+        console.error(result.diagnostics, JSON.stringify(result.samples))
+      checkAcceptance(result, () => {
+        // The first account gets nothing after its limit, nor in the next turn.
+        expect(
+          pick(
+            result.wire.filter((row) => row.kind === 'primary'),
+            'identity',
+            'rejected',
+          ),
+        ).toEqual([
+          'V:reasoned-tool-call',
+          'V:reasoned-cut-after-text',
+          'V:proved-limit',
+          'B:',
+          'B:',
+        ])
+        const events = result.results[0]!.stdout.trim()
+          .split('\n')
+          .map((line) => JSON.parse(line))
+        const texts = events.filter((event) => event.type === 'text')
+        expect(texts.map((event) => event.part.text)).toEqual([
+          'DO-NOT-REPLAY',
+          expect.stringMatching(/^MOCK-(HTTP|WS)-REPLY-\d+-B$/),
+        ])
+        expect(events.at(-1)).toMatchObject({
+          type: 'step_finish',
+          part: { reason: 'stop', messageID: texts[1].part.messageID },
+        })
+        expect(
+          events
+            .filter((event) => event.type === 'tool_use')
+            .map((event) => event.part.state.status),
+        ).toEqual(['completed'])
+        expect(
+          result.pluginLog
+            .split('\n')
+            .filter((line) => line.includes('opencode2 auth retry decision'))
+            .map((line) => /"reason":"([^"]+)"/.exec(line)?.[1]),
+        ).toEqual(['continue-same-account', 'reroute'])
+        // The finished tool step goes along whole, with the first account's
+        // encrypted reasoning, as after a switch between two turns (below).
+        expect(history(result.samples[3])).toEqual({
+          reasoning: [encryptedReasoningOf('V')],
+          calls: 1,
+          results: 1,
+          chained: false,
+        })
+        // The next turn is over and the text is still part of the session.
+        expect(result.results[1]?.exit).toBe(0)
+        expect(result.session.match(/DO-NOT-REPLAY/g)).toHaveLength(1)
+      })
+    }, 240_000)
+
+    test(`${transport}: an account switch between two turns sends the first account's encrypted reasoning along`, async () => {
+      const result = await acceptance({
+        transport,
+        turns: [{ replies: ['reasoned-reply'] }, { replies: ['proved-limit'] }],
+      })
+      if (process.env.OPENAI_AUTH_OPENCODE2_E2E_VERBOSE === '1')
+        console.error(result.diagnostics, JSON.stringify(result.samples))
+      checkAcceptance(result, () => {
+        expect(
+          pick(
+            result.wire.filter((row) => row.kind === 'primary'),
+            'identity',
+            'rejected',
+          ),
+        ).toEqual(['V:reasoned-reply', 'V:proved-limit', 'B:'])
+        expect(history(result.samples[2])).toEqual({
+          reasoning: [encryptedReasoningOf('V')],
+          calls: 0,
+          results: 0,
+          chained: false,
+        })
       })
     }, 240_000)
   }

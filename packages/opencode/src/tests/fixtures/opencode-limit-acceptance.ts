@@ -36,6 +36,8 @@ export const POLICY_NOW = Date.now()
 export type LimitTurn = {
   reject?: RejectMode
   rejectAgain?: RejectMode
+  /** Scripted replies of the first account, one per request. */
+  replies?: RejectMode[]
   restart?: boolean
   otherLocation?: boolean
 }
@@ -56,6 +58,8 @@ type Input = {
   mixed?: boolean
   /** Lose a connection's network path once it has carried this text. */
   freezeAfter?: string
+  /** Close the open connections once, when the host shows this text. */
+  cutAfterShown?: string
   turns: LimitTurn[]
 }
 
@@ -228,11 +232,12 @@ export async function runLimitAcceptance(input: Input) {
     },
   )
   env.OPENAI_AUTH_E2E_MOCK_URL = mock.url
-  const relay = input.freezeAfter
-    ? await startTcpRelay(Number(new URL(mock.url).port), {
-        freezeAfter: input.freezeAfter,
-      })
-    : undefined
+  const relay =
+    input.freezeAfter || input.cutAfterShown
+      ? await startTcpRelay(Number(new URL(mock.url).port), {
+          freezeAfter: input.freezeAfter,
+        })
+      : undefined
   const codexURL = relay ? `http://127.0.0.1:${relay.port}` : mock.url
   const runtimeDir = runtimeStateDir(env.XDG_STATE_HOME, configDir)
   mkdirSync(runtimeDir, { recursive: true })
@@ -333,6 +338,7 @@ export async function runLimitAcceptance(input: Input) {
     wrapper,
     runtimeDir,
     releaseRoster: rosterGate.resolve,
+    cut: () => relay?.cut(),
   }).finally(() => relay?.stop())
 }
 
@@ -470,6 +476,7 @@ async function runHost(
     wrapper: string
     runtimeDir: string
     releaseRoster: () => void
+    cut: () => void
   },
 ) {
   const { root, project, env, mock, daemon, wrapper, runtimeDir } = fixture
@@ -480,6 +487,8 @@ async function runHost(
   let server: ReturnType<typeof Bun.spawn> | undefined
   let output: Promise<unknown> | undefined
   let url = ''
+  let uncut = input.cutAfterShown
+  let session = ''
   const capture = async (
     stream: ReadableStream<Uint8Array>,
     onLine?: (line: string) => void,
@@ -593,6 +602,7 @@ async function runHost(
       }
       if (turn.reject) mock.reject('V', turn.reject)
       if (turn.rejectAgain) mock.reject('V', turn.rejectAgain)
+      for (const reply of turn.replies ?? []) mock.reject('V', reply)
       const child = Bun.spawn(
         [
           input.binary,
@@ -627,6 +637,12 @@ async function runHost(
       }
       const [stdout, stderr] = await Promise.all([
         capture(child.stdout, (line) => {
+          if (uncut && line.startsWith('{"type":"text"')) {
+            if (JSON.parse(line).part.text === uncut) {
+              uncut = undefined
+              fixture.cut()
+            }
+          }
           if (turn.reject !== 'cut-after-tool' || !line.startsWith('{')) return
           const event = JSON.parse(line)
           if (
@@ -643,6 +659,18 @@ async function runHost(
       ])
       clearTimeout(timer)
       results.push({ stdout, stderr, exit: child.exitCode })
+    }
+    const sessionID = /"sessionID":"([^"]+)"/.exec(
+      results.at(-1)?.stdout ?? '',
+    )?.[1]
+    if (input.host === 2 && sessionID) {
+      const response = await fetch(`${url}/api/session/${sessionID}/message`, {
+        headers: {
+          authorization: `Basic ${btoa(`opencode:${env.OPENCODE_SERVER_PASSWORD}`)}`,
+        },
+        signal: AbortSignal.timeout(10_000),
+      })
+      session = await response.text()
     }
   } catch (caught) {
     error = caught
@@ -663,6 +691,7 @@ async function runHost(
     {
       error: error instanceof Error ? error.stack : error,
       results,
+      session,
       trace,
       wire: mock.records,
       pluginLog: pluginLog.slice(-12_000),
@@ -678,6 +707,8 @@ async function runHost(
   ).commonAuthLimits
   const result = {
     results,
+    /** The last turn's session as the host stores it, read after all turns. */
+    session,
     trace,
     wire: [...mock.records],
     wireBeforeRoster,

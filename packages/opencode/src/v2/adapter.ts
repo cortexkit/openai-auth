@@ -116,8 +116,11 @@ import {
   openAiSignalWindows,
   openAiTerminalFacts,
   type ParsedOpenAiLimit,
+  type ProvedLimit,
   parseJwtClaims,
   placeStickyPin,
+  provedLimit,
+  provedResponseLimit,
   providerLimitDuration,
   quotaSnapshotPassesPolicy,
   type RoutingMode,
@@ -670,6 +673,18 @@ export function quotaFromCodexHeaders(
   }
 }
 
+/**
+ * Whether a refusal proves the account used up until a reset. The report to
+ * Thalamus decides when there is one, so both always agree; without Thalamus
+ * the same evidence is read here.
+ */
+function limitProved(
+  feedback: VaultRoutingFeedback | undefined,
+  proof: () => ProvedLimit | undefined,
+): boolean {
+  return feedback ? feedback.kind === 'exhausted' : proof() !== undefined
+}
+
 const INVALID_ENCRYPTED_CONTENT = 'invalid_encrypted_content'
 
 export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
@@ -677,6 +692,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     Attempt<OpenAIAttemptData>,
     VaultRoutingResponse
   >()
+  /** A limit inside a reply that began with 2xx may name its window only in the reply's headers. */
+  const answerHeaders = new WeakMap<Attempt<OpenAIAttemptData>, Headers>()
   const routingFailures = new WeakSet<Attempt<OpenAIAttemptData>>()
   let routingLimitBodies:
     | WeakMap<Attempt<OpenAIAttemptData>, unknown>
@@ -855,12 +872,12 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     }
   }
   const currentDispatch = new Map<string, SessionDispatch>()
+  const quotaMapFor = (accountId: string, fromVault: boolean) =>
+    fromVault
+      ? vault?.routes().find((route) => route.id === accountId)?.quota
+      : source.peek().rows.find((row) => row.id === accountId)?.quota
   const quotaFor = (accountId: string, fromVault: boolean) =>
-    windowsFromQuotaMap(
-      fromVault
-        ? vault?.routes().find((route) => route.id === accountId)?.quota
-        : source.peek().rows.find((row) => row.id === accountId)?.quota,
-    )
+    windowsFromQuotaMap(quotaMapFor(accountId, fromVault))
   const effort = new MidConversationEffort(deps.codex)
   // The installer passes a hold's reset checkpoint only to the next request,
   // not to a later refusal. Keep the consumed wait until a new user prompt.
@@ -1865,8 +1882,9 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         let offered: VaultRoute[] = []
         const offer = () => {
           at = now()
-          // A reply already shown can only go on with its own account, so
-          // nobody waits here for another one.
+          // While a shown reply is tied to its own account, no other one may
+          // be offered. The limit proved here lifts that tie, so the installer
+          // then names no account and all of them are offered.
           offered = (vault?.routes() ?? [])
             .filter(
               (route) =>
@@ -3048,13 +3066,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           { headers },
           attempt.data.receipt,
         )
-      if (
-        attempt.data?.kind === 'vault' &&
-        hasVaultRoutingAccessor() &&
-        status >= 200 &&
-        status < 300
-      )
-        routingResponses.set(attempt, { status, headers })
+      if (status >= 200 && status < 300) {
+        answerHeaders.set(attempt, headers)
+        if (attempt.data?.kind === 'vault' && hasVaultRoutingAccessor())
+          routingResponses.set(attempt, { status, headers })
+      }
       return quotaFromCodexHeaders(headers)
     },
     async limitFromResponse({ status, headers, body, attempt }) {
@@ -3081,17 +3097,20 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         receivedAt ?? at,
         headers,
       )
+      const fromVault = attempt.data?.kind === 'vault'
+      const refusal = {
+        status,
+        headers,
+        body: parsed,
+        limit: signal,
+        quota: quotaMapFor(attempt.accountId, fromVault),
+        now: receivedAt ?? at,
+      }
       let feedback: VaultRoutingFeedback | undefined
       if (attempt.data?.kind === 'vault' && hasVaultRoutingAccessor()) {
         feedback = reportVaultRouting(attempt.sessionID, attempt.data.receipt, {
           ...routingMetadata(attempt),
-          status,
-          headers,
-          body: parsed,
-          limit: signal,
-          quota: vault?.routes().find((route) => route.id === attempt.accountId)
-            ?.quota,
-          now: receivedAt ?? now(),
+          ...refusal,
           backoff: true,
         })
         // The HTTP refusal was handled here; attempt-end must not report it again.
@@ -3109,18 +3128,22 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         classified,
         receivedAt ?? at,
         status,
-        quotaFor(attempt.accountId, attempt.data?.kind === 'vault'),
+        windowsFromQuotaMap(refusal.quota),
       )
       const after = retryAfterMs(headers)
-      const result =
-        after === undefined || limit.retryAfterMs !== undefined
-          ? limit
+      const result = {
+        ...limit,
+        ...(after === undefined || limit.retryAfterMs !== undefined
+          ? {}
           : {
-              ...limit,
               retryAfterMs: after,
               resetAt: at + after,
               resetSource: 'retry-after' as const,
-            }
+            }),
+        ...(limitProved(feedback, () => provedResponseLimit(refusal))
+          ? { exhausted: true }
+          : {}),
+      }
       if (feedback) routingFeedback.set(result, feedback)
       return result
     },
@@ -3202,17 +3225,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         return reading
       }
       let verdict = inspectParsedCodexEvent(event, observedAt, readQuota)
-      if (
-        attempt.data?.kind === 'vault' &&
-        hasVaultRoutingAccessor() &&
-        isRecord(event)
-      ) {
+      const routed = attempt.data?.kind === 'vault' && hasVaultRoutingAccessor()
+      if (isRecord(event) && (routed || verdict?.limit)) {
         let headers: Headers | undefined
         const readHeaders = () =>
-          (headers ??= codexFrameHeaders(
-            routingResponses.get(attempt)?.headers,
-            event,
-          ))
+          (headers ??= codexFrameHeaders(answerHeaders.get(attempt), event))
         const limit = routedFrameLimit(
           event,
           observedAt,
@@ -3220,27 +3237,44 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           readHeaders,
         )
         if (limit) {
-          verdict = { ...verdict, outputStarted: false, limit }
-          if (!routingLimitsHandled?.has(attempt)) {
-            const feedback = reportVaultRouting(
+          const refusal = {
+            status: limit.status ?? 429,
+            headers: readHeaders(),
+            body: event,
+            limit: { window: limit.reason, resetAt: limit.resetAt },
+            quota: quotaMapFor(
+              attempt.accountId,
+              attempt.data?.kind === 'vault',
+            ),
+            now: observedAt,
+          }
+          let feedback: VaultRoutingFeedback | undefined
+          if (
+            routed &&
+            attempt.data?.kind === 'vault' &&
+            !routingLimitsHandled?.has(attempt)
+          ) {
+            feedback = reportVaultRouting(
               attempt.sessionID,
               attempt.data.receipt,
-              {
-                ...routingMetadata(attempt),
-                status: limit.status ?? 429,
-                headers: readHeaders(),
-                body: event,
-                limit: { window: limit.reason, resetAt: limit.resetAt },
-                quota: vault
-                  ?.routes()
-                  .find((route) => route.id === attempt.accountId)?.quota,
-                now: observedAt,
-                backoff: true,
-              },
+              { ...routingMetadata(attempt), ...refusal, backoff: true },
             )
-            if (feedback) routingFeedback.set(limit, feedback)
             routingLimitsHandled ??= new WeakSet()
             routingLimitsHandled.add(attempt)
+          }
+          // Without Thalamus, `inspectParsedCodexEvent` decides what counts as
+          // a limit, and only its proof is added here.
+          const signal = {
+            ...((!routed && verdict?.limit) || limit),
+            ...(limitProved(feedback, () => provedResponseLimit(refusal))
+              ? { exhausted: true }
+              : {}),
+          }
+          if (feedback) routingFeedback.set(signal, feedback)
+          verdict = {
+            ...verdict,
+            ...(routed ? { outputStarted: false } : {}),
+            limit: signal,
           }
         }
       }
@@ -3263,12 +3297,13 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         return undefined
       const parsed = parseJson(error.message)
       const at = now()
-      const reading = quotaFor(
+      const quota = quotaMapFor(
         attempt.accountId,
         attempt.data?.kind === 'vault',
       )
+      const reading = windowsFromQuotaMap(quota)
       const routed = attempt.data?.kind === 'vault' && hasVaultRoutingAccessor()
-      const limit =
+      const named =
         limitOfEvent(
           {
             ...(isRecord(parsed) ? parsed : {}),
@@ -3292,40 +3327,54 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               error.status,
             )
           : undefined)
+      if (!named) return undefined
+      const refusal = {
+        body: parsed,
+        limit: { window: named.reason, resetAt: named.resetAt },
+        quota,
+        now: at,
+      }
+      let feedback: VaultRoutingFeedback | undefined
       if (
         attempt.data?.kind === 'vault' &&
         routed &&
-        limit &&
         (error.status === 429 || error.status === 403) &&
         !routingLimitsHandled?.has(attempt) &&
         !routingLimitBodies?.has(attempt)
       ) {
         // A refusal reported only as a host error may arrive after the attempt-end hook.
-        const feedback = reportVaultRouting(
-          attempt.sessionID,
-          attempt.data.receipt,
-          {
-            ...routingMetadata(attempt),
-            status: error.status,
-            headers: new Headers(),
-            body: parsed,
-            limit: { window: limit.reason, resetAt: limit.resetAt },
-            quota: vault
-              ?.routes()
-              .find((route) => route.id === attempt.accountId)?.quota,
-            now: at,
-            backoff: true,
-          },
-        )
-        if (feedback) routingFeedback.set(limit, feedback)
+        feedback = reportVaultRouting(attempt.sessionID, attempt.data.receipt, {
+          ...routingMetadata(attempt),
+          ...refusal,
+          status: error.status,
+          headers: new Headers(),
+          backoff: true,
+        })
         routingLimitsHandled ??= new WeakSet()
         routingLimitsHandled.add(attempt)
       }
-      if (
-        attempt.data?.kind === 'vault' &&
-        hasVaultRoutingAccessor() &&
-        limit
-      ) {
+      const proof = () => {
+        if (error.status === 429)
+          return provedResponseLimit({
+            ...refusal,
+            status: 429,
+            headers: new Headers(),
+          })
+        // A stream that failed after its answer began carries no error status.
+        // The attempt's end reports such a limit only for a confirmed window.
+        return (error.status === undefined || error.status === 200) &&
+          named.windows.some((window) => window.confirmed)
+          ? provedLimit(refusal.limit, {
+              ...refusal,
+              headers: answerHeaders.get(attempt),
+            })
+          : undefined
+      }
+      const limit = limitProved(feedback, proof)
+        ? { ...named, exhausted: true }
+        : named
+      if (feedback) routingFeedback.set(limit, feedback)
+      if (routed) {
         routingLimitBodies ??= new WeakMap()
         routingLimitBodies.set(attempt, parsed)
       }

@@ -161,19 +161,22 @@ async function fixture(
   const refuse = async (
     draft: Awaited<ReturnType<typeof request>>,
     frame?: object,
+    reply?: Response,
   ) => {
     const response = {
       ...scope(),
       request: draft.request,
-      response: frame
-        ? new Response(
-            `data: {"type":"response.created","response":{}}\n\ndata: ${JSON.stringify(frame)}\n\n`,
-            { headers: { 'content-type': 'text/event-stream' } },
-          )
-        : Response.json(
-            { error: { type: 'usage_limit_reached' } },
-            { status: 429 },
-          ),
+      response: reply
+        ? reply
+        : frame
+          ? new Response(
+              `data: {"type":"response.created","response":{}}\n\ndata: ${JSON.stringify(frame)}\n\n`,
+              { headers: { 'content-type': 'text/event-stream' } },
+            )
+          : Response.json(
+              { error: { type: 'usage_limit_reached' } },
+              { status: 429 },
+            ),
     }
     await host.fire('http.response', response)
     if (frame) await response.response.text()
@@ -183,8 +186,10 @@ async function fixture(
       attempt: 1,
       error: frame
         ? { type: 'stream', message: 'usage limit' }
-        : { type: 'api', message: 'usage limit', status: 429 },
-      decision: { retry: true, delay: 1234 },
+        : { type: 'api', message: 'usage limit', status: reply?.status ?? 429 },
+      decision: { retry: true, delay: 1234 } as
+        | { retry: true; delay: number }
+        | { retry: false },
     }
     await host.fire('retry', retry)
     return retry.decision
@@ -411,6 +416,94 @@ describe('OpenCode 2 interrupted-read continuation', () => {
       await f.installation.dispose()
     }
   })
+})
+
+describe('OpenCode 2 continuation at a usage limit', () => {
+  const usedUp = {
+    type: 'usage_limit_reached',
+    limit_window_minutes: 300,
+    resets_in_seconds: 7200,
+  }
+  for (const mode of [
+    'main-first',
+    'fallback-first',
+    'ordered',
+    'sticky-balanced',
+  ] as const) {
+    for (const via of ['response', 'frame'] as const) {
+      test(`${mode}: a proved limit in a ${via} moves the cut reply to the next account`, async () => {
+        const f = await fixture()
+        try {
+          f.storage.routing = { mode }
+          await f.interrupt(await f.request())
+          expect(await f.continueStep()).toEqual({ retry: true, delay: 1234 })
+          const continuation = await f.request()
+          expect(continuation.request.headers.get('authorization')).toBe(
+            'Bearer a-token',
+          )
+          expect(
+            await (via === 'frame'
+              ? f.refuse(continuation, {
+                  type: 'response.failed',
+                  response: { error: { ...usedUp, code: usedUp.type } },
+                })
+              : f.refuse(
+                  continuation,
+                  undefined,
+                  Response.json({ error: usedUp }, { status: 429 }),
+                )),
+          ).toEqual({ retry: true, delay: 0 })
+          expect(f.choices.at(-1)).toMatchObject({
+            phase: 'retry',
+            rerouteFrom: { accountId: 'a', limit: { exhausted: true } },
+          })
+          expect(f.choices.at(-1)).not.toHaveProperty('pinnedAccountId')
+          expect((await f.request()).request.headers.get('authorization')).toBe(
+            'Bearer b-token',
+          )
+          expect(f.openai.activeAccount('ses_1')).toBe('b')
+          if (mode === 'sticky-balanced') expect(f.pins.get('ses_1')).toBe('b')
+        } finally {
+          await f.installation.dispose()
+        }
+      })
+    }
+  }
+
+  test.each([
+    ['a short rate limit', 429, { type: 'rate_limit_exceeded' }],
+    ['a usage limit without a window', 429, { type: 'usage_limit_reached' }],
+    ['a payment refusal', 402, usedUp],
+    ['a refused account', 403, usedUp],
+  ])(
+    '%s ends the cut reply on its own account',
+    async (_name, status, error) => {
+      const f = await fixture()
+      try {
+        await f.interrupt(await f.request())
+        expect(await f.continueStep()).toEqual({ retry: true, delay: 1234 })
+        const before = f.pins.snapshot()
+        expect(
+          await f.refuse(
+            await f.request(),
+            undefined,
+            Response.json({ error }, { status }),
+          ),
+        ).toEqual({ retry: false })
+        expect(f.retryReasons.at(-1)).toBe('output-started')
+        expect(f.choices.at(-1)).toMatchObject({
+          phase: 'retry',
+          pinnedAccountId: 'a',
+        })
+        expect(f.choices.at(-1)?.rerouteFrom?.limit).not.toHaveProperty(
+          'exhausted',
+        )
+        expect(f.pins.snapshot()).toEqual(before)
+      } finally {
+        await f.installation.dispose()
+      }
+    },
+  )
 })
 
 const terminalFrames = {

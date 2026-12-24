@@ -2359,14 +2359,15 @@ test.each([
   },
 )
 
-test('a cut reply at its limit asks routing only for the account that showed it', async () => {
+test('a cut reply at its proved limit asks routing for every account and goes on with the one it picks', async () => {
   const at = Date.now()
   const key = Symbol.for('cortexkit.routing')
   const continued: Array<{ candidates?: { accounts?: unknown[] } }> = []
   Reflect.set(globalThis, key, () => ({
     accountFor: async (request: Record<string, unknown>) => {
-      if (request.mode === 'continue') continued.push(request)
-      return { account_id: 'account-b' }
+      if (request.mode !== 'continue') return { account_id: 'account-b' }
+      continued.push(request)
+      return { account_id: 'account-c' }
     },
     report: async () => {},
   }))
@@ -2438,15 +2439,21 @@ test('a cut reply at its limit asks routing only for the account that showed it'
       request: await send(),
       response: Response.json(limit, { status: 429 }),
     })
-    await retry(3, {
+    const { decision } = await retry(3, {
       type: 'api',
       message: JSON.stringify(limit),
       status: 429,
     })
     expect(continued).toHaveLength(1)
     expect(continued[0]?.candidates?.accounts).toEqual([
+      { account_id: 'account-a', credential_id: 'credential-a' },
       { account_id: 'account-b', credential_id: 'credential-b' },
+      { account_id: 'account-c', credential_id: 'credential-c' },
     ])
+    expect(decision).toEqual({ retry: true, delay: 0 })
+    expect((await send()).headers.get('authorization')).toBe(
+      'Bearer vault:c-token',
+    )
   } finally {
     await installation.dispose()
     env.openai.dispose()

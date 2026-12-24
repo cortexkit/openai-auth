@@ -67,6 +67,53 @@ export type RejectMode =
   | 'stream-error-plain-type'
   /** Not a refusal: answers with one completed `read` tool call. */
   | 'tool-call'
+  /** The same replies, each starting with a finished encrypted reasoning item. */
+  | 'reasoned-reply'
+  | 'reasoned-tool-call'
+  | 'reasoned-cut-after-text'
+
+/** The reasoning item of a `reasoned-` reply; only `account` could decrypt a real one. */
+export const encryptedReasoningOf = (account: Identity) =>
+  `ENCRYPTED-BY-${account}`
+
+/** Puts an encrypted reasoning item before a reply's other output. */
+function withReasoning(events: unknown[], identity: Identity, id: string) {
+  const item = {
+    id: `rs_${id}`,
+    type: 'reasoning',
+    summary: [],
+    encrypted_content: encryptedReasoningOf(identity),
+  }
+  const [created, ...rest] = events
+  return [
+    created,
+    { type: 'response.output_item.added', output_index: 0, item },
+    { type: 'response.output_item.done', output_index: 0, item },
+    ...rest.map((value) => {
+      const event = value as {
+        output_index?: number
+        response?: { output?: unknown[] }
+      }
+      if (event.output_index !== undefined)
+        return { ...event, output_index: event.output_index + 1 }
+      return event.response?.output
+        ? {
+            ...event,
+            response: {
+              ...event.response,
+              output: [item, ...event.response.output],
+            },
+          }
+        : event
+    }),
+  ]
+}
+
+/** What a scripted mode does, apart from the reasoning item before it. */
+const scriptOf = (mode: RejectMode | undefined) =>
+  mode?.startsWith('reasoned-')
+    ? { reasoned: true, action: mode.slice('reasoned-'.length) }
+    : { reasoned: false, action: mode }
 
 export interface WireRecord {
   readonly transport: 'http' | 'ws'
@@ -511,10 +558,34 @@ export function startMockCodex(
           },
         )
       }
-      const events =
-        rejected === 'tool-call'
+      const { reasoned, action } = scriptOf(rejected)
+      const scripted =
+        action === 'tool-call'
           ? toolCallEvents(`r${index}`)
-          : responseEvents(`MOCK-HTTP-REPLY-${index}-${identity}`, `r${index}`)
+          : action === 'cut-after-text'
+            ? failedEvents('failed-after-text', `r${index}`).slice(0, -1)
+            : responseEvents(
+                `MOCK-HTTP-REPLY-${index}-${identity}`,
+                `r${index}`,
+              )
+      const events = reasoned
+        ? withReasoning(scripted, identity, `r${index}`)
+        : scripted
+      // Bun ends a failed body as if it were complete, so this one stays open
+      // until the caller's relay cuts the connection.
+      if (action === 'cut-after-text')
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start: (controller) =>
+              controller.enqueue(new TextEncoder().encode(toSSE(events))),
+          }),
+          {
+            headers: {
+              'content-type': 'text/event-stream',
+              ...quotaHeaders(identity),
+            },
+          },
+        )
       let responseBody: BodyInit = toSSE(events)
       if (options.httpStream) {
         const timing = {
@@ -577,7 +648,15 @@ export function startMockCodex(
           forbiddenSeen: false,
           ...(rejected ? { rejected } : {}),
         })
+        const { reasoned, action } = scriptOf(rejected)
         const send = (event: unknown) => socket.send(JSON.stringify(event))
+        const sendAll = (events: unknown[]) => {
+          const id = `ws${connection}_${index}`
+          for (const event of reasoned
+            ? withReasoning(events, identity, id)
+            : events)
+            send(event)
+        }
         send(quotaFrame(identity))
         if (
           rejected === 'usage-limit' ||
@@ -611,21 +690,22 @@ export function startMockCodex(
           for (const event of events) send(event)
           return
         }
-        if (rejected === 'cut-after-text' || rejected === 'cut-after-tool') {
+        if (action === 'cut-after-text' || action === 'cut-after-tool') {
           const mode =
-            rejected === 'cut-after-text'
+            action === 'cut-after-text'
               ? 'failed-after-text'
               : 'failed-after-tool'
           // Omit response.failed: only the transport, not the provider,
           // ends this attempt after the host has received its output.
-          for (const event of failedEvents(
-            mode,
-            `ws${connection}_${index}`,
-            '{"path":"sentinel.txt"}',
-          ).slice(0, -1))
-            send(event)
+          sendAll(
+            failedEvents(
+              mode,
+              `ws${connection}_${index}`,
+              '{"path":"sentinel.txt"}',
+            ).slice(0, -1),
+          )
           const cut = () => {
-            const afterTool = rejected === 'cut-after-tool'
+            const afterTool = action === 'cut-after-tool'
             cuts.push({
               connection,
               code: afterTool ? 1006 : 1012,
@@ -635,17 +715,18 @@ export function startMockCodex(
             if (afterTool) socket.terminate()
             else socket.close(1012, 'mock service restart')
           }
-          if (rejected === 'cut-after-tool') cutAfterTool = cut
+          if (action === 'cut-after-tool') cutAfterTool = cut
           else setImmediate(cut)
           return
         }
-        for (const event of rejected === 'tool-call'
-          ? toolCallEvents(`ws${connection}_${index}`)
-          : responseEvents(
-              `MOCK-WS-REPLY-${index}-${identity}`,
-              `ws${connection}_${index}`,
-            ))
-          send(event)
+        sendAll(
+          action === 'tool-call'
+            ? toolCallEvents(`ws${connection}_${index}`)
+            : responseEvents(
+                `MOCK-WS-REPLY-${index}-${identity}`,
+                `ws${connection}_${index}`,
+              ),
+        )
       },
     },
   })

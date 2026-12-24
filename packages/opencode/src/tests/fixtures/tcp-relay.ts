@@ -74,6 +74,11 @@ export async function startTcpRelay(
     thaw() {
       for (const freeze of freezers) freeze(false)
     },
+    /** Closes every open connection; new ones are still accepted. */
+    cut() {
+      for (const socket of sockets) socket.destroy()
+      sockets.clear()
+    },
     async stop() {
       for (const socket of sockets) socket.destroy()
       await new Promise<void>((resolve) => server.close(() => resolve()))
