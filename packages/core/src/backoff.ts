@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { certificateErrorOf } from './certificates.ts'
 
 export const NON_TRANSIENT_REFRESH_RETRY_DELAY_MS = 24 * 60 * 60_000
 
@@ -13,6 +14,8 @@ function formatErrorMessage(error: unknown) {
 }
 
 export function isTransientRefreshError(error: unknown) {
+  // Node words it "fetch failed", but it doesn't pass on its own.
+  if (certificateErrorOf(error)) return false
   const status = (error as { status?: number } | null | undefined)?.status
   if (typeof status === 'number') {
     return status === 429 || status >= 500
@@ -31,6 +34,7 @@ export function isTransientRefreshError(error: unknown) {
 }
 
 export function isTransientQuotaError(error: unknown) {
+  if (certificateErrorOf(error)) return false
   const message = formatErrorMessage(error)
   const status = (error as { status?: number } | null | undefined)?.status
   if (typeof status === 'number') {
@@ -97,6 +101,19 @@ export function buildRefreshOperationError(input: {
     retryCount,
     tokenHash,
   }
+}
+
+/**
+ * The failed refresh to store for an account. After a certificate failure it
+ * is the previous one: this computer doesn't trust the connection, the login
+ * is not at fault, and the next refresh may run at once.
+ */
+export function refreshErrorToStore(
+  input: Parameters<typeof buildRefreshOperationError>[0],
+) {
+  return certificateErrorOf(input.error)
+    ? input.previous
+    : buildRefreshOperationError(input)
 }
 
 export function refreshBackoffActive(

@@ -4,6 +4,7 @@ import {
   type ServerResponse,
 } from 'node:http'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { explainCertificates } from './certificates'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -344,18 +345,20 @@ export async function exchangeCodeForTokens(
   pkce: PkceCodes,
   signal?: AbortSignal,
 ): Promise<TokenResponse> {
-  const response = await fetch(`${ISSUER}/oauth/token`, {
-    method: 'POST',
-    signal,
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'authorization_code',
-      code,
-      redirect_uri: redirectUri,
-      client_id: CLIENT_ID,
-      code_verifier: pkce.verifier,
-    }).toString(),
-  })
+  const response = await explainCertificates(
+    fetch(`${ISSUER}/oauth/token`, {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: redirectUri,
+        client_id: CLIENT_ID,
+        code_verifier: pkce.verifier,
+      }).toString(),
+    }),
+  )
   if (!response.ok) {
     throw new Error(`Token exchange failed: ${response.status}`)
   }
@@ -742,16 +745,15 @@ export async function beginDeviceAuth(version: string): Promise<{
   url: string
   instructions: string
 }> {
-  const deviceResponse = await fetch(
-    `${ISSUER}/api/accounts/deviceauth/usercode`,
-    {
+  const deviceResponse = await explainCertificates(
+    fetch(`${ISSUER}/api/accounts/deviceauth/usercode`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': buildUserAgent(version),
       },
       body: JSON.stringify({ client_id: CLIENT_ID }),
-    },
+    }),
   )
 
   if (!deviceResponse.ok)
@@ -820,18 +822,20 @@ async function pollDeviceAuth(
       throw new Error('Device authorization expired')
     }
 
-    const response = await fetch(`${ISSUER}/api/accounts/deviceauth/token`, {
-      method: 'POST',
-      signal,
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': buildUserAgent(version),
-      },
-      body: JSON.stringify({
-        device_auth_id: deviceData.device_auth_id,
-        user_code: deviceData.user_code,
+    const response = await explainCertificates(
+      fetch(`${ISSUER}/api/accounts/deviceauth/token`, {
+        method: 'POST',
+        signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': buildUserAgent(version),
+        },
+        body: JSON.stringify({
+          device_auth_id: deviceData.device_auth_id,
+          user_code: deviceData.user_code,
+        }),
       }),
-    })
+    )
 
     if (response.ok) {
       const data = (await response.json()) as {
@@ -839,20 +843,22 @@ async function pollDeviceAuth(
         code_verifier: string
       }
 
-      const tokenResponse = await fetch(`${ISSUER}/oauth/token`, {
-        method: 'POST',
-        signal,
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({
-          grant_type: 'authorization_code',
-          code: data.authorization_code,
-          redirect_uri: `${ISSUER}/deviceauth/callback`,
-          client_id: CLIENT_ID,
-          code_verifier: data.code_verifier,
-        }).toString(),
-      })
+      const tokenResponse = await explainCertificates(
+        fetch(`${ISSUER}/oauth/token`, {
+          method: 'POST',
+          signal,
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: new URLSearchParams({
+            grant_type: 'authorization_code',
+            code: data.authorization_code,
+            redirect_uri: `${ISSUER}/deviceauth/callback`,
+            client_id: CLIENT_ID,
+            code_verifier: data.code_verifier,
+          }).toString(),
+        }),
+      )
 
       if (!tokenResponse.ok) {
         throw new Error(`Token exchange failed: ${tokenResponse.status}`)

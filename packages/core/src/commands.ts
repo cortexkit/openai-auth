@@ -45,6 +45,7 @@ import {
   isSafeResetAccountKey,
   KILLSWITCH_FLOORS_SCHEMA,
 } from './accounts'
+import { certificateErrorOf, certificateTextIn } from './certificates'
 import { createLogger } from './logger'
 import {
   chatgptRowIdentity,
@@ -618,6 +619,40 @@ export function loginAddInput(account: IngestAccount): AddInput {
   }
 }
 
+const CERTIFICATE_FAILURE_CODE = 'certificate'
+
+/**
+ * The menu shows only a generic line for an error it doesn't know, so a
+ * certificate failure is handed over as a `CommandError` with its own text.
+ */
+export async function showCertificateFailure<T>(work: Promise<T>): Promise<T> {
+  try {
+    return await work
+  } catch (error) {
+    const certificate = certificateErrorOf(error)
+    throw certificate
+      ? new CommandError(CERTIFICATE_FAILURE_CODE, certificate.message)
+      : error
+  }
+}
+
+/**
+ * The lines of a failed quota check. A certificate failure concerns the whole
+ * computer, so its text is shown once instead of once per account.
+ */
+export function quotaCheckFailureText<T extends { error?: string }>(
+  failures: readonly T[],
+  line: (failure: T) => string,
+): string {
+  return [
+    ...new Set(
+      failures.map(
+        (failure) => certificateTextIn(failure.error) ?? line(failure),
+      ),
+    ),
+  ].join('\n')
+}
+
 /** The Accounts section's add action, over this plugin's OAuth login. */
 export function menuLogin(
   deps: MenuLoginDeps,
@@ -640,35 +675,39 @@ export function menuLogin(
           ? values.label.trim()
           : undefined
       const headless = values.headless === true
-      const flow = await deps.begin({
-        ...(label !== undefined ? { label } : {}),
-        headless,
-      })
+      const flow = await showCertificateFailure(
+        deps.begin({
+          ...(label !== undefined ? { label } : {}),
+          headless,
+        }),
+      )
       const message = headless
         ? `Open this verification URL:\n\n${flow.url}\n\nThen enter the code: ${flow.instructions.match(/Enter code: (.+)/)?.[1] ?? flow.instructions}\n\nThe account is added when you finish.`
         : `Open this URL and complete sign-in:\n\n${flow.url}\n\n${flow.instructions}\n\nThe account is added when you finish.`
-      const completion = flow.completion.then(async (account) => {
-        // Enrollment may change while the browser is open. Check before even
-        // reading main's identity, not just when the add action starts.
-        if (vault && (await vault.authority()) !== 'local')
-          throw new CommandError(
-            'vault-local-action',
-            VAULT_LOCAL_ACTION_REFUSAL,
-          )
-        const main = await deps.mainIdentity?.()
-        if (
-          account.id === MAIN_ROW_ID ||
-          (account.accountId &&
-            main &&
-            sameChatgptAccount(main, account.accountId))
-        ) {
-          // The internal id only: the ChatGPT identity is sensitive.
-          log.warn('account add rejected (main identity)', { id: account.id })
-          throw new CommandError('main-account', MAIN_ACCOUNT_REFUSAL)
-        }
-        log.info('account added', { id: account.id })
-        return loginAddInput(account)
-      })
+      const completion = showCertificateFailure(flow.completion).then(
+        async (account) => {
+          // Enrollment may change while the browser is open. Check before even
+          // reading main's identity, not just when the add action starts.
+          if (vault && (await vault.authority()) !== 'local')
+            throw new CommandError(
+              'vault-local-action',
+              VAULT_LOCAL_ACTION_REFUSAL,
+            )
+          const main = await deps.mainIdentity?.()
+          if (
+            account.id === MAIN_ROW_ID ||
+            (account.accountId &&
+              main &&
+              sameChatgptAccount(main, account.accountId))
+          ) {
+            // The internal id only: the ChatGPT identity is sensitive.
+            log.warn('account add rejected (main identity)', { id: account.id })
+            throw new CommandError('main-account', MAIN_ACCOUNT_REFUSAL)
+          }
+          log.info('account added', { id: account.id })
+          return loginAddInput(account)
+        },
+      )
       return { status: 'pending', message, completion }
     },
   }
@@ -1546,6 +1585,13 @@ function resetErrorPayload(
   error: unknown,
   boundChatgptAccountId?: string,
 ): ResetStepResult {
+  const certificate = certificateErrorOf(error)
+  if (certificate)
+    return resetResultPayload(
+      accountKey,
+      CERTIFICATE_FAILURE_CODE,
+      `## Reset credit\n\nNo redemption was sent. ${certificate.message}`,
+    )
   if (error instanceof ResetRedemptionError) {
     const messages: Record<string, string> = {
       identity_mismatch:

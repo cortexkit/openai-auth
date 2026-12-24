@@ -154,7 +154,7 @@ export class RawWebSocket {
         this.readyState = 3
         const message = e instanceof Error ? e.message : String(e)
         void this.log('socket_error', { message })
-        this.emit('error', { message })
+        this.emit('error', { message, code: (e as { code?: unknown }).code })
       })
       socket.on('close', (hadError) => {
         this.readyState = 3

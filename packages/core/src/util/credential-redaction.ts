@@ -1,5 +1,6 @@
 import { types } from 'node:util'
 import { isCatalogTrustRefusal } from '../catalog-trust'
+import { certificateErrorOf, isCertificateError } from '../certificates'
 import { redactStrings } from '../logger'
 
 const escapedErrorField =
@@ -289,6 +290,18 @@ function ownData(value: unknown, key: PropertyKey): unknown {
   return descriptor && 'value' in descriptor ? descriptor.value : undefined
 }
 
+/**
+ * The `code` of an error and of its causes, copied without running caller code.
+ * Four levels cover a runtime's error inside the wrappers used here.
+ */
+function ownCauses(error: unknown, depth = 4): object | undefined {
+  if (depth === 0 || !safeObject(error)) return undefined
+  return {
+    code: ownData(error, 'code'),
+    cause: ownCauses(ownData(error, 'cause'), depth - 1),
+  }
+}
+
 function boundedText(text: string, credential?: string): string {
   // Scrub before truncating so a credential crossing the limit cannot survive as a prefix.
   return redactCredentialText(text, credential).slice(0, diagnosticLimit)
@@ -314,6 +327,9 @@ export function redactCredentialError(
   // Its text is fixed and holds no provider data. Callers up the stack need the
   // type to tell a final refusal from a failed send.
   if (isCatalogTrustRefusal(error)) return error
+  if (isCertificateError(error)) return error
+  const certificate = certificateErrorOf(ownCauses(error))
+  if (certificate) return certificate
   let message = ownData(error, 'message')
   let name = ownData(error, 'name')
   if (safeObject(error) && error instanceof DOMException) {

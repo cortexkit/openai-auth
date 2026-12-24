@@ -35,6 +35,7 @@ import {
   extractAccountId,
   flowCleanup,
   generatePKCE,
+  isCertificateError,
   isVaultHosted,
   loadAccounts,
   mutateAccounts,
@@ -201,7 +202,10 @@ async function authorizeHeadless(version: string): Promise<AuthOAuthResult> {
           expires: Date.now() + (tokens.expires_in ?? 3600) * 1000,
           accountId: extractAccountId(tokens),
         }
-      } catch {
+      } catch (error) {
+        // A failed result carries no text, so this one is thrown like every
+        // failure of the browser sign-in.
+        if (isCertificateError(error)) throw error
         return { type: 'failed' }
       }
     },

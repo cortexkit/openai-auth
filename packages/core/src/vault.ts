@@ -59,6 +59,7 @@ import {
 import { CommandError } from '@cortexkit/common-auth/commands'
 import { PrivateFileError } from '@cortexkit/common-auth/fs'
 import { projectQuota, type QuotaMap } from '@cortexkit/common-auth/quota'
+import { type CertificateError, CertificateFailures } from './certificates'
 import { normalizeInsulaCodexQuota, settleInsulaQuota } from './insula-quota'
 import { createLogger } from './logger'
 import { extractAccountIdFromClaims, parseJwtClaims } from './oauth'
@@ -329,6 +330,7 @@ export class OpenAiVault {
   readonly #options: OpenAiVaultOptions
   readonly #consumer: ClaustrumConsumer<VaultInsulaQuota>
   readonly #pulls = new Map<string, Promise<unknown>>()
+  readonly #certificateFailures = new CertificateFailures()
   /** The latest reading of each route that is still being stored. */
   readonly #storing = new Map<string, Promise<void>>()
   readonly #quotaPolls = new Map<
@@ -1012,11 +1014,13 @@ export class OpenAiVault {
             accountKey: routeId,
             logger: log,
           })
+          this.#certificateFailures.note('check', routeId)
           await this.recordSnapshot(routeId, snapshot, true, attempt, checkedAt)
           failure = undefined
           return new Response(null, { status: 200 })
         } catch (error) {
           failure = errorMessage(error)
+          this.#certificateFailures.note('check', routeId, error)
           const status = (error as { status?: unknown } | null)?.status
           // An HTTP failure is returned as a response so the consumer sees
           // its status and reports a 401 to the vault; an error with no
@@ -1058,6 +1062,19 @@ export class OpenAiVault {
       })
     this.#pulls.set(routeId, pull)
     return pull
+  }
+
+  /**
+   * The certificate error that left an account without a current quota reading
+   * (`check`). There is none for `refresh`: the vault refreshes its own logins.
+   */
+  certificateFailure(kind: 'refresh' | 'check'): CertificateError | undefined {
+    if (kind === 'refresh') return undefined
+    for (const route of this.routes()) {
+      const failure = this.#certificateFailures.get('check', route.id)
+      if (failure) return failure
+    }
+    return undefined
   }
 
   /** Readings for the routable vault accounts whose last one is older than `maxAgeMs`. */

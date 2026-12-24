@@ -8,6 +8,7 @@
 
 import type { OAuthQuotaSnapshot } from './accounts.ts'
 import { parseRetryAfter } from './backoff.ts'
+import { explainCertificates } from './certificates.ts'
 import { createLogger } from './logger.ts'
 import { chatgptWorkspaceOf } from './oauth.ts'
 import { normalizeWham } from './quota-normalize.ts'
@@ -102,16 +103,18 @@ export async function codexRefreshFn(input: {
   expiresIn: number
 }> {
   assertNotTombstoneRefresh(input.refreshToken)
-  const response = await input.fetchImpl(`${CODEX_ISSUER}/oauth/token`, {
-    method: 'POST',
-    signal: AbortSignal.timeout(15_000),
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: input.refreshToken,
-      client_id: CODEX_CLIENT_ID,
-    }).toString(),
-  })
+  const response = await explainCertificates(
+    input.fetchImpl(`${CODEX_ISSUER}/oauth/token`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(15_000),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: input.refreshToken,
+        client_id: CODEX_CLIENT_ID,
+      }).toString(),
+    }),
+  )
   if (!response.ok) {
     const retryAfter = parseRetryAfter(response.headers.get('retry-after'))
     throw Object.assign(new Error(`Token refresh failed: ${response.status}`), {
@@ -179,18 +182,20 @@ export async function whamUsageFn(input: {
   const startedAt = Date.now()
   logger.debug('wham usage fetch started', { pid: process.pid, accountId })
   try {
-    const res = await input.fetchImpl(WHAM_USAGE_URL, {
-      signal: AbortSignal.timeout(15_000),
-      headers: {
-        authorization: `Bearer ${input.accessToken}`,
-        // A pool row's identity may be its seat; the header takes the
-        // workspace id.
-        'chatgpt-account-id': chatgptWorkspaceOf(input.accountId) ?? '',
-        'oai-client-platform': 'web',
-        'oai-client-version': '0',
-        'x-openai-target-path': '/backend-api/wham/usage',
-      },
-    })
+    const res = await explainCertificates(
+      input.fetchImpl(WHAM_USAGE_URL, {
+        signal: AbortSignal.timeout(15_000),
+        headers: {
+          authorization: `Bearer ${input.accessToken}`,
+          // A pool row's identity may be its seat; the header takes the
+          // workspace id.
+          'chatgpt-account-id': chatgptWorkspaceOf(input.accountId) ?? '',
+          'oai-client-platform': 'web',
+          'oai-client-version': '0',
+          'x-openai-target-path': '/backend-api/wham/usage',
+        },
+      }),
+    )
     if (!res.ok) {
       const retryAfter = parseRetryAfter(res.headers.get('retry-after'))
       throw Object.assign(new Error(`wham usage check failed: ${res.status}`), {

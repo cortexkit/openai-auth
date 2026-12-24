@@ -46,6 +46,8 @@ import {
   acquireOpenAiLimits,
   applyPendingPoolObservations,
   type PoolRefreshBackoff as BackoffEntry,
+  type CertificateError,
+  CertificateFailures,
   chatgptWorkspaceOf,
   extractChatgptSeatFromClaims,
   poolFileKey as fileKey,
@@ -273,6 +275,7 @@ export class PoolAccountSource {
   private readonly polled = new Set<string>()
   /** The latest poll outcome per row id, read back by `pollRows`. */
   private readonly pollOutcomes = new Map<string, PoolPollResult>()
+  private readonly certificateFailures = new CertificateFailures()
   private disposed = false
   /** Whether `deps.vaultFirstRoster` has settled (true when there is none). */
   private vaultRosterSettled: boolean
@@ -382,15 +385,18 @@ export class PoolAccountSource {
       now: this.now,
       pull: (request) => this.coalescedPull(request),
       onPullFailure: (rowId, error) => {
+        // The store's own message hides why the poll failed.
+        const message =
+          this.certificateFailures.get('check', rowId)?.message ?? error.message
         this.pollOutcomes.set(rowId, {
           id: rowId,
           ok: false,
-          error: error.message,
+          error: message,
         })
         this.log.warn('pool quota poll failed', {
           rowId,
           kind: error.kind,
-          error: error.message,
+          error: message,
         })
       },
       logger: this.log,
@@ -627,6 +633,7 @@ export class PoolAccountSource {
       observation = await this.deps.pullQuota(request)
       if (!observation) throw new Error('the quota poll returned no reading')
     } catch (error) {
+      this.certificateFailures.note('check', request.id, error)
       this.pollOutcomes.set(request.id, {
         id: request.id,
         ok: false,
@@ -634,6 +641,7 @@ export class PoolAccountSource {
       })
       throw error
     }
+    this.certificateFailures.note('check', request.id)
     this.pollOutcomes.set(request.id, { id: request.id, ok: true })
     const row = this.snapshot.rows.find((r) => r.id === request.id)
     if (
@@ -915,6 +923,7 @@ export class PoolAccountSource {
         provider,
       )
       if (outcome.status === 'rotated') {
+        this.certificateFailures.note('refresh', id)
         this.backoff.delete(id)
         this.rotated.set(id, {
           credential: outcome.credential,
@@ -1001,10 +1010,15 @@ export class PoolAccountSource {
     refreshToken: string | undefined,
     error: unknown,
   ): void {
+    const certificate = this.certificateFailures.note('refresh', id, error)
+    const shown = certificate ?? error
     this.log.warn('pool row refresh failed', {
       rowId: id,
-      error: error instanceof Error ? error.message : String(error),
+      error: shown instanceof Error ? shown.message : String(shown),
     })
+    // The next request may try again at once: the login is not at fault, and
+    // the person sees the certificate text instead of a retry delay.
+    if (certificate) return
     if (!refreshToken) return
     this.backoff.set(
       id,
@@ -1015,6 +1029,24 @@ export class PoolAccountSource {
         this.backoff.get(id),
       ),
     )
+  }
+
+  /**
+   * The certificate error that left a row (any row, or row `id`) without a
+   * usable token (`refresh`) or a current quota reading (`check`).
+   */
+  certificateFailure(
+    kind: 'refresh' | 'check',
+    id?: string,
+  ): CertificateError | undefined {
+    for (const row of this.snapshot.rows) {
+      if (!row.candidate || row.type !== 'oauth') continue
+      if (id !== undefined && row.id !== id) continue
+      if (kind === 'refresh' && this.usableToken(row)) continue
+      const failure = this.certificateFailures.get(kind, row.id)
+      if (failure) return failure
+    }
+    return undefined
   }
 
   /** Row id to the time a failed refresh may be retried, for rows with no usable token. */
@@ -1087,20 +1119,24 @@ export class PoolAccountSource {
       this.requestReading(row.id, true, store)
     }
     await store.pullsSettled()
-    return targets.map(
-      (row) =>
-        this.pollOutcomes.get(row.id) ?? {
-          id: row.id,
-          ok: false,
-          error: 'the quota poll did not run',
-        },
-    )
+    return targets.map((row) => {
+      const outcome = this.pollOutcomes.get(row.id) ?? {
+        id: row.id,
+        ok: false,
+        error: 'the quota poll did not run',
+      }
+      // A poll with the old token fails too, but not for the real reason.
+      const certificate =
+        !outcome.ok && this.certificateFailure('refresh', row.id)
+      return certificate ? { ...outcome, error: certificate.message } : outcome
+    })
   }
 
   /**
    * The bearer to use for one row outside a request (cachekeep, reset
    * credits), refreshed through the pool first when it is due. Undefined when
-   * the row is missing, not a candidate, or holds no usable token.
+   * the row is missing, not a candidate, or holds no usable token. Throws the
+   * certificate error when that is why the token could not be refreshed.
    */
   async accessFor(
     id: string,
@@ -1117,7 +1153,10 @@ export class PoolAccountSource {
     // another account's tokens), and then it has no bearer to offer.
     if (!current.candidate) return undefined
     const token = this.usableToken(current)
-    return token ? { row: current, token } : undefined
+    if (token) return { row: current, token }
+    const certificate = this.certificateFailure('refresh', id)
+    if (certificate) throw certificate
+    return undefined
   }
 
   /**

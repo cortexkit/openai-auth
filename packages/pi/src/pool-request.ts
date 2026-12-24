@@ -44,6 +44,7 @@ import {
 } from '@cortexkit/common-auth/routing'
 import {
   type AccountStorage,
+  type CertificateError,
   chatgptRowIdentity,
   chatgptWorkspaceOf,
   decideOpenAiLimit,
@@ -207,6 +208,11 @@ export interface PiRouteContext<A extends RouteAttempt> {
    * served request so it can log when an account starts serving on them.
    */
   creditsServing?: CreditsServing
+  /**
+   * The certificate error that left an account without a usable token
+   * (`refresh`) or a quota reading (`check`), if any did.
+   */
+  certificateFailure?(kind: 'refresh' | 'check'): CertificateError | undefined
   log?: {
     debug(message: string, meta?: Record<string, unknown>): void
     info?(message: string, meta?: Record<string, unknown>): void
@@ -726,6 +732,21 @@ export async function routePiRequest<A extends RouteAttempt>(
   return routeOrdered(ctx, accounts)
 }
 
+/**
+ * Ends a request that no account can take with the certificate text, when a
+ * certificate is why an account can't serve. The usual texts would tell the
+ * person to sign in again or to wait, and neither helps.
+ */
+function throwCertificateFailure(
+  ctx: Pick<PiRouteContext<RouteAttempt>, 'certificateFailure'>,
+  reason: PoolBlock['reason'],
+): void {
+  const failure =
+    ctx.certificateFailure?.('refresh') ??
+    (reason === 'quota-unknown' ? ctx.certificateFailure?.('check') : undefined)
+  if (failure) throw failure
+}
+
 async function routeOrdered<A extends RouteAttempt>(
   ctx: PiRouteContext<A>,
   accounts: readonly RouteAccount[],
@@ -745,6 +766,7 @@ async function routeOrdered<A extends RouteAttempt>(
     ctx.log?.debug('pool admission blocked the request', {
       reason: plan.block.reason,
     })
+    throwCertificateFailure(ctx, plan.block.reason)
     if (
       ctx.limitPolicy?.execute &&
       (plan.block.reason === 'quota-exhausted' ||
@@ -808,6 +830,7 @@ async function routeOrdered<A extends RouteAttempt>(
     noteServed(ctx, routing, last.accountId)
     return { kind: 'sent', ...last }
   }
+  throwCertificateFailure(ctx, 'no-credential')
   return { kind: 'blocked', block: { reason: 'no-credential' } }
 }
 

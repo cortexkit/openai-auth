@@ -6,12 +6,17 @@ import {
 } from '@cortexkit/common-auth/fs'
 import {
   buildQuotaOperationError,
-  buildRefreshOperationError,
   formatRefreshBackoffMessage,
   isTransientQuotaError,
   quotaBackoffActive,
   refreshBackoffActive,
+  refreshErrorToStore,
 } from './backoff.ts'
+import {
+  type CertificateError,
+  CertificateFailures,
+  certificateErrorOf,
+} from './certificates.ts'
 import { createLogger } from './logger.ts'
 import { extractAccountId, sameChatgptAccount } from './oauth'
 import {
@@ -2333,7 +2338,7 @@ function recordRefreshError(
 ) {
   // A tombstone has no refresh to retry, so no backoff is recorded for it.
   if (error instanceof TombstoneRefreshError) return
-  account.lastRefreshError = buildRefreshOperationError({
+  account.lastRefreshError = refreshErrorToStore({
     error,
     now,
     refreshToken: account.refresh,
@@ -2346,7 +2351,8 @@ function recordQuotaRefreshError(
   error: unknown,
   now: number,
 ) {
-  if (error instanceof TombstoneRefreshError) return
+  if (error instanceof TombstoneRefreshError || certificateErrorOf(error))
+    return
   account.lastQuotaRefreshError = buildQuotaOperationError({
     error,
     now,
@@ -2416,7 +2422,8 @@ function canUseCachedQuotaAfterRefreshError(
   now: number,
 ) {
   return (
-    isTransientQuotaError(error) &&
+    // A certificate failure says nothing about the account or its last reading.
+    (isTransientQuotaError(error) || certificateErrorOf(error) !== undefined) &&
     quotaSnapshotPassesPolicy(account.quota, storage, now) &&
     cachedQuotaSnapshotStillRelevant(account.quota, now)
   )
@@ -2443,6 +2450,12 @@ export function fallbackRefreshLockName(accountId: string): string {
 }
 const FALLBACK_REFRESH_JOIN_WAIT_MS = 10_000
 const FALLBACK_REFRESH_JOIN_POLL_MS = 100
+// A failed refresh stores its error just after it gives up the lock.
+const FALLBACK_REFRESH_RECORD_MS = 1_000
+
+type RefreshFileLock = NonNullable<
+  Awaited<ReturnType<typeof acquireRefreshFileLock>>
+>
 
 export class FallbackAccountManager {
   private readonly now: () => number
@@ -2454,6 +2467,7 @@ export class FallbackAccountManager {
   readonly quotaManager: import('./quota-manager.ts').QuotaManager | null
   private readonly onFallbackStorageChanged: (() => void) | undefined
   private readonly options: AccountManagerOptions
+  private readonly certificateFailures = new CertificateFailures()
 
   constructor(options: AccountManagerOptions) {
     this.options = options
@@ -2893,56 +2907,82 @@ export class FallbackAccountManager {
     return refreshed
   }
 
+  /** The certificate error of the last row whose token could not be refreshed, if any. */
+  certificateFailure(): CertificateError | undefined {
+    return this.certificateFailures.any('refresh')
+  }
+
+  /**
+   * Waits for the refresh another process runs, and resolves to the account it
+   * stored. A refresh that failed on a certificate stores nothing, so when the
+   * lock is free and no result appears, this resolves to the lock and the
+   * caller refreshes the account itself.
+   */
   private async waitForConcurrentFallbackRefresh(
     account: OAuthAccount,
     storage: AccountStorage,
     previous: OAuthAccount,
     options: RefreshAccountOptions,
-  ): Promise<OAuthAccount | null> {
-    const deadline = Date.now() + FALLBACK_REFRESH_JOIN_WAIT_MS
-    while (Date.now() < deadline) {
-      await new Promise((resolve) =>
-        setTimeout(resolve, FALLBACK_REFRESH_JOIN_POLL_MS),
-      )
-      const latestStorage = await this.load()
-      const latestAccount = latestStorage?.accounts.find(
-        (candidate): candidate is OAuthAccount =>
-          candidate.id === account.id && isOAuthAccount(candidate),
-      )
-      if (!latestAccount) continue
+    takeLock: () => Promise<RefreshFileLock | null>,
+  ): Promise<OAuthAccount | RefreshFileLock | null> {
+    let lock: RefreshFileLock | null = null
+    try {
+      const deadline = Date.now() + FALLBACK_REFRESH_JOIN_WAIT_MS
+      let freeSince: number | undefined
+      while (Date.now() < deadline) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, FALLBACK_REFRESH_JOIN_POLL_MS),
+        )
+        const latestStorage = await this.load()
+        const latestAccount = latestStorage?.accounts.find(
+          (candidate): candidate is OAuthAccount =>
+            candidate.id === account.id && isOAuthAccount(candidate),
+        )
+        if (!latestAccount) continue
 
-      this.assertNotTombstoned(latestAccount)
+        this.assertNotTombstoned(latestAccount)
 
-      const changed =
-        latestAccount.access !== previous.access ||
-        latestAccount.refresh !== previous.refresh ||
-        (latestAccount.expires ?? 0) > (previous.expires ?? 0) + 60_000
-      if (
-        changed &&
-        (options.force ||
-          !tokenNeedsRefresh(latestAccount, latestStorage, this.now()))
-      ) {
-        updateStoredAccount(storage, latestAccount)
-        logR.debug('fallback oauth joined concurrent refresh', {
-          pid: process.pid,
-          accountId: latestAccount.id,
-          expiresInMs: latestAccount.expires
-            ? latestAccount.expires - this.now()
-            : undefined,
-        })
-        return latestAccount
+        const changed =
+          latestAccount.access !== previous.access ||
+          latestAccount.refresh !== previous.refresh ||
+          (latestAccount.expires ?? 0) > (previous.expires ?? 0) + 60_000
+        if (
+          changed &&
+          (options.force ||
+            !tokenNeedsRefresh(latestAccount, latestStorage, this.now()))
+        ) {
+          updateStoredAccount(storage, latestAccount)
+          logR.debug('fallback oauth joined concurrent refresh', {
+            pid: process.pid,
+            accountId: latestAccount.id,
+            expiresInMs: latestAccount.expires
+              ? latestAccount.expires - this.now()
+              : undefined,
+          })
+          return latestAccount
+        }
+
+        const refreshError = latestAccount.lastRefreshError
+        if (
+          refreshError &&
+          refreshBackoffActive(refreshError, latestAccount.refresh, this.now())
+        ) {
+          updateStoredAccount(storage, latestAccount)
+          throw new Error(formatRefreshBackoffMessage(refreshError, this.now()))
+        }
+
+        lock ??= await takeLock()
+        if (!lock) continue
+        freeSince ??= Date.now()
+        if (Date.now() - freeSince < FALLBACK_REFRESH_RECORD_MS) continue
+        const taken = lock
+        lock = null
+        return taken
       }
-
-      const refreshError = latestAccount.lastRefreshError
-      if (
-        refreshError &&
-        refreshBackoffActive(refreshError, latestAccount.refresh, this.now())
-      ) {
-        updateStoredAccount(storage, latestAccount)
-        throw new Error(formatRefreshBackoffMessage(refreshError, this.now()))
-      }
+      return null
+    } finally {
+      await lock?.release()
     }
-    return null
   }
 
   private assertNotShieldedMainRow(
@@ -2979,12 +3019,14 @@ export class FallbackAccountManager {
     }
 
     let sourceAccount = latestAccount ?? account
-    const fileLock = await acquireRefreshFileLock({
-      name: fallbackRefreshLockName(sourceAccount.id),
-      ttlMs: FALLBACK_REFRESH_LOCK_TTL_MS,
-      path: this.paths.configPath,
-      renew: true,
-    })
+    const takeLock = () =>
+      acquireRefreshFileLock({
+        name: fallbackRefreshLockName(sourceAccount.id),
+        ttlMs: FALLBACK_REFRESH_LOCK_TTL_MS,
+        path: this.paths.configPath,
+        renew: true,
+      })
+    let fileLock = await takeLock()
     if (!fileLock) {
       logR.debug('fallback oauth refresh skipped file lock', {
         pid: process.pid,
@@ -2995,9 +3037,12 @@ export class FallbackAccountManager {
         storage,
         sourceAccount,
         options,
+        takeLock,
       )
-      if (concurrent) return concurrent
-      throw new Error('Fallback OAuth refresh is already in progress')
+      if (!concurrent)
+        throw new Error('Fallback OAuth refresh is already in progress')
+      if (!('release' in concurrent)) return concurrent
+      fileLock = concurrent
     }
 
     try {
@@ -3037,11 +3082,18 @@ export class FallbackAccountManager {
           ? sourceAccount.expires - this.now()
           : undefined,
       })
-      const refreshed = await providerRefreshFn({
-        refreshToken: sourceAccount.refresh,
-        fetchImpl: this.fetchImpl,
-        now: this.now,
-      })
+      let refreshed: Awaited<ReturnType<ProviderRefreshFn>>
+      try {
+        refreshed = await providerRefreshFn({
+          refreshToken: sourceAccount.refresh,
+          fetchImpl: this.fetchImpl,
+          now: this.now,
+        })
+        this.certificateFailures.note('refresh', account.id)
+      } catch (error) {
+        this.certificateFailures.note('refresh', account.id, error)
+        throw error
+      }
       sourceAccount.access = refreshed.access
       sourceAccount.refresh = refreshed.refresh
       sourceAccount.expires = refreshed.expires

@@ -263,7 +263,8 @@ export type PoolAccess = Pick<
   | 'refreshBackoffFor'
   | 'requestReading'
   | 'recordSnapshot'
->
+> &
+  Partial<Pick<PoolAccountSource, 'certificateFailure'>>
 
 export interface OpenAIAdapterLogger {
   debug(message: string, data?: Record<string, unknown>): void
@@ -288,7 +289,7 @@ export type VaultAccess = Pick<
   | 'name'
 > &
   // The roster file names the vault whose rate-limit marks this host shares.
-  Partial<Pick<OpenAiVault, 'paths' | 'readingStored'>>
+  Partial<Pick<OpenAiVault, 'paths' | 'readingStored' | 'certificateFailure'>>
 
 /**
  * What one send went out with, carried as the attempt's `data`: the pool
@@ -2521,6 +2522,12 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         reservation = undefined
         refused.add(accountId)
       }
+      // Signing in again would fail the same way, so the certificate comes
+      // before the texts that ask for it.
+      if (accountId === undefined && !vaultMode && input.phase === 'request') {
+        const certificate = source.certificateFailure?.('refresh')
+        if (certificate) throw certificate
+      }
       // No row could serve and the login lives in another store. Without this,
       // the installer turns an empty choice into its generic no-account error;
       // give the same sign-in instructions OpenCode 1 gives instead. Only after
@@ -2636,6 +2643,15 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             message: body.error.message,
           })
         }
+      }
+      // Nothing better explains the refusal: an account may only lack a quota
+      // reading that could not be taken. The host's own answer to an earlier
+      // send stands on a retry.
+      if (accountId === undefined && input.phase === 'request') {
+        const certificate =
+          (vaultMode ? undefined : source.certificateFailure?.('check')) ??
+          vault?.certificateFailure?.('check')
+        if (certificate) throw certificate
       }
       log?.debug('pool account chosen', {
         kind: input.kind,

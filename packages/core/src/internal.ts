@@ -35,6 +35,7 @@ export {
   resolveCacheKeepAccountIdentity,
 } from './cachekeep'
 export * from './catalog-trust'
+export * from './certificates'
 export * from './chatgpt-seat-restamp'
 export * from './codex-body'
 export * from './codex-call-status'

@@ -9,6 +9,7 @@ import {
   type OAuthAccount,
 } from './accounts'
 import { formatRefreshBackoffMessage, refreshBackoffActive } from './backoff.ts'
+import { type CertificateError, certificateErrorOf } from './certificates'
 import { createLogger } from './logger'
 import type { whamUsageFn } from './provider'
 import type { QuotaManager } from './quota-manager'
@@ -415,6 +416,7 @@ export async function refreshAllQuota(
         }
 
         let refreshed: OAuthAccount
+        let certificate: CertificateError | undefined
         try {
           refreshed = asMain
             ? await deps.fallbackManager.refreshAccount(acct, storage, {
@@ -433,6 +435,7 @@ export async function refreshAllQuota(
             accountId: acct.id,
             error: errorMessage(refreshError),
           })
+          certificate = certificateErrorOf(refreshError)
           refreshed = acct
         }
 
@@ -444,7 +447,7 @@ export async function refreshAllQuota(
           recordOutcome({
             account: acct.id,
             ok: false,
-            error: 'no usable access token',
+            error: certificate?.message ?? 'no usable access token',
           })
           continue
         }

@@ -19,6 +19,7 @@ import type {
   OAuthQuotaSnapshot,
 } from './accounts.ts'
 import { buildQuotaOperationError, quotaBackoffActive } from './backoff.ts'
+import { certificateErrorOf } from './certificates.ts'
 import { quotaRecoveryAt, rateLimitWindowKey } from './limit-windows.ts'
 import { chatgptIdentityParts, sameChatgptAccount } from './oauth.ts'
 import { PRIMARY, type ProviderQuotaFn, SECONDARY } from './provider.ts'
@@ -922,7 +923,8 @@ export class QuotaManager {
 
   /** Main quota failure: arms main-only backoff and persists via onApiError. */
   private _handleMainFetchError(error: unknown): void {
-    if (QuotaManager.isAuthError(error)) return
+    // A certificate failure is this computer's, so it delays no later check.
+    if (QuotaManager.isAuthError(error) || certificateErrorOf(error)) return
     this.mainLastApiError = buildQuotaOperationError({
       error,
       now: this.now(),
@@ -942,7 +944,7 @@ export class QuotaManager {
     accessToken: string,
     error: unknown,
   ): void {
-    if (QuotaManager.isAuthError(error)) return
+    if (QuotaManager.isAuthError(error) || certificateErrorOf(error)) return
     const tokenFp = tokenFingerprint(accessToken)
     const previous =
       this.fallbackErrorTokenFps.get(accountId) === tokenFp

@@ -87,8 +87,7 @@ for (const client of ['bun', 'node'])
       const outcome = await connect(client, port)
       expect(received).toBe('')
       expect(outcome.type).toBe('error')
-      if (client === 'bun')
-        expect(outcome.code).toBe('DEPTH_ZERO_SELF_SIGNED_CERT')
+      expect(outcome.code).toBe('DEPTH_ZERO_SELF_SIGNED_CERT')
     })
 
     test('sends nothing to a server whose certificate names another host', async () => {
@@ -96,8 +95,7 @@ for (const client of ['bun', 'node'])
       const outcome = await connect(client, port, OTHER_HOST_CERTIFICATE.cert)
       expect(received).toBe('')
       expect(outcome.type).toBe('error')
-      if (client === 'bun')
-        expect(outcome.code).toBe('ERR_TLS_CERT_ALTNAME_INVALID')
+      expect(outcome.code).toBe('ERR_TLS_CERT_ALTNAME_INVALID')
     })
 
     test('upgrades with a server it trusts', async () => {

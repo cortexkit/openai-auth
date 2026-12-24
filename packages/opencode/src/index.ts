@@ -20,10 +20,10 @@ import {
   assertCatalogTrusted,
   BackgroundQuotaRefresh,
   beginAccountLogin,
-  buildRefreshOperationError,
   buildUserAgent,
   type CodexSessionMetadata,
   cacheKeepSettings,
+  certificateErrorOf,
   chatgptSeatOfToken,
   chatgptWorkspaceOf,
   codexOAuthModelLimit,
@@ -78,6 +78,7 @@ import {
   redactCredentialResponse,
   refreshAllQuota,
   refreshBackoffActive,
+  refreshErrorToStore,
   refreshPoolInBackground,
   refreshQuotaInBackground,
   reportSessionCacheResponse,
@@ -1725,7 +1726,7 @@ export async function CodexAuthPlugin(
                     await updateMainRefreshState((nextStorage) => {
                       nextStorage.refresh = nextStorage.refresh ?? {}
                       nextStorage.refresh.mainLastRefreshError =
-                        buildRefreshOperationError({
+                        refreshErrorToStore({
                           error,
                           now: Date.now(),
                           refreshToken: current.refresh,
@@ -2494,6 +2495,7 @@ export async function CodexAuthPlugin(
           // changed rows at once and a newly added row gets its first poll.
           afterWrite: () => poolSource.load(),
           vault,
+          quotaCheckFailure: (id) => poolSource.certificateFailure('check', id),
           resolveResetTarget: createResetTargetResolver({
             getAuth,
             refreshMainWithLease,
@@ -4219,6 +4221,8 @@ export async function CodexAuthPlugin(
                   },
                 }
               : {}),
+            certificateFailure: (kind) =>
+              (vaultMode ? vault : poolSource).certificateFailure(kind),
             storage: reqStorage,
             mode,
             sessionId,
@@ -4428,6 +4432,7 @@ export async function CodexAuthPlugin(
             // tombstone, or main lives in the account pool and its row has no
             // usable token. Main is then skipped and the fallbacks serve.
             let mainUnavailable = false
+            let mainCertificate: ReturnType<typeof certificateErrorOf>
             // Set when the slot holds the account-pool placeholder, so main is
             // the pool row `main` (and that row is not also a fallback).
             let pooledMain: PoolMainAccess | undefined
@@ -4489,7 +4494,11 @@ export async function CodexAuthPlugin(
                   if (error instanceof MainAccountInPoolError) {
                     await usePooledMain(await readAccounts(accountPaths))
                   }
-                  // Otherwise use the stale token on refresh failure.
+                  // A certificate failure leaves main without a valid token, so
+                  // only another account can serve. Otherwise use the stale
+                  // token on refresh failure.
+                  mainCertificate = certificateErrorOf(error)
+                  mainUnavailable ||= mainCertificate !== undefined
                 }
               }
               if (!mainInPool) primaryAccess = currentAuth.access ?? ''
@@ -4860,6 +4869,10 @@ export async function CodexAuthPlugin(
               }
             }
 
+            if (mainUnavailable && !fallbackServed) {
+              mainCertificate ??= fallbackManager.certificateFailure()
+              if (mainCertificate) throw mainCertificate
+            }
             // A transfer may have filled main while this request waited for
             // its refresh lock. The original snapshot can still lack the row,
             // so a token resolved from the newer snapshot counts as available.

@@ -54,8 +54,10 @@ import {
   BILLING_NOT_CHAINED,
   buildOpenAiQuotaRefusal,
   type CatalogTrustRefusal,
+  type CertificateError,
   type CodexEffortState,
   catalogTrustEnabled,
+  certificateErrorOf,
   chatgptSeatOfToken,
   chatgptWorkspaceOf,
   chooseVaultRouting,
@@ -71,6 +73,7 @@ import {
   FrameTurnState,
   hasVaultRoutingAccessor,
   isCatalogTrustRefusal,
+  isCertificateError,
   isCompleteQuotaHeaderFrame,
   isRecord,
   isVaultHosted,
@@ -98,6 +101,7 @@ import {
   resolveCodexEndpoint,
   resolveResponsesLite,
   type SessionDispatch,
+  setCertificateProgram,
   settleRoutedReading,
   startVaultRoutingWait,
   ttlForModel,
@@ -299,6 +303,14 @@ function isTransportCut(error: unknown): boolean {
     typeof message === 'string' &&
     TRANSPORT_ERROR_MESSAGES.some((pattern) => pattern.test(message))
   )
+}
+
+/**
+ * Ends pi-ai's own retries: it repeats every failed fetch except an aborted
+ * one. The real text replaces this one before Pi sees it.
+ */
+function finalSendError(): Error {
+  return Object.assign(new Error('Request was aborted'), { name: 'AbortError' })
 }
 
 /** An attempt as the router sees it, with the events it produced so far. */
@@ -550,6 +562,7 @@ export class PiOpenAIRuntime {
   constructor(deps: PiOpenAIRuntimeDeps) {
     this.deps = deps
     this.now = deps.now ?? Date.now
+    setCertificateProgram('Pi')
     this.backgroundQuota = new BackgroundQuotaRefresh(deps.backgroundQuota)
     this.installationID = deps.installationID ?? crypto.randomUUID()
     // Keep cached sockets and their response ids on one endpoint until restart.
@@ -1781,6 +1794,12 @@ export class PiOpenAIRuntime {
         }
       },
       placePin: placePiStickyPin,
+      certificateFailure: (kind) =>
+        (vaultMode
+          ? undefined
+          : (this.pool.certificateFailure(kind) ??
+            (kind === 'check' ? this.main.certificateFailure() : undefined))) ??
+        this.vault.certificateFailure(kind),
       creditsServing: this.creditsServing,
       // Only the credits info line: this router's debug lines stay off.
       log: {
@@ -1936,6 +1955,9 @@ export class PiOpenAIRuntime {
     const routingRequestId = () =>
       sentModel === model.id ? requestId : undefined
     let trustRefusal: CatalogTrustRefusal | undefined
+    // pi-ai reduces a failed send to its text, so the certificate error is kept
+    // here from the moment the send fails.
+    let certificate: CertificateError | undefined
     // pi-ai can resend, reconnect or switch to HTTP inside one attempt, so each
     // physical send is checked as well.
     const checkTrust = async () => {
@@ -2119,13 +2141,10 @@ export class PiOpenAIRuntime {
             try {
               await checkTrust()
             } catch {
-              // pi-ai repeats every failed fetch except an aborted one. The
-              // refusal's own text replaces this one before Pi sees it.
-              throw Object.assign(new Error('Request was aborted'), {
-                name: 'AbortError',
-              })
+              throw finalSendError()
             }
             beginSend(isCodexRequest ? BILLING_NOT_CHAINED : undefined)
+            certificate = undefined
             try {
               const shaped = isCodexRequest
                 ? shapePiCodexHttpRequest(init, wireSession, responsesLite)
@@ -2169,7 +2188,10 @@ export class PiOpenAIRuntime {
               return safe
             } catch (error) {
               // pi-ai can inspect a fetch rejection before emitting its shared partial error.
-              throw redactCredentialError(error, token)
+              const safe = redactCredentialError(error, token)
+              if (!isCertificateError(safe)) throw safe
+              certificate = safe
+              throw finalSendError()
             }
           },
           send,
@@ -2266,6 +2288,10 @@ export class PiOpenAIRuntime {
               owner: this,
               session: wireSession,
               ...(catalogTrustEnabled() ? { beforeSend: checkTrust } : {}),
+              // pi-ai goes on over HTTP, whose send then decides the outcome.
+              onError: (error) => {
+                certificate = certificateErrorOf(error)
+              },
               ...(receipt && {
                 markSend: () => {
                   startedAtMs = this.now()
@@ -2353,8 +2379,8 @@ export class PiOpenAIRuntime {
             billing?.end(outputStarted, false, status())
             // pi-ai reuses this message in earlier start/delta events; a clone leaves those aliases raw.
             event.error.errorMessage =
-              trustRefusal && event.reason !== 'aborted'
-                ? trustRefusal.message
+              (trustRefusal || certificate) && event.reason !== 'aborted'
+                ? (trustRefusal ?? certificate)?.message
                 : outputStarted && event.reason !== 'aborted'
                   ? afterOutputErrorMessage(event.error.errorMessage)
                   : redactCredentialText(event.error.errorMessage ?? '', token)
@@ -2554,6 +2580,7 @@ export class PiOpenAIRuntime {
         }),
       reload: () => this.pool.load(),
       vault: this.vault,
+      quotaCheckFailure: (id) => this.pool.certificateFailure('check', id),
       refreshAllQuota: async () => {
         const storage =
           (await this.readAuthority()) === 'local' ? await this.storage() : null
@@ -2611,6 +2638,8 @@ export interface PiPoolCommands {
   reload: () => Promise<unknown>
   /** Polls the quota of Pi's login, every pool row and every vault account now. */
   refreshAllQuota: () => Promise<RefreshAllQuotaResults>
+  /** The certificate error one pool row's last quota check ended with, if it did. */
+  quotaCheckFailure?: (id: string) => CertificateError | undefined
   /** Pi's connection to the Claustrum vault (the Vault section). */
   vault: OpenAiVault
 }

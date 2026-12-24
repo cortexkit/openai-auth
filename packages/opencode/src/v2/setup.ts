@@ -57,13 +57,16 @@ import {
   BackgroundQuotaRefresh,
   beginAccountLogin,
   type CatalogTrustRefusal,
+  type CertificateError,
   catalogTrusted,
+  certificateTextIn,
   codexRefreshFn,
   deferSessionCacheResponseTouch,
   extractChatgptSeat,
   hasVaultRoutingAccessor,
   isCatalogTrustRefusal,
   isCatalogTrustRefusalText,
+  isCertificateError,
   loadAccountSettings,
   loadAccounts,
   type OpenAiVaultOptions,
@@ -346,13 +349,17 @@ type SetupContext = Pick<
   Partial<Pick<Plugin.Context, 'command' | 'location'>>
 
 /**
- * Decides a retry without the installer when the model list is not trusted, and
- * reports whether it did. The installer would ask routing for another account.
+ * Decides a retry without the installer when the model list is not trusted, or
+ * when this plugin refused the request over a certificate, and reports whether
+ * it did. The installer would ask routing for another account.
  */
 async function settleUntrustedRetry(
   retry: SessionHooks['retry'],
 ): Promise<boolean> {
-  if (isCatalogTrustRefusalText(retry.error.message)) {
+  if (
+    isCatalogTrustRefusalText(retry.error.message) ||
+    certificateTextIn(retry.error.message)
+  ) {
     retry.decision = { retry: false }
     return true
   }
@@ -392,7 +399,8 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
     signal?: AbortSignal
     endPrimary?: () => void
     transportSelection: boolean
-    catalogRefusal?: CatalogTrustRefusal
+    /** Holds for every account, so its text replaces the installer's own. */
+    finalRefusal?: CatalogTrustRefusal | CertificateError
   }
   const observing = new AsyncLocalStorage<HookObservation>()
   const primaryAttempts = new WeakMap<Attempt<A>, () => void>()
@@ -609,7 +617,7 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
               endPrimary?.()
               // After partial output the installer replaces an account error
               // with its own no-account text. Show the real reason instead.
-              if (observation.catalogRefusal) throw observation.catalogRefusal
+              if (observation.finalRefusal) throw observation.finalRefusal
               // Preserve cancellation without exposing a custom abort reason.
               if (owned && signal?.aborted && error === signal.reason)
                 throw new DOMException(
@@ -859,13 +867,26 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
     },
   }
   setupTrace('before installOpenCode2Auth', ctx.location?.directory)
+  const keepFinalRefusal = async <T>(step: Promise<T> | T): Promise<T> => {
+    try {
+      return await step
+    } catch (error) {
+      const observation = observing.getStore()
+      if (
+        observation &&
+        (isCatalogTrustRefusal(error) || isCertificateError(error))
+      )
+        observation.finalRefusal = error
+      throw error
+    }
+  }
   const installation = await installOpenCode2Auth(
     context,
     {
       ...adapter,
       chooseAccount: (input) => {
         const choice = { ...input, requestSignal: observing.getStore()?.signal }
-        return adapter.chooseAccount(choice)
+        return keepFinalRefusal(adapter.chooseAccount(choice))
       },
       dropChoice: (input) => {
         const choice = {
@@ -875,16 +896,8 @@ export async function installPoolHooks<Q, A extends OpenAIAttemptData>(
         }
         return adapter.dropChoice?.(choice)
       },
-      accountHeaders: async (input) => {
-        try {
-          return await adapter.accountHeaders(input)
-        } catch (error) {
-          const observation = observing.getStore()
-          if (observation && isCatalogTrustRefusal(error))
-            observation.catalogRefusal = error
-          throw error
-        }
-      },
+      accountHeaders: (input) =>
+        keepFinalRefusal(adapter.accountHeaders(input)),
       answeredBy: async (input) => {
         const answered = await adapter.answeredBy?.(input)
         const data =
@@ -1575,6 +1588,7 @@ async function initializeOpenAIAuth(
                 }
               },
               beginAccountLogin: options.beginLogin ?? beginAccountLogin,
+              quotaCheckFailure: (id) => source.certificateFailure('check', id),
               refreshAllQuota: async () =>
                 (await source.pollRows(await loadAccounts(paths()))).map(
                   (row) => ({ ...row, account: row.id }),

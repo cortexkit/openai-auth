@@ -16,6 +16,7 @@
 
 import { connect as netConnect } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
+import { certificateErrorOf } from '@cortexkit/openai-auth-core/internal'
 
 import { dumpDiagnostic } from './dump'
 import { rejectedUpgradeEvent, rejectedUpgradeStatus } from './raw-ws-upgrade'
@@ -176,7 +177,11 @@ export class RawWebSocket {
         this.readyState = 3
         const message = e instanceof Error ? e.message : String(e)
         void this.log('socket_error', { message })
-        this.emit('error', { message })
+        this.emit('error', {
+          message,
+          code: (e as { code?: unknown }).code,
+          tlsRefused: certificateErrorOf(e) !== undefined,
+        })
       })
       socket.on('close', (hadError) => {
         if (this.emitRejectedUpgrade(true)) return

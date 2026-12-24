@@ -26,6 +26,7 @@ export {
   OPENAI_MENU_TITLE,
   type OpenAiMenuOptions,
   ORDERED_VARIANTS,
+  quotaCheckFailureText,
   type ResetCreditsDeps,
   type ResetStepResult,
   type ResetTargetIdentity,

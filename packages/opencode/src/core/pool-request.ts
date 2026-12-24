@@ -53,6 +53,7 @@ import type { PoolRow } from '@cortexkit/common-auth/store'
 import {
   type AccountStorage,
   buildOpenAiQuotaRefusal,
+  type CertificateError,
   chatgptWorkspaceOf,
   classifyOpenAiLimitBody,
   decideOpenAiLimit,
@@ -266,6 +267,11 @@ export interface PoolRequestContext {
    * served request so it can log when an account starts serving on them.
    */
   creditsServing?: CreditsServing
+  /**
+   * The certificate error that left an account without a usable token
+   * (`refresh`) or a quota reading (`check`), if any did.
+   */
+  certificateFailure?(kind: 'refresh' | 'check'): CertificateError | undefined
   log: {
     debug(message: string, meta?: Record<string, unknown>): void
     info?(message: string, meta?: Record<string, unknown>): void
@@ -920,6 +926,21 @@ export async function servePoolRequest(
   return serveOrdered(ctx, rows)
 }
 
+/**
+ * Ends a request that no account can take with the certificate text, when a
+ * certificate is why an account can't serve. The usual texts would tell the
+ * person to sign in again or to wait, and neither helps.
+ */
+function throwCertificateFailure(
+  ctx: PoolRequestContext,
+  reason: PoolBlock['reason'],
+): void {
+  const failure =
+    ctx.certificateFailure?.('refresh') ??
+    (reason === 'quota-unknown' ? ctx.certificateFailure?.('check') : undefined)
+  if (failure) throw failure
+}
+
 async function serveOrdered(
   ctx: PoolRequestContext,
   rows: readonly PoolTarget[],
@@ -941,6 +962,7 @@ async function serveOrdered(
       pid: process.pid,
       reason: plan.block.reason,
     })
+    throwCertificateFailure(ctx, plan.block.reason)
     return {
       response:
         terminalResponse(ctx, rows, plan.block) ??
@@ -1032,6 +1054,7 @@ async function serveOrdered(
     noteServed(ctx, routing, last.servedId)
     return last
   }
+  throwCertificateFailure(ctx, 'no-credential')
   return {
     response: ctx.blocked(
       { reason: 'no-credential' },

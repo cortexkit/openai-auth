@@ -31,6 +31,7 @@ import {
   OPENAI_COMMAND_NAME,
   type OpenAiMenuOptions,
   type OpenDialogPayload,
+  quotaCheckFailureText,
   type ResetTargetIdentity,
   resetCreditsSection,
   sessionSection,
@@ -41,6 +42,7 @@ import {
 import {
   type AccountPaths,
   type beginAccountLogin,
+  type CertificateError,
   cacheKeepSettings,
   chatgptRowIdentity,
   formatDumpBytes,
@@ -103,6 +105,8 @@ export interface OpenCodeMenuContext {
   beginAccountLogin?: typeof beginAccountLogin
   /** Actively poll quota for every account. */
   refreshAllQuota?: () => Promise<RefreshAllQuotaResult[]>
+  /** The certificate error one account's last quota check ended with, if it did. */
+  quotaCheckFailure?: (accountId: string) => CertificateError | undefined
   /** Refresh the sidebar-state file after a change. */
   refreshSidebar?: () => Promise<void>
   /** Re-read the pool so requests route across the changed rows at once. */
@@ -661,6 +665,12 @@ export function createOpenCodeMenu(ctx: OpenCodeMenuContext) {
               const store = ctx.store()
               for (const id of ids) await store.requestReading(id)
               await store.pullsSettled()
+              const certificate = ctx.quotaCheckFailure?.(ids[0] ?? '')
+              if (certificate)
+                throw new CommandError(
+                  'quota-check-failed',
+                  certificate.message,
+                )
               return
             }
             const results = (await ctx.refreshAllQuota?.()) ?? []
@@ -670,13 +680,11 @@ export function createOpenCodeMenu(ctx: OpenCodeMenuContext) {
             if (failures.length > 0)
               throw new CommandError(
                 'quota-check-failed',
-                failures
-                  .map((failure) =>
-                    failure.permanent
-                      ? `${failure.account}: sign-in no longer accepted — remove and add this account again`
-                      : `${failure.account}: fetch failed — check again to retry`,
-                  )
-                  .join('\n'),
+                quotaCheckFailureText(failures, (failure) =>
+                  failure.permanent
+                    ? `${failure.account}: sign-in no longer accepted — remove and add this account again`
+                    : `${failure.account}: fetch failed — check again to retry`,
+                ),
               )
           },
         }

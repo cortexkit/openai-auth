@@ -24,6 +24,8 @@ import {
   type QuotaObservation,
 } from '@cortexkit/common-auth/quota'
 import {
+  type CertificateError,
+  certificateErrorOf,
   chatgptSeatOfToken,
   type OAuthQuotaSnapshot,
 } from '@cortexkit/openai-auth-core/internal'
@@ -75,6 +77,7 @@ export class PiMainAccount {
   private firstPolledFor: string | undefined
   private inflight: Promise<MainPollResult> | undefined
   private lastPull: number | undefined
+  private certificate: CertificateError | undefined
 
   constructor(deps: PiMainAccountDeps) {
     this.deps = deps
@@ -104,6 +107,11 @@ export class PiMainAccount {
       this.firstPolledFor = key
       void this.pollNow()
     }
+  }
+
+  /** The certificate error the last quota poll ended with, if it did. */
+  certificateFailure(): CertificateError | undefined {
+    return this.token ? this.certificate : undefined
   }
 
   /** The token Pi last handed over, or undefined when none was seen yet. */
@@ -195,8 +203,10 @@ export class PiMainAccount {
           return { ok: true }
         this.snapshot = result.snapshot
         this.merge(result.observation)
+        this.certificate = undefined
         return { ok: true }
       } catch (error) {
+        this.certificate = certificateErrorOf(error)
         const message = error instanceof Error ? error.message : String(error)
         this.deps.log?.warn('Pi login quota poll failed', { error: message })
         return { ok: false, error: message }

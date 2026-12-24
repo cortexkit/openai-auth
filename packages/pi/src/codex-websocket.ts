@@ -30,6 +30,8 @@ type WebSocketAttempt = {
     socket: symbol,
   ): void
   onMessage(data: string): void
+  /** Sees a socket error before pi-ai keeps only its message. */
+  onError?(error: unknown): void
 }
 
 type ScopedAttempt = WebSocketAttempt & {
@@ -100,6 +102,9 @@ class PiRawCodexWebSocket extends RawWebSocket {
       this.cacheKey = cacheKey
       this.addEventListener('close', () => this.forget())
     }
+    this.addEventListener('error', (event) =>
+      (this.activeAttempt ?? attempt).onError?.(event),
+    )
     this.addEventListener('message', (event) => {
       const data = (event as { data?: unknown } | null)?.data
       if (typeof data === 'string') this.activeAttempt?.onMessage(data)

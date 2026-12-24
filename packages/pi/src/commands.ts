@@ -23,6 +23,7 @@ import {
   createOpenAiMenu,
   OPENAI_COMMAND_NAME,
   OPENAI_MENU_TITLE,
+  quotaCheckFailureText,
   resetCreditsSection,
   sessionSection,
   vaultSection,
@@ -151,6 +152,9 @@ export function createPiMenu(
         const store = pool.store()
         for (const id of ids) await store.requestReading(id)
         await store.pullsSettled()
+        const certificate = pool.quotaCheckFailure?.(ids[0] ?? '')
+        if (certificate)
+          throw new CommandError('quota-check-failed', certificate.message)
         return
       }
       const failures = (await pool.refreshAllQuota()).filter(
@@ -161,12 +165,11 @@ export function createPiMenu(
       if (failures.length > 0)
         throw new CommandError(
           'quota-check-failed',
-          failures
-            .map(
-              (failure) =>
-                `${failure.account}: ${failure.error ?? 'quota check failed'}`,
-            )
-            .join('\n'),
+          quotaCheckFailureText(
+            failures,
+            (failure) =>
+              `${failure.account}: ${failure.error ?? 'quota check failed'}`,
+          ),
         )
     },
     extras: [

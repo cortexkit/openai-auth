@@ -106,6 +106,9 @@ export function piResetCredits(options: {
       const accessToken = current?.candidate
         ? pool.usableToken(current)
         : undefined
+      const certificate =
+        !accessToken && pool.certificateFailure('refresh', accountKey)
+      if (certificate) throw certificate
       if (!current || !accessToken)
         throw new Error('The pool row holds no usable access token')
       return {

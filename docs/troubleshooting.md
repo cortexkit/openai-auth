@@ -34,6 +34,43 @@ Turn dumps off after debugging: `.body.json` files contain the full rewritten pr
 3. If the wrong build is still loaded, quit OpenCode and stop its background service if it is running. Run `opencode debug paths` with the same executable and environment to find the `cache` path. The default is `~/.cache/opencode` on Linux and macOS, and `%USERPROFILE%\.cache\opencode` on Windows. If set, `XDG_CACHE_HOME` changes the cache base.
 4. In that cache, remove only the matching `@cortexkit/opencode-openai-auth@<version>` folder, under `packages/` on OpenCode 1 or `npm/` on OpenCode 2. The folder can end in `@latest` for an unpinned entry. On older OpenCode 1 installs with a shared `node_modules/`, remove only `node_modules/@cortexkit/opencode-openai-auth` if present. Leave the rest of the cache and your config alone. Start OpenCode again and confirm the version in the sidebar.
 
+## Every request fails with a certificate error
+
+Many company networks and some security programs inspect HTTPS traffic with a certificate authority of their own. When OpenCode or Pi doesn't trust that authority, every request fails: messages, sign-in and usage checks. The plugin then shows:
+
+> This computer's network checks HTTPS with a certificate that OpenCode doesn't trust. Set NODE_EXTRA_CA_CERTS to your company's root certificate file and restart OpenCode. (SELF_SIGNED_CERT_IN_CHAIN)
+
+The code in brackets can be another one, such as `UNABLE_TO_VERIFY_LEAF_SIGNATURE`. For requests that OpenCode or Pi sends itself, such as the messages of OpenCode 2, you see the program's own text: `unable to verify the first certificate`, `self signed certificate in certificate chain` or, in Pi run by Node.js, only `fetch failed`.
+
+Your browser can work all the same, because it uses the computer's own list of certificate authorities. Pi run by Node.js doesn't unless you tell it to.
+
+**The setting that works for every host** is `NODE_EXTRA_CA_CERTS`: the full path of a PEM file with your company's root certificate. Ask your IT department for the file. Then set the variable where OpenCode or Pi starts and restart it:
+
+- **Linux and macOS**, in the startup file of your shell (for fish, use `set -Ux NODE_EXTRA_CA_CERTS /path/to/company-root.pem` once instead):
+
+  ```sh
+  export NODE_EXTRA_CA_CERTS=/path/to/company-root.pem
+  ```
+
+- **Windows**, in Command Prompt; then open a new terminal:
+
+  ```bat
+  setx NODE_EXTRA_CA_CERTS "C:\path\to\company-root.pem"
+  ```
+
+- **OpenCode 2** runs a background service that doesn't see a change in your terminal. Set it there, too:
+
+  ```sh
+  opencode service set env NODE_EXTRA_CA_CERTS /path/to/company-root.pem
+  opencode service restart
+  ```
+
+**Pi run by Node.js**, when your computer already trusts the authority: `NODE_USE_SYSTEM_CA=1` is enough and needs no file. It needs Node.js 24.6 or newer, or 22.19 or newer in version 22.
+
+The same text can say that the server's certificate isn't valid today, or that it belongs to another address. Then check the computer's date and time, or the proxy and the addresses in your settings.
+
+A certificate error is never held against an account: it isn't marked, signed out or delayed, and serves again as soon as the certificate is trusted. The plugin always checks certificates and has no setting to turn that off.
+
 ## Problems with stored credentials
 
 If OpenCode refuses startup because old and runtime credentials conflict, follow the [runtime-file recovery steps](configuration.md#the-move-from-opencodes-config-folder) before moving either copy.

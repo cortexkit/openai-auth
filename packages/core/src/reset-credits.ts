@@ -8,6 +8,7 @@ import {
   type ResetAccountState,
   type ResetInFlight,
 } from './accounts.ts'
+import { certificateErrorOf } from './certificates.ts'
 import { chatgptWorkspaceOf, sameChatgptIdentity } from './oauth.ts'
 
 const RESET_CREDITS_PATH = '/backend-api/wham/rate-limit-reset-credits'
@@ -626,6 +627,30 @@ function savedPairMatching(
     : undefined
 }
 
+/**
+ * Drops a pair this attempt saved and then never sent, so it isn't taken for a
+ * redemption with an unknown outcome. A pair that any other attempt has
+ * recorded an answer for is kept.
+ */
+async function dropUnsentPair(
+  deps: ResetStateDeps,
+  accountKey: string,
+  unsent: SavedResetPair,
+): Promise<void> {
+  await deps.mutateAccountsFn((current) => {
+    const state = resetStateForAccount(current, accountKey)
+    const persisted = savedPairMatching(state, unsent)
+    if (
+      state &&
+      persisted &&
+      persisted.unknownAnswers === undefined &&
+      persisted.rejectedStatus === undefined
+    )
+      delete state.inFlight
+    return current
+  }, storePaths(deps))
+}
+
 async function recordUnreconciledAnswer(
   deps: ResetStateDeps,
   accountKey: string,
@@ -743,8 +768,11 @@ export async function listResetCredits(
       headers: whamHeaders(token, RESET_CREDITS_PATH, accountId),
       signal: AbortSignal.timeout(RESET_LIST_TIMEOUT_MS),
     })
-  } catch {
-    throw new ResetCreditError('http_error', 'reset credit list request failed')
+  } catch (error) {
+    throw (
+      certificateErrorOf(error) ??
+      new ResetCreditError('http_error', 'reset credit list request failed')
+    )
   }
 
   if (!response.ok) {
@@ -822,6 +850,11 @@ function isTerminalConsumeKind(value: unknown): value is ResetConsumeKind {
   )
 }
 
+/**
+ * Sends one redemption. A failed send is `ambiguous`, since the server may have
+ * acted on it. A certificate failure is thrown instead: the connection was
+ * refused before the request was written, so the server never saw it.
+ */
 export async function consumeResetCredit(
   fetchImpl: typeof fetch,
   token: string,
@@ -844,6 +877,8 @@ export async function consumeResetCredit(
       signal: AbortSignal.timeout(RESET_CONSUME_TIMEOUT_MS),
     })
   } catch (error) {
+    const certificate = certificateErrorOf(error)
+    if (certificate) throw certificate
     return { kind: 'ambiguous', raw: error }
   }
 
@@ -976,6 +1011,9 @@ export async function runResetCreditRedemption(
   if (initial.kind === 'cooldown') throwForStateDecision(initial)
 
   let claim: ResetClaim
+  // Whether this attempt saved the pair itself, rather than reusing one that
+  // may already have been sent.
+  let newPair = false
   if (initial.kind === 'claim') {
     claim = initial.claim
   } else if (
@@ -1032,18 +1070,33 @@ export async function runResetCreditRedemption(
       )
     }
     claim = claimed.claim
+    newPair =
+      claimed.beforeState?.inFlight?.redeemRequestId !==
+      claim.inFlight.redeemRequestId
   }
 
   // Nothing is sent, and the saved pair is left as it is, when the pair
   // belongs to another ChatGPT account than the row is signed in as now.
   assertPairBelongsTo(claim.inFlight, identity)
-  const outcome = await consumeResetCredit(
-    deps.fetchImpl,
-    target.accessToken,
-    wireAccountId,
-    claim.inFlight.creditId,
-    claim.inFlight.redeemRequestId,
-  )
+  let outcome: ResetConsumeOutcome
+  try {
+    outcome = await consumeResetCredit(
+      deps.fetchImpl,
+      target.accessToken,
+      wireAccountId,
+      claim.inFlight.creditId,
+      claim.inFlight.redeemRequestId,
+    )
+  } catch (error) {
+    // Nothing was sent. A pair from an earlier attempt stays as it was, since
+    // that attempt's outcome is still open. If this write fails, the pair is
+    // left saved, which only makes a later spend reuse it.
+    if (newPair)
+      await dropUnsentPair(deps, input.accountKey, claim.inFlight).catch(
+        () => {},
+      )
+    throw error
+  }
   let saved: SavedResetPair | undefined
   let stateWriteFailed = false
   try {
