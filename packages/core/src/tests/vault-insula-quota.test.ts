@@ -699,6 +699,58 @@ describe('vault insula quota', () => {
     expect(env.daemon.insulaOpens).toBe(1)
   })
 
+  test.each(['person-a', 'person-b'])(
+    'a waiting insula reading of person-a lands only while the row is still theirs: %s',
+    async (person) => {
+      const env = await setup(false)
+      env.daemon.credentials.a = vaultSeatLogin('person-a', 'account-a')
+      await env.enrollVault()
+      const id = route(env.vault)
+      env.daemon.insula = {
+        reply: {
+          result: [{ ...current(env.now), personId: 'person-a' }],
+          completeProviders: ['codex'],
+        },
+      }
+      const poll = ClaustrumConsumer.prototype.pollInsulaQuotaForRoute
+      const late = spyOn(
+        ClaustrumConsumer.prototype,
+        'pollInsulaQuotaForRoute',
+      ).mockImplementation(async function (
+        this: ClaustrumConsumer<unknown>,
+        ...args: Parameters<typeof poll>
+      ) {
+        const reading = await poll.apply(this, args)
+        // The next person signs in after the reading was taken and before it
+        // is stored. Both use the same credential, account and route.
+        env.daemon.credentials.a = vaultSeatLogin(person, 'account-a', {
+          record_version: 2,
+        })
+        await env.vault.refresh()
+        return reading
+      })
+      try {
+        const polled = await env.vault.pollQuota(id)
+        const row = env.vault.snapshot()?.rows.find((row) => row.routeId === id)
+        expect(row).toMatchObject({
+          accountIdentity: 'account-a',
+          personId: person,
+        })
+        const quota = env.vault.routes().find((row) => row.id === id)?.quota
+        if (person === 'person-a') {
+          expect(polled).toEqual({ ok: true })
+          expect(windowsFromQuotaMap(quota)?.primary?.usedPercent).toBe(100)
+          expect(JSON.stringify(quota)).not.toContain('person-a')
+        } else {
+          expect(polled).toEqual({ ok: false, error: 'vault account changed' })
+          expect(windowsFromQuotaMap(quota)?.primary).toBeUndefined()
+        }
+      } finally {
+        late.mockRestore()
+      }
+    },
+  )
+
   test('background quota source logs again for a route that leaves and rejoins the roster', async () => {
     const env = await setup()
     const id = route(env.vault)

@@ -951,6 +951,8 @@ export class OpenAiVault {
           routeId,
           row.accountIdentity,
           observation,
+          // The person the reading names. The row may name the next one by now.
+          cached.insulaPersonId,
         )
         if (kept) {
           this.#logQuotaSource(routeId, 'insula', null)

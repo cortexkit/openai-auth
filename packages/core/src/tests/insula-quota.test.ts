@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { InsulaUsageEntry } from '@cortexkit/common-auth/claustrum'
-import { normalizeInsulaCodexQuota } from '../insula-quota'
+import { normalizeInsulaCodexQuota, settleInsulaQuota } from '../insula-quota'
 
 const fetchedAt = 1_700_000_000_000
 const context = { fetchedAt }
@@ -160,6 +160,20 @@ describe('insula codex normalization', () => {
       usedPercent: 100,
     })
     expect(reading?.spendControlCleared).toBeUndefined()
+  })
+
+  test('the person of a reading is gone once it is settled', () => {
+    const reading = normalizeInsulaCodexQuota(
+      { ...entry, personId: 'person-a' },
+      context,
+    )!
+    expect(reading.insulaPersonId).toBe('person-a')
+    const settled = settleInsulaQuota(reading, undefined)
+    expect(settled).not.toHaveProperty('insulaPersonId')
+    expect(settled.primary).toEqual(reading.primary)
+    expect(normalizeInsulaCodexQuota(entry, context)).not.toHaveProperty(
+      'insulaPersonId',
+    )
   })
 
   test('unusable primary falls back without inventing a window', () => {

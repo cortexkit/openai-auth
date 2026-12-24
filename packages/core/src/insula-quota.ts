@@ -118,13 +118,23 @@ const UNREPORTED_BUDGET_MS = 60 * 60_000
 export interface InsulaQuotaGaps {
   insulaCreditsUnlimitedUnstated?: true
   insulaBudgetUnstated?: true
+  /**
+   * The person insula read this quota for. Two people of one ChatGPT workspace
+   * share the account id, so only this tells whose reading it is once another
+   * of them has taken over the row.
+   */
+  insulaPersonId?: string
 }
 
-/** Decide what an insula reading leaves open from the quota stored before it. */
+/**
+ * Decide what an insula reading leaves open from the quota stored before it.
+ * The person is dropped here, so take `insulaPersonId` before settling.
+ */
 export function settleInsulaQuota<
   T extends OAuthQuotaSnapshot & InsulaQuotaGaps,
->(snapshot: T, quota: unknown): T {
-  let settled = snapshot
+>(snapshot: T, quota: unknown): Omit<T, 'insulaPersonId'> {
+  const { insulaPersonId: _person, ...reading } = snapshot
+  let settled: Omit<T, 'insulaPersonId'> = reading
   // A legacy pool without a balance cannot contradict an explicit unlimited
   // reading.
   if (
@@ -195,5 +205,6 @@ export function normalizeInsulaCodexQuota(
       (personal
         ? { spendControlCleared: true as const }
         : { insulaBudgetUnstated: true as const })),
+    ...(entry.personId !== undefined && { insulaPersonId: entry.personId }),
   }
 }
