@@ -1,4 +1,6 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
+import { copyFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ChatGPTModelCatalog } from '@cortexkit/openai-auth-core/internal'
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai'
@@ -15,16 +17,29 @@ import { isolatePiAgentDir } from './test-isolation.ts'
 
 const agentDir = isolatePiAgentDir()
 
-test('real Pi registers exactly the hosted models and their supported thinking levels', async () => {
+test('real Pi registers exactly the hosted models, their thinking levels and a list changed while it runs', async () => {
   const marker = 'CORTEXKIT_MODEL_FACTS'
   const previous = process.env[marker]
-  process.env[marker] = fileURLToPath(
-    new URL(
-      '../../../core/src/tests/fixtures/model-facts.json',
-      import.meta.url,
-    ),
-  )
   const dir = agentDir()
+  const file = join(dir, 'hosted-model-facts.json')
+  copyFileSync(
+    fileURLToPath(
+      new URL(
+        '../../../core/src/tests/fixtures/model-facts.json',
+        import.meta.url,
+      ),
+    ),
+    file,
+  )
+  process.env[marker] = file
+  const realInterval = globalThis.setInterval
+  const ticks: Array<() => void> = []
+  const interval = spyOn(globalThis, 'setInterval').mockImplementation(((
+    ...[run, ms, ...args]: Parameters<typeof setInterval>
+  ) => {
+    if (ms === 5_000) ticks.push(run as () => void)
+    return realInterval(run, ms, ...args)
+  }) as typeof setInterval)
   const settingsManager = SettingsManager.inMemory()
   const resourceLoader = new DefaultResourceLoader({
     cwd: dir,
@@ -88,7 +103,40 @@ test('real Pi registers exactly the hosted models and their supported thinking l
           .join(','),
       )
     }
+
+    const [first, ...rest] = Object.entries(modelFacts.sign_ins.chatgpt)
+    if (!first) throw new Error('Missing a model in the fixture')
+    const added = 'openai/gpt-6.4-astra'
+    writeFileSync(
+      `${file}.next`,
+      JSON.stringify({
+        ...modelFacts,
+        models: {
+          ...modelFacts.models,
+          [added]: {
+            ...modelFacts.models['openai/gpt-6.3-astra'],
+            name: 'GPT-6.4 Astra',
+          },
+        },
+        sign_ins: {
+          chatgpt: { ...Object.fromEntries(rest), [added]: first[1] },
+        },
+      }),
+    )
+    renameSync(`${file}.next`, file)
+    expect(ticks.length).toBeGreaterThan(0)
+    for (const tick of ticks) tick()
+    const changed = session.modelRuntime.getModels('openai-codex')
+    expect(changed.map(({ id }) => id).sort()).toEqual(
+      [...rest.map(([id]) => id), added]
+        .map((id) => id.slice('openai/'.length))
+        .sort(),
+    )
+    expect(changed.find(({ id }) => id === 'gpt-6.4-astra')?.name).toBe(
+      'GPT-6.4 Astra',
+    )
   } finally {
+    interval.mockRestore()
     await session?.extensionRunner.emit({
       type: 'session_shutdown',
       reason: 'quit',

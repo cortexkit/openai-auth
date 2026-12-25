@@ -1,5 +1,11 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,7 +41,7 @@ test('reads the ChatGPT plane, not the platform model list', () => {
   }
 })
 
-test('caches successful and failed reads and warns once per fallback and unknown effort', async () => {
+test('reads a changed file again, keeps the last good facts and warns once per fallback and unknown effort', async () => {
   const previous = process.env[marker]
   const dir = mkdtempSync(join(tmpdir(), 'openai-model-facts-'))
   const log = join(dir, 'test.log')
@@ -67,7 +73,10 @@ test('caches successful and failed reads and warns once per fallback and unknown
     const missing = path('missing.json')
     expect(loadChatGPTModelCatalog()).toBeUndefined()
     writeFileSync(missing, JSON.stringify(catalog))
-    expect(loadChatGPTModelCatalog()).toBeUndefined()
+    expect([...(loadChatGPTModelCatalog()?.keys() ?? [])]).toEqual([
+      'gpt-no-row',
+      'gpt-partial',
+    ])
 
     process.env[marker] = dir // Reading a directory as a file cannot produce valid JSON.
     expect(loadChatGPTModelCatalog()).toBeUndefined()
@@ -93,14 +102,34 @@ test('caches successful and failed reads and warns once per fallback and unknown
           },
         ],
       ])
+      expect(loadChatGPTModelCatalog()).toBe(facts)
+      writeFileSync(partial, '{ "schema": 1')
+      expect(loadChatGPTModelCatalog()).toBe(facts)
       rmSync(partial)
       expect(loadChatGPTModelCatalog()).toBe(facts)
+
+      const next = `${partial}.next`
+      const { 'openai/gpt-partial': plane } = catalog.sign_ins.chatgpt
+      writeFileSync(
+        next,
+        JSON.stringify({
+          ...catalog,
+          sign_ins: { chatgpt: { 'openai/gpt-partial': plane } },
+        }),
+      )
+      renameSync(next, partial)
+      expect([...(loadChatGPTModelCatalog()?.keys() ?? [])]).toEqual([
+        'gpt-partial',
+      ])
     }
     await flushForTest()
     const lines = readFileSync(log, 'utf8').trim().split('\n')
-    expect(lines).toHaveLength(4)
+    expect(lines).toHaveLength(5)
     expect(lines.join('\n')).toContain(
       'Cannot use CortexKit model facts file; using the built-in model catalog',
+    )
+    expect(lines.join('\n')).toContain(
+      'Cannot use the changed CortexKit model facts file; keeping the last good one',
     )
     expect(lines.join('\n')).toContain(
       'Missing CortexKit model facts row; using the built-in model record',

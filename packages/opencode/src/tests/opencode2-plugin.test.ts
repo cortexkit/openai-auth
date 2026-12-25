@@ -4,7 +4,13 @@
 // OpenCode 2 fires them.
 
 import { afterEach, describe, expect, it, spyOn } from 'bun:test'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import {
   isPlaceholderCredential,
@@ -1343,6 +1349,49 @@ describe('OpenCode 2 entry: models', () => {
       status: 'active',
       capabilities: { input: ['text', 'image'] },
     })
+  })
+
+  it('offers a model from hosted facts replaced while OpenCode runs', async () => {
+    const marker = 'CORTEXKIT_MODEL_FACTS'
+    const previous = process.env[marker]
+    cleanups.push(() => {
+      if (previous === undefined) delete process.env[marker]
+      else process.env[marker] = previous
+    })
+    const { host, files } = await startPool('main-first', [{ id: 'main' }])
+    const file = join(files.dir, 'hosted-model-facts.json')
+    const write = (path: string, ids: string[]) =>
+      writeFileSync(
+        path,
+        JSON.stringify({
+          schema: 1,
+          models: Object.fromEntries(
+            ids.map((id) => [`openai/${id}`, { name: `Hosted ${id}` }]),
+          ),
+          sign_ins: {
+            chatgpt: Object.fromEntries(ids.map((id) => [`openai/${id}`, {}])),
+          },
+        }),
+      )
+    const offered = () =>
+      host
+        .transformModels(
+          ['gpt-6.3-astra', 'gpt-6.4-astra'].map((id) => ({
+            id,
+            providerID: 'openai',
+            enabled: true,
+            limit: { context: 1, output: 1 },
+          })),
+        )
+        .filter(({ enabled }) => enabled)
+        .map((model: EditableModel) => model.name)
+
+    write(file, ['gpt-6.3-astra'])
+    process.env[marker] = file
+    expect(offered()).toEqual(['Hosted gpt-6.3-astra'])
+    write(`${file}.next`, ['gpt-6.3-astra', 'gpt-6.4-astra'])
+    renameSync(`${file}.next`, file)
+    expect(offered()).toEqual(['Hosted gpt-6.3-astra', 'Hosted gpt-6.4-astra'])
   })
 
   it('registers the rules as a model transform for provider openai only', async () => {

@@ -95,8 +95,10 @@ export function applyCodexModelRules(
 export function registerCodexModelRules(ctx: {
   readonly model: Pick<Plugin.Context['model'], 'transform'>
 }): Promise<Registration> {
-  const catalog = loadChatGPTModelCatalog()
   return ctx.model.transform((editor) => {
+    // OpenCode runs this again after every change of its own model list, which
+    // is when the host may have replaced the facts too.
+    const catalog = loadChatGPTModelCatalog()
     const models = editor.list(OPENAI_PROVIDER_ID)
     const ids = models.map((model) => String(model.id))
     if (catalog) {

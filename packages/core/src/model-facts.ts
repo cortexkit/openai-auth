@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { createLogger } from './logger'
 import { isRecord } from './util/record'
@@ -46,7 +46,10 @@ function processCache() {
   global[CACHE] ??= { warnings: new Set(), unknownEfforts: new Set() }
   return global[CACHE]
 }
-const parsedByPath = new Map<string, ChatGPTModelCatalog | undefined>()
+const readByPath = new Map<
+  string,
+  { version: string | undefined; catalog: ChatGPTModelCatalog | undefined }
+>()
 
 function warnOnce(message: string) {
   const { warnings } = processCache()
@@ -154,23 +157,43 @@ function parseCatalog(value: unknown): ChatGPTModelCatalog | undefined {
   return catalog
 }
 
-/** Snapshot hosted picker facts at setup, including a failed read, for each path. */
+/** Which content a path holds: the host replaces the file by a rename. */
+function fileVersion(path: string): string | undefined {
+  try {
+    const { ino, size, mtimeMs } = statSync(path)
+    return `${ino}:${size}:${mtimeMs}`
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The hosted picker facts. The host can replace the file while it runs, so
+ * this reads it again when it has changed and otherwise returns the same
+ * object. A file that can't be used leaves the last good facts in place.
+ */
 export function loadChatGPTModelCatalog(): ChatGPTModelCatalog | undefined {
   const path = process.env.CORTEXKIT_MODEL_FACTS
   if (path === undefined) return
-  const cache = parsedByPath
-  if (cache.has(path)) return cache.get(path)
+  // Taken before the read: a file replaced in between is read again next time.
+  const version = isAbsolute(path) ? fileVersion(path) : undefined
+  const last = readByPath.get(path)
+  if (last && last.version === version) return last.catalog
   let catalog: ChatGPTModelCatalog | undefined
   try {
-    if (isAbsolute(path))
+    if (version !== undefined)
       catalog = parseCatalog(JSON.parse(readFileSync(path, 'utf8')))
   } catch {
-    // A missing, unreadable, or invalid file leaves the legacy tables active.
+    // Handled below, like a file with an unknown shape.
   }
   if (!catalog)
     warnOnce(
-      'Cannot use CortexKit model facts file; using the built-in model catalog',
+      last?.catalog
+        ? 'Cannot use the changed CortexKit model facts file; keeping the last good one'
+        : 'Cannot use CortexKit model facts file; using the built-in model catalog',
     )
-  cache.set(path, catalog)
-  return catalog
+  else if (last) log.info('Model facts read again', { models: catalog.size })
+  const current = catalog ?? last?.catalog
+  readByPath.set(path, { version, catalog: current })
+  return current
 }

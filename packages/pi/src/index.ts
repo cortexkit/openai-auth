@@ -243,7 +243,7 @@ export function openAICodexModels(
     })
 }
 
-/** How often enrollment approved outside the menu is noticed. */
+/** How often a changed vault connection or model list is noticed. */
 const PROVIDER_SYNC_INTERVAL_MS = 5_000
 
 /** The same provider and model ids are used for local and vault accounts. */
@@ -291,7 +291,7 @@ export default async function cortexKitPiOpenAIAuth(pi: ExtensionAPI) {
     registerCommands(pi, { settingsStartup })
     return
   }
-  const catalog = loadChatGPTModelCatalog()
+  let catalog = loadChatGPTModelCatalog()
   const runtime = createPiOpenAIRuntime(
     settingsStartup.paths,
     settingsStartup.snapshot,
@@ -308,7 +308,20 @@ export default async function cortexKitPiOpenAIAuth(pi: ExtensionAPI) {
         : undefined,
       explicit,
     )
+  const syncCatalog = () => {
+    const current = loadChatGPTModelCatalog()
+    if (current === catalog) return
+    catalog = current
+    registerPiProvider(pi, runtime, catalog)
+  }
   const syncInBackground = () => {
+    try {
+      syncCatalog()
+    } catch (error) {
+      modelLog.warn('Pi did not take the changed model list', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
     // A quota poll or menu edit can update the cached readings while Pi is idle.
     runtime.refreshQuotaStatus()
     void syncSlot(false).catch(() => {
