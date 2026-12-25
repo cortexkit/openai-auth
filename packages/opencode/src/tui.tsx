@@ -245,12 +245,15 @@ function formatUntil(until: number | undefined): string {
 // credits, reset credits): muted label left, value right. Like the quota rows
 // it stays on one line: it measures its own width and, when both do not fit,
 // cuts only the label (with …), keeping one blank cell before the value.
+// Refreshes mount these rows anew. `lastWidth` carries the width over, or the
+// whole label would show for one frame each time.
 function AccountMetaRow(props: {
   theme: ThemeCurrent
   label: string
   value: string
+  lastWidth: { current: number }
 }) {
-  const [width, setWidth] = createSignal(0)
+  const [width, setWidth] = createSignal(props.lastWidth.current)
   let row: { width: number } | undefined
   const label = () => {
     const columns = width()
@@ -265,7 +268,10 @@ function AccountMetaRow(props: {
       ref={(element: { width: number }) => {
         row = element
       }}
-      onSizeChange={() => setWidth(row?.width ?? 0)}
+      onSizeChange={() => {
+        props.lastWidth.current = row?.width ?? 0
+        setWidth(props.lastWidth.current)
+      }}
       width='100%'
       flexDirection='row'
       justifyContent='space-between'
@@ -638,6 +644,7 @@ function QuotaSidebar(props: {
   const collapsed = props.controller.collapsed
   const [state, setState] = createSignal<SidebarState>(DEFAULT_SIDEBAR_STATE)
   const [now, setNow] = createSignal(Date.now())
+  const metaRowWidth = { current: 0 }
   let lastUpdated = 0
   let debounce: ReturnType<typeof setTimeout> | null = null
   let disposed = false
@@ -882,6 +889,7 @@ function QuotaSidebar(props: {
                 theme={theme()}
                 label={row.label}
                 value={row.value}
+                lastWidth={metaRowWidth}
               />
             )}
           </For>

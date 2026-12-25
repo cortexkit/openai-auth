@@ -329,6 +329,19 @@ try {
   assert.ok(!frame().includes(long))
   assert.equal(cut.length, WIDTH, cut)
 
+  // A poll without news draws the cut line in every frame, not the whole label
+  // first. The clock moves with each poll, as it does in a running sidebar.
+  const settled = frame()
+  const drawn: string[] = []
+  view.renderer.addPostProcessFn(() => {
+    drawn.push(frame())
+  })
+  Date.now = () => now + 1_500
+  await Promise.all([...polls.values()].map((refresh) => refresh()))
+  for (let pass = 0; pass < 3; pass++) await view.renderOnce()
+  Date.now = () => now
+  assert.deepEqual(drawn, [settled, settled, settled])
+
   // At the widths OpenCode gives the plugin (37 on OpenCode 2, 36 on
   // OpenCode 1 once its sidebar scrollbar shows) every account line still
   // fits on one row with its quota text and status dot whole: only the label
