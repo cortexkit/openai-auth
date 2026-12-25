@@ -21,7 +21,6 @@ import {
   BackgroundQuotaRefresh,
   beginAccountLogin,
   buildUserAgent,
-  type CodexSessionMetadata,
   cacheKeepSettings,
   certificateErrorOf,
   chatgptSeatOfToken,
@@ -90,7 +89,6 @@ import {
   type TokenResponse,
   TombstoneRefreshError,
   ttlForModel,
-  uuidV7,
   vaultModeNoRouteCause,
   vaultModeRefusalText,
   vaultStateDir,
@@ -107,7 +105,9 @@ import { createAuthMethods } from './auth/methods'
 import { applyMidConversationEffort } from './codex-effort'
 import { CodexPrimaryTurns } from './codex-request'
 import {
+  codexEffortSnapshot,
   codexSessionsSettled,
+  getCodexSessionMetadata,
   loadCodexSessions,
   saveCodexSessions,
 } from './codex-sessions'
@@ -475,30 +475,6 @@ interface CodexAuthPluginOptions {
       }>
     }
   }
-}
-
-// Real Codex mints the session/thread id (which becomes prompt_cache_key,
-// session-id, thread-id, x-client-request-id, window_id) as a UUIDv7 — a
-// time-ordered id whose first 48 bits are the unix-ms timestamp. crypto.randomUUID()
-// only produces UUIDv4 (uniform random). OpenAI's prompt_cache_key is a routing
-// hint; matching Codex's v7 shape exactly removes the only remaining wire-level
-// difference from the Codex client when probing prompt-cache routing behavior.
-function getCodexSessionMetadata(
-  sessions: Map<string, CodexSessionMetadata>,
-  sessionID: string,
-  persist?: () => void,
-): CodexSessionMetadata {
-  const existing = sessions.get(sessionID)
-  if (existing) return existing
-  const threadID = uuidV7()
-  const next: CodexSessionMetadata = {
-    threadID,
-    turnID: uuidV7(),
-    windowID: `${threadID}:0`,
-  }
-  sessions.set(sessionID, next)
-  persist?.()
-  return next
 }
 
 function codexSessionStatePath() {
@@ -2765,6 +2741,7 @@ export async function CodexAuthPlugin(
           const useWebSocket = Boolean(
             websocketFetch && parsed.pathname.endsWith('/responses'),
           )
+          const effortBefore = codexEffortSnapshot(codexMetadata)
           const prepared = prepareCodexRequest({
             applyEffort: applyMidConversationEffort,
             init: {
@@ -2782,6 +2759,11 @@ export async function CodexAuthPlugin(
             responsesLite: options.responsesLite ?? false,
             dumpSessionID: sessionID,
           })
+          // Helper requests shape a copy (`forAuxiliary`), so they leave
+          // `codexMetadata` unchanged and never save here. Saves for changed
+          // effort run in the background, like a new session's first save.
+          if (codexEffortSnapshot(codexMetadata) !== effortBefore)
+            persistCodexSessions()
           const preparedTurn = codexMetadata && {
             turnID: codexMetadata.turnID,
             turnStartedAt: codexMetadata.turnStartedAt,

@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect } from 'bun:test'
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   acquireRefreshFileLock,
   migrateIfNeeded,
@@ -17,8 +19,12 @@ import {
 } from '@cortexkit/openai-auth-core/internal'
 import type { Hooks, PluginInput } from '@opencode-ai/plugin'
 import { APICallError } from 'ai'
+import {
+  acquireCodexSessionsLock,
+  codexSessionsSettled,
+} from '../codex-sessions'
 import { getConfigPath } from '../config.ts'
-import { getAccountPaths } from '../core/account-paths'
+import { getAccountPaths, getCodexSessionsPath } from '../core/account-paths'
 import { QUOTA_STALENESS_MS } from '../core/sticky-routing.ts'
 import {
   __bootQuotaSeedPromiseForTest,
@@ -3507,6 +3513,540 @@ describe('integration: active fallback routing', () => {
       two,
     ])
     expect(sent[3]!.input).toEqual([one, two])
+  })
+
+  interface EffortWireBody {
+    reasoning: { effort: string }
+    input: Array<Record<string, unknown>>
+    prompt_cache_key: string
+  }
+
+  const effortWireOf = (body: EffortWireBody) => ({
+    effort: body.reasoning.effort,
+    input: body.input,
+    cacheKey: body.prompt_cache_key,
+  })
+
+  function startEffortWireCapture() {
+    const originalFetch = globalThis.fetch
+    const sent: EffortWireBody[] = []
+    const turnIDs: string[] = []
+    const threadIDs: string[] = []
+    globalThis.fetch = Object.assign(
+      async (url: unknown, init?: RequestInit) => {
+        if (isResponsesSend(url) && typeof init?.body === 'string') {
+          sent.push(JSON.parse(init.body) as EffortWireBody)
+          const headers = new Headers(init.headers)
+          turnIDs.push(
+            JSON.parse(headers.get('x-codex-turn-metadata') ?? '{}')
+              .turn_id as string,
+          )
+          threadIDs.push(headers.get('thread-id') ?? '')
+        }
+        return new Response('{}', { status: 200 })
+      },
+      { preconnect: () => {} },
+    )
+    return {
+      sent,
+      turnIDs,
+      threadIDs,
+      restore: () => {
+        globalThis.fetch = originalFetch
+      },
+    }
+  }
+
+  // Starts a fresh plugin instance, which loads openai-auth-sessions.json from
+  // disk exactly as a new OpenCode process would.
+  async function openEffortPlugin() {
+    const loaded = await loadFetchOverride(
+      createMockPluginInput(),
+      Date.now() + 3600_000,
+    )
+    const send = async (request: {
+      sessionID: string
+      effort: string
+      input: unknown[]
+      model?: string
+      agent?: string
+      extraHeaders?: Record<string, string>
+    }) => {
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        'session-id': request.sessionID,
+        ...request.extraHeaders,
+      }
+      if (request.agent) {
+        await loaded.hooks['chat.headers']?.(
+          {
+            agent: request.agent,
+            sessionID: request.sessionID,
+            model: { providerID: 'openai' },
+          } as Parameters<NonNullable<Hooks['chat.headers']>>[0],
+          { headers },
+        )
+      }
+      return loaded.fetchOverride('https://api.openai.com/v1/responses', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: request.model ?? 'gpt-6.1-sol',
+          reasoning: { effort: request.effort, summary: 'auto' },
+          input: request.input,
+        }),
+      })
+    }
+    return { hooks: loaded.hooks, send }
+  }
+
+  test('a session that changed effort mid-way replays the same request-level effort and updates after a restart as without one', async () => {
+    seedEmptyAccountStorage()
+    const sessionID = 'sess-effort-restart'
+    const one = effortUser('one')
+    const two = effortUser('two')
+    const three = effortUser('three')
+    const four = effortUser('four')
+    const steps = [
+      { effort: 'low', input: [one] },
+      { effort: 'high', input: [one, effortTool(1), two] },
+      {
+        effort: 'medium',
+        input: [one, effortTool(1), two, effortTool(2), three],
+      },
+      {
+        effort: 'medium',
+        input: [one, effortTool(1), two, effortTool(2), three, effortTool(3)],
+      },
+      {
+        effort: 'low',
+        input: [
+          one,
+          effortTool(1),
+          two,
+          effortTool(2),
+          three,
+          effortTool(3),
+          four,
+        ],
+      },
+    ]
+    const sessionsPath = getCodexSessionsPath('opencode1')
+
+    // Without a restart: all turns in one plugin instance.
+    const controlCapture = startEffortWireCapture()
+    let controlHooks: Hooks | undefined
+    try {
+      const control = await openEffortPlugin()
+      controlHooks = control.hooks
+      for (const step of steps) await control.send({ ...step, sessionID })
+      await scope.settlePluginWork()
+    } finally {
+      await controlHooks?.dispose?.()
+      controlCapture.restore()
+    }
+    expect(controlCapture.sent).toHaveLength(steps.length)
+
+    // With a restart after three turns, without any manual save or shutdown
+    // flush needed for the pin: saves have already been written in background.
+    const beforeCapture = startEffortWireCapture()
+    let firstHooks: Hooks | undefined
+    let saved: { version: number; sessions: Record<string, unknown> } = {
+      version: 0,
+      sessions: {},
+    }
+    try {
+      const first = await openEffortPlugin()
+      firstHooks = first.hooks
+      for (const step of steps.slice(0, 3))
+        await first.send({ ...step, sessionID })
+      await codexSessionsSettled(sessionsPath)
+      saved = JSON.parse(readFileSync(sessionsPath, 'utf8'))
+    } finally {
+      await firstHooks?.dispose?.()
+      beforeCapture.restore()
+    }
+    expect(beforeCapture.sent.map(effortWireOf)).toEqual(
+      controlCapture.sent.slice(0, 3).map(effortWireOf),
+    )
+
+    // After a restart: a fresh plugin instance loads the saved session file.
+    const afterCapture = startEffortWireCapture()
+    let restartedHooks: Hooks | undefined
+    try {
+      const restarted = await openEffortPlugin()
+      restartedHooks = restarted.hooks
+      for (const step of steps.slice(3))
+        await restarted.send({ ...step, sessionID })
+      await scope.settlePluginWork()
+    } finally {
+      await restartedHooks?.dispose?.()
+      afterCapture.restore()
+    }
+    expect(afterCapture.sent.map(effortWireOf)).toEqual(
+      controlCapture.sent.slice(3).map(effortWireOf),
+    )
+    expect(afterCapture.sent[0]?.reasoning.effort).toBe('low')
+    expect(afterCapture.sent[0]?.input).toEqual([
+      one,
+      effortTool(1),
+      { type: 'configuration_update', reasoning: { effort: 'high' } },
+      two,
+      effortTool(2),
+      { type: 'configuration_update', reasoning: { effort: 'medium' } },
+      three,
+      effortTool(3),
+    ])
+    // A loaded session still mints a fresh turn id and keeps its thread id.
+    expect(afterCapture.turnIDs[0]).toEqual(expect.any(String))
+    expect(afterCapture.turnIDs[0]).not.toBe(beforeCapture.turnIDs.at(-1))
+    expect(afterCapture.threadIDs[0]).toBe(beforeCapture.threadIDs[0])
+
+    // The session file itself holds the pin and updates beside the thread id
+    // at version 1, with 16-character fingerprints and no message text.
+    expect(saved.version).toBe(1)
+    expect(saved.sessions[sessionID]).toEqual({
+      threadID: controlCapture.sent[0]?.prompt_cache_key,
+      pinnedEffort: 'low',
+      effortUpdates: [
+        {
+          anchor: 2,
+          fingerprint: expect.stringMatching(/^[0-9a-f]{16}$/),
+          effort: 'high',
+        },
+        {
+          anchor: 4,
+          fingerprint: expect.stringMatching(/^[0-9a-f]{16}$/),
+          effort: 'medium',
+        },
+      ],
+    })
+    expect(readFileSync(sessionsPath, 'utf8')).not.toContain('one')
+  })
+
+  test.each(['shorter', 'different'])(
+    'a %s history rewrite before the first request after a restart starts a new pin',
+    async (rewrite) => {
+      seedEmptyAccountStorage()
+      const sessionID = `sess-effort-rewrite-${rewrite}`
+      const one = effortUser('one')
+      const two = effortUser('two')
+      const rewritten =
+        rewrite === 'shorter'
+          ? [one]
+          : [one, effortTool(1), effortUser('replacement')]
+      const sessionsPath = getCodexSessionsPath('opencode1')
+
+      const firstCapture = startEffortWireCapture()
+      let firstHooks: Hooks | undefined
+      try {
+        const first = await openEffortPlugin()
+        firstHooks = first.hooks
+        await first.send({ sessionID, effort: 'low', input: [one] })
+        await first.send({
+          sessionID,
+          effort: 'high',
+          input: [one, effortTool(1), two],
+        })
+        await codexSessionsSettled(sessionsPath)
+      } finally {
+        await firstHooks?.dispose?.()
+        firstCapture.restore()
+      }
+
+      const nextCapture = startEffortWireCapture()
+      try {
+        const second = await openEffortPlugin()
+        try {
+          await second.send({
+            sessionID,
+            effort: 'medium',
+            input: rewritten,
+          })
+          await codexSessionsSettled(sessionsPath)
+        } finally {
+          await second.hooks.dispose?.()
+        }
+
+        // Restart once more: the re-pin after the rewrite must itself have
+        // been saved, so the follow-up turn still runs under it.
+        const third = await openEffortPlugin()
+        try {
+          await third.send({
+            sessionID,
+            effort: 'low',
+            input: [...rewritten, effortTool(9), effortUser('after rewrite')],
+          })
+          await codexSessionsSettled(sessionsPath)
+          await scope.settlePluginWork()
+        } finally {
+          await third.hooks.dispose?.()
+        }
+      } finally {
+        nextCapture.restore()
+      }
+
+      // The stale update's anchor no longer fits the rewritten history, so the
+      // session re-pins at this request's effort with no old updates replayed.
+      expect(nextCapture.sent[0]?.reasoning.effort).toBe('medium')
+      expect(nextCapture.sent[0]?.input).toEqual(rewritten)
+      const newAnchor = rewritten.length + 1
+      expect(nextCapture.sent[1]?.reasoning.effort).toBe('medium')
+      expect(nextCapture.sent[1]?.input).toEqual([
+        ...rewritten,
+        effortTool(9),
+        {
+          type: 'configuration_update',
+          reasoning: { effort: 'low' },
+        },
+        effortUser('after rewrite'),
+      ])
+      const saved = JSON.parse(readFileSync(sessionsPath, 'utf8'))
+      expect(saved.sessions[sessionID].pinnedEffort).toBe('medium')
+      expect(saved.sessions[sessionID].effortUpdates).toEqual([
+        {
+          anchor: newAnchor,
+          fingerprint: expect.stringMatching(/^[0-9a-f]{16}$/),
+          effort: 'low',
+        },
+      ])
+    },
+  )
+
+  test('broken saved effort entries keep their thread ids and pin fresh on OpenCode 1 requests', async () => {
+    seedEmptyAccountStorage()
+    const sessionsPath = getCodexSessionsPath('opencode1')
+    mkdirSync(dirname(sessionsPath), { recursive: true })
+    writeFileSync(
+      sessionsPath,
+      JSON.stringify(
+        {
+          version: 1,
+          sessions: {
+            'ses-bad-pin': {
+              threadID: 'thread-bad-pin',
+              pinnedEffort: 42,
+              effortUpdates: [],
+            },
+            'ses-bad-anchor': {
+              threadID: 'thread-bad-anchor',
+              pinnedEffort: 'low',
+              effortUpdates: [
+                { anchor: -4, fingerprint: '0123456789abcdef', effort: 'low' },
+              ],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    )
+
+    const capture = startEffortWireCapture()
+    let hooks: Hooks | undefined
+    try {
+      const plugin = await openEffortPlugin()
+      hooks = plugin.hooks
+      expect(getCodexSessionsPath('opencode1')).toBe(sessionsPath)
+      for (const sessionID of ['ses-bad-pin', 'ses-bad-anchor']) {
+        await plugin.send({
+          sessionID,
+          effort: 'medium',
+          input: [effortUser('first')],
+        })
+        await plugin.send({
+          sessionID,
+          effort: 'high',
+          input: [effortUser('first'), effortTool(1), effortUser('second')],
+        })
+      }
+      await scope.settlePluginWork()
+    } finally {
+      await hooks?.dispose?.()
+      capture.restore()
+    }
+
+    expect(capture.sent).toHaveLength(4)
+    expect(capture.threadIDs).toEqual([
+      'thread-bad-pin',
+      'thread-bad-pin',
+      'thread-bad-anchor',
+      'thread-bad-anchor',
+    ])
+    expect(capture.sent.map((body) => body.prompt_cache_key)).toEqual([
+      'thread-bad-pin',
+      'thread-bad-pin',
+      'thread-bad-anchor',
+      'thread-bad-anchor',
+    ])
+    // Broken state was dropped, so each session pinned at its first request.
+    expect(capture.sent.map((body) => body.reasoning.effort)).toEqual([
+      'medium',
+      'medium',
+      'medium',
+      'medium',
+    ])
+    expect(capture.sent[1]?.input.at(-2)).toEqual({
+      type: 'configuration_update',
+      reasoning: { effort: 'high' },
+    })
+    expect(capture.sent[3]?.input.at(-2)).toEqual({
+      type: 'configuration_update',
+      reasoning: { effort: 'high' },
+    })
+  })
+
+  test('an unchanged primary request or a helper request writes nothing to the sessions file', async () => {
+    seedEmptyAccountStorage()
+    const sessionID = 'sess-effort-no-save'
+    const one = effortUser('one')
+    const two = effortUser('two')
+    const sessionsPath = getCodexSessionsPath('opencode1')
+
+    const capture = startEffortWireCapture()
+    let hooks: Hooks | undefined
+    try {
+      const plugin = await openEffortPlugin()
+      hooks = plugin.hooks
+      await plugin.send({ sessionID, effort: 'low', input: [one] })
+      await plugin.send({
+        sessionID,
+        effort: 'high',
+        input: [one, effortTool(1), two],
+      })
+      await scope.settlePluginWork()
+      await codexSessionsSettled(sessionsPath)
+      const bytesBefore = readFileSync(sessionsPath, 'utf8')
+      const statBefore = statSync(sessionsPath)
+
+      // Effort state unchanged even though the conversation grows.
+      await plugin.send({
+        sessionID,
+        effort: 'high',
+        input: [one, effortTool(1), two, effortTool(2), effortUser('three')],
+      })
+      await plugin.send({
+        sessionID,
+        effort: 'high',
+        input: [
+          one,
+          effortTool(1),
+          two,
+          effortTool(2),
+          effortUser('three'),
+          effortTool(3),
+        ],
+      })
+      // Helper agents: title, compaction and summary skip effort shaping, and
+      // generate shapes a `forAuxiliary` copy with effort changes. None of them
+      // may write the session's file.
+      for (const agent of ['title', 'compaction', 'summary', 'generate'])
+        await plugin.send({
+          sessionID,
+          agent,
+          effort: 'xhigh',
+          input: [one, effortTool(1), two, effortUser('helper turn')],
+        })
+      await plugin.send({
+        sessionID,
+        effort: 'xhigh',
+        extraHeaders: { 'x-opencode-title': 'true' },
+        input: [one, effortTool(1), two, effortUser('title header turn')],
+      })
+      await scope.settlePluginWork()
+      await codexSessionsSettled(sessionsPath)
+
+      expect(readFileSync(sessionsPath, 'utf8')).toBe(bytesBefore)
+      const statAfter = statSync(sessionsPath)
+      expect([statAfter.ino, statAfter.mtimeMs]).toEqual([
+        statBefore.ino,
+        statBefore.mtimeMs,
+      ])
+
+      // The live pin and its update were also untouched by helper requests.
+      await plugin.send({
+        sessionID,
+        effort: 'high',
+        input: [one, effortTool(1), two, effortTool(4)],
+      })
+      const last = capture.sent.at(-1)
+      expect(last?.reasoning.effort).toBe('low')
+      expect(last?.input).toEqual([
+        one,
+        effortTool(1),
+        { type: 'configuration_update', reasoning: { effort: 'high' } },
+        two,
+        effortTool(4),
+      ])
+    } finally {
+      await scope.settlePluginWork()
+      await hooks?.dispose?.()
+      capture.restore()
+    }
+  })
+
+  test('saving a changed effort runs in the background and never makes the request wait for the sessions lock', async () => {
+    seedEmptyAccountStorage()
+    const sessionID = 'sess-effort-background-save'
+    const one = effortUser('one')
+    const two = effortUser('two')
+    const sessionsPath = getCodexSessionsPath('opencode1')
+
+    const capture = startEffortWireCapture()
+    let hooks: Hooks | undefined
+    let held: Awaited<ReturnType<typeof acquireCodexSessionsLock>> = null
+    try {
+      const plugin = await openEffortPlugin()
+      hooks = plugin.hooks
+      held = await acquireCodexSessionsLock(sessionsPath)
+      expect(held).not.toBeNull()
+
+      const raced = async (promise: Promise<Response>) => {
+        const result = await Promise.race([
+          promise,
+          Bun.sleep(1_000).then(() => 'waited for the sessions lock'),
+        ])
+        expect(result).not.toBe('waited for the sessions lock')
+        return result
+      }
+      await raced(plugin.send({ sessionID, effort: 'low', input: [one] }))
+      await raced(
+        plugin.send({
+          sessionID,
+          effort: 'high',
+          input: [one, effortTool(1), two],
+        }),
+      )
+      // In-memory state is already applied on the wire; only the file write
+      // waits for the lock.
+      expect(capture.sent[1]?.reasoning.effort).toBe('low')
+      expect(capture.sent[1]?.input.at(-2)).toEqual({
+        type: 'configuration_update',
+        reasoning: { effort: 'high' },
+      })
+      expect(existsSync(sessionsPath)).toBe(false)
+
+      await held?.release()
+      held = null
+      await codexSessionsSettled(sessionsPath)
+      const saved = JSON.parse(readFileSync(sessionsPath, 'utf8'))
+      expect(saved.sessions[sessionID]).toEqual({
+        threadID: capture.threadIDs[0],
+        pinnedEffort: 'low',
+        effortUpdates: [
+          {
+            anchor: 2,
+            fingerprint: expect.stringMatching(/^[0-9a-f]{16}$/),
+            effort: 'high',
+          },
+        ],
+      })
+    } finally {
+      await held?.release().catch(() => {})
+      await scope.settlePluginWork()
+      await hooks?.dispose?.()
+      capture.restore()
+    }
   })
 
   test('astra carries a mid-session effort change as a configuration_update', async () => {

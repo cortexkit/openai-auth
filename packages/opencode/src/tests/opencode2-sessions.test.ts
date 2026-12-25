@@ -14,7 +14,11 @@ import { fileURLToPath } from 'node:url'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { placeholderSecret } from '@cortexkit/common-auth/opencode2'
 import type { CodexSessionMetadata } from '../codex-request'
-import { loadCodexSessions, saveCodexSessions } from '../codex-sessions'
+import {
+  loadCodexSessions,
+  readCodexSessionThreads,
+  saveCodexSessions,
+} from '../codex-sessions'
 import { acquireCodexSessions, CodexSessionStore } from '../v2/codex-sessions'
 import { CodexHttpState } from '../v2/codex-wire'
 import { opencode1HostSlot } from '../v2/host-slot'
@@ -107,9 +111,228 @@ describe('Codex session file helpers', () => {
     if (process.platform !== 'win32')
       expect(statSync(path).mode & 0o777).toBe(0o600)
   })
+
+  test('OpenCode 1 save stores pinnedEffort and effortUpdates beside threadID and load restores them', async () => {
+    const path = join(tempDir(), OPENCODE1_FILE)
+    const effortUpdates = [
+      { anchor: 2, fingerprint: '0123456789abcdef', effort: 'high' },
+      { anchor: 5, fingerprint: 'fedcba9876543210', effort: 'medium' },
+    ]
+    const sessions = new Map<string, CodexSessionMetadata>([
+      [
+        'ses_effort',
+        {
+          threadID: 'thread-a',
+          turnID: 'turn-a',
+          windowID: 'thread-a:0',
+          input: [{ role: 'user', content: 'secret prompt text' }],
+          pinnedEffort: 'low',
+          effortUpdates,
+        },
+      ],
+      [
+        'ses_plain',
+        { threadID: 'thread-b', turnID: 'turn-b', windowID: 'thread-b:0' },
+      ],
+    ])
+    await saveCodexSessions(path, sessions)
+
+    const raw = readFileSync(path, 'utf8')
+    expect(raw).not.toContain('secret prompt')
+    expect(raw).not.toContain('turn-a')
+    expect(JSON.parse(raw)).toEqual({
+      version: 1,
+      sessions: {
+        ses_effort: {
+          threadID: 'thread-a',
+          pinnedEffort: 'low',
+          effortUpdates,
+        },
+        ses_plain: { threadID: 'thread-b' },
+      },
+    })
+    // An older plugin reading only thread ids still finds every thread id.
+    expect(readCodexSessionThreads(path)).toEqual(
+      new Map([
+        ['ses_effort', 'thread-a'],
+        ['ses_plain', 'thread-b'],
+      ]),
+    )
+
+    let n = 0
+    const loaded = loadCodexSessions(path, () => `fresh-${++n}`)
+    expect(loaded.get('ses_effort')).toEqual({
+      threadID: 'thread-a',
+      turnID: 'fresh-1',
+      windowID: 'thread-a:0',
+      pinnedEffort: 'low',
+      effortUpdates,
+    })
+    expect(loaded.get('ses_plain')).toEqual({
+      threadID: 'thread-b',
+      turnID: 'fresh-2',
+      windowID: 'thread-b:0',
+    })
+    // Mutating loaded state never reaches a later load of the same file.
+    loaded.get('ses_effort')!.effortUpdates![0]!.effort = 'xhigh'
+    expect(loadCodexSessions(path).get('ses_effort')!.effortUpdates).toEqual(
+      effortUpdates,
+    )
+  })
+
+  test('load drops only malformed effort state and keeps every thread id', () => {
+    const path = join(tempDir(), OPENCODE1_FILE)
+    const validUpdate = {
+      anchor: 2,
+      fingerprint: '0123456789abcdef',
+      effort: 'high',
+    }
+    const broken: Record<string, Record<string, unknown>> = {
+      empty_pin: { pinnedEffort: '', effortUpdates: [] },
+      nonstring_pin: { pinnedEffort: 7, effortUpdates: [] },
+      null_pin: { pinnedEffort: null, effortUpdates: [] },
+      missing_updates: { pinnedEffort: 'low' },
+      updates_without_pin: { effortUpdates: [validUpdate] },
+      null_updates: { pinnedEffort: 'low', effortUpdates: null },
+      nonarray_updates: { pinnedEffort: 'low', effortUpdates: {} },
+      negative_anchor: {
+        pinnedEffort: 'low',
+        effortUpdates: [{ ...validUpdate, anchor: -1 }],
+      },
+      fractional_anchor: {
+        pinnedEffort: 'low',
+        effortUpdates: [{ ...validUpdate, anchor: 1.5 }],
+      },
+      string_anchor: {
+        pinnedEffort: 'low',
+        effortUpdates: [{ ...validUpdate, anchor: '2' }],
+      },
+      missing_fingerprint: {
+        pinnedEffort: 'low',
+        effortUpdates: [{ anchor: 2, effort: 'high' }],
+      },
+      nonstring_fingerprint: {
+        pinnedEffort: 'low',
+        effortUpdates: [{ ...validUpdate, fingerprint: 123 }],
+      },
+      missing_update_effort: {
+        pinnedEffort: 'low',
+        effortUpdates: [{ anchor: 2, fingerprint: '0123456789abcdef' }],
+      },
+      null_update: { pinnedEffort: 'low', effortUpdates: [null] },
+      later_update_broken: {
+        pinnedEffort: 'low',
+        effortUpdates: [validUpdate, { anchor: 3, fingerprint: 'abc' }],
+      },
+    }
+    const sessions: Record<string, unknown> = {
+      ses_plain: { threadID: 't-plain' },
+      ses_valid_empty: {
+        threadID: 't-valid-empty',
+        pinnedEffort: 'medium',
+        effortUpdates: [],
+      },
+      ses_valid_updates: {
+        threadID: 't-valid-updates',
+        pinnedEffort: 'low',
+        effortUpdates: [{ ...validUpdate, extra: 'not part of an update' }],
+      },
+      ses_missing_thread: { pinnedEffort: 'low', effortUpdates: [] },
+    }
+    for (const [name, fields] of Object.entries(broken))
+      sessions[`broken_${name}`] = {
+        threadID: `t-broken-${name}`,
+        ...fields,
+      }
+    writeFileSync(path, JSON.stringify({ version: 1, sessions }, null, 2))
+
+    const loaded = loadCodexSessions(path)
+    for (const name of Object.keys(broken)) {
+      const metadata = loaded.get(`broken_${name}`)
+      expect(metadata).toBeDefined()
+      const threadID = `t-broken-${name}`
+      expect(metadata).toEqual({
+        threadID,
+        turnID: metadata!.turnID,
+        windowID: `${threadID}:0`,
+      })
+      expect(typeof metadata!.turnID).toBe('string')
+      expect(metadata!.turnID.length).toBeGreaterThan(0)
+    }
+    expect(loaded.get('ses_plain')).toEqual({
+      threadID: 't-plain',
+      turnID: expect.any(String),
+      windowID: 't-plain:0',
+    })
+    expect(loaded.get('ses_valid_empty')).toEqual({
+      threadID: 't-valid-empty',
+      turnID: expect.any(String),
+      windowID: 't-valid-empty:0',
+      pinnedEffort: 'medium',
+      effortUpdates: [],
+    })
+    expect(loaded.get('ses_valid_updates')).toEqual({
+      threadID: 't-valid-updates',
+      turnID: expect.any(String),
+      windowID: 't-valid-updates:0',
+      pinnedEffort: 'low',
+      effortUpdates: [validUpdate],
+    })
+    expect(loaded.has('ses_missing_thread')).toBe(false)
+    const turnIDs = [...loaded.values()].map((m) => m.turnID)
+    expect(new Set(turnIDs).size).toBe(turnIDs.length)
+  })
 })
 
 describe('OpenCode 2 session store', () => {
+  test('OpenCode 2 writes thread ids only, byte for byte as before even when metadata holds effort state', async () => {
+    const root = tempDir()
+    const oc2Path = join(root, OPENCODE2_FILE)
+    const oc1Path = join(root, OPENCODE1_FILE)
+    const seededOC1 = `${JSON.stringify(
+      {
+        version: 1,
+        sessions: {
+          ses_a: {
+            threadID: 'oc1-thread',
+            pinnedEffort: 'low',
+            effortUpdates: [
+              {
+                anchor: 1,
+                fingerprint: '0123456789abcdef',
+                effort: 'high',
+              },
+            ],
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`
+    writeFileSync(oc1Path, seededOC1)
+
+    const store = new CodexSessionStore(oc2Path)
+    const a = store.get('ses_a', () => 'oc2-thread-a')
+    store.get('ses_b', () => 'oc2-thread-b')
+    // Even if an in-memory metadata object carries effort fields, OpenCode 2's
+    // writer and load leave them out of its file and its sessions.
+    a.pinnedEffort = 'low'
+    a.effortUpdates = [
+      { anchor: 1, fingerprint: '0123456789abcdef', effort: 'high' },
+    ]
+    await store.settled()
+
+    expect(readFileSync(oc2Path, 'utf8')).toBe(
+      '{\n  "version": 1,\n  "sessions": {\n    "ses_a": {\n      "threadID": "oc2-thread-a"\n    },\n    "ses_b": {\n      "threadID": "oc2-thread-b"\n    }\n  }\n}\n',
+    )
+    expect(readFileSync(oc1Path, 'utf8')).toBe(seededOC1)
+    expect(loadCodexSessions(oc2Path).get('ses_a')).toEqual({
+      threadID: 'oc2-thread-a',
+      turnID: expect.any(String),
+      windowID: 'oc2-thread-a:0',
+    })
+  })
+
   test('writes exactly version and thread ids, never turn ids or history', async () => {
     const path = join(tempDir(), OPENCODE2_FILE)
     const store = new CodexSessionStore(path)
@@ -468,7 +691,22 @@ describe('OpenCode 2 sessions across locations and restarts', () => {
     const { root, configDir } = serverFixture()
     const opencode1 = join(configDir, OPENCODE1_FILE)
     const seeded = `${JSON.stringify(
-      { version: 1, sessions: { ses_1: { threadID: 'opencode1-thread' } } },
+      {
+        version: 1,
+        sessions: {
+          ses_1: {
+            threadID: 'opencode1-thread',
+            pinnedEffort: 'low',
+            effortUpdates: [
+              {
+                anchor: 3,
+                fingerprint: '0123456789abcdef',
+                effort: 'xhigh',
+              },
+            ],
+          },
+        },
+      },
       null,
       2,
     )}\n`

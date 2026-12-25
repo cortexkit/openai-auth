@@ -52,7 +52,7 @@ OpenCode 1, OpenCode 2 and Pi use the separate [shared settings file](docs/confi
 |---|---|---|
 | OpenCode 1 plugin | `packages/opencode/src/index.ts` | Auth loader and fetch override, legacy path, applies shared model rules, quota recording, sidebar writes, the `/openai` command hook. |
 | OpenCode 1 request path | `packages/opencode/src/core/pool-request.ts` | Routes one request over pool rows or vault routes. |
-| Codex wire | `packages/opencode/src/codex-request.ts`, `codex-sessions.ts` | Rewrites requests into Codex's shape; keeps each session's thread id across restarts. |
+| Codex wire | `packages/opencode/src/codex-request.ts`, `codex-sessions.ts` | Rewrites requests into Codex's shape; keeps each session's thread id across restarts, and on OpenCode 1 its pinned reasoning effort and updates too. |
 | OpenCode 1 transports | `packages/opencode/src/ws.ts`, `ws-pool.ts`, `raw-ws*.ts` | Optional WebSocket transport with continuation, prewarm and HTTP fallback. |
 | OpenCode 2 plugin | `packages/opencode/src/v2/` | `setup.ts` wires the pool, vault and hooks; `adapter.ts` answers common-auth's OpenCode 2 installer; `codex-wire.ts` rewrites HTTP bodies and WebSocket frames. |
 | Pi extension | `packages/pi/src/` | `index.ts` registers the provider; `runtime.ts` and `pool-request.ts` route each request; `pool-source.ts` reads Pi's pool. |
@@ -81,7 +81,7 @@ OpenCode 1, OpenCode 2 and Pi use the separate [shared settings file](docs/confi
 
 ## Codex wire shape
 
-`prepareCodexRequest` (`packages/opencode/src/codex-request.ts`) makes a request look like it came from the official Codex CLI: Codex headers and client version (`CODEX_VERSION`), a UUIDv7 thread id per host session and turn id per user turn, turn metadata, and Codex's body key order. The thread id doubles as the prompt-cache key, so `codex-sessions.ts` stores it per session (thread ids only, never a token) and a restart keeps the cache.
+`prepareCodexRequest` (`packages/opencode/src/codex-request.ts`) makes a request look like it came from the official Codex CLI: Codex headers and client version (`CODEX_VERSION`), a UUIDv7 thread id per host session and turn id per user turn, turn metadata, and Codex's body key order. The thread id doubles as the prompt-cache key, so `codex-sessions.ts` stores it per session (never a token, account or message text) and a restart keeps the cache. OpenCode 1's file also keeps each session's pinned reasoning effort and its later changes, so a chat that changed effort midway sends the same prefix after a restart; it's saved in the background when that state changes. OpenCode 2 and Pi keep effort changes in the host's own history.
 
 - **Reasoning effort:** on OpenCode 1, OpenCode 2 and Pi, GPT-6 and later requests keep the effort the session opened with, and a later change travels as a `configuration_update` input item before the new user turn. A changed request-level effort would invalidate the cached prefix. Title, compaction and summary requests do not participate.
 - **Responses Lite:** a compact request shape for the models the backend marks Lite (`RESPONSES_LITE_MODELS`). It is off by default; set `responses_lite` in shared settings (`responsesLite` in OpenCode's legacy store). OpenCode 2 uses the Lite shape only over HTTP.

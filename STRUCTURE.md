@@ -35,7 +35,7 @@ Each package keeps its tests in `src/tests/`. `@cortexkit/common-auth` (the libr
 - `index.ts`: the OpenCode 1 plugin: auth loader, fetch override, legacy path, `/openai` hook. `bin.ts` and `setup.ts`: the `opencode-openai-auth setup` command.
 - `reset-target.ts`: reset-credit account and bearer resolution, and auth-persistence errors.
 - `sidebar-snapshot.ts`: sidebar snapshot builders, pushed quota metadata and session-id resolution.
-- `codex-request.ts`, `codex-sessions.ts`: the OpenCode 1 Codex request builder and per-session thread ids.
+- `codex-request.ts`, `codex-sessions.ts`: the OpenCode 1 Codex request builder, and per-session thread ids and (on OpenCode 1) saved effort pins and updates.
 - `ws.ts`, `ws-pool.ts`, `raw-ws*.ts`: OpenCode 1's WebSocket transport.
 - `core/`: host-owned machinery: `pool-request.ts` (one request over the pool or vault), `pool-account-source.ts`, `pool-migration.ts`, `pool-lifecycle.ts`, `host-slot.ts`, `version-fence.ts`, `process-heartbeat.ts`, `runtime-layout.ts`, `account-paths.ts`, `limit-source.ts`, `shared-vault.ts`, `cachekeep.ts`, `background-quota-refresh.ts`.
 - `v2/`: the OpenCode 2 plugin: `server.ts` (entry), `setup.ts` (wiring), `adapter.ts` (answers common-auth's installer), `codex-wire.ts` and `frame-*.ts` (request and frame rewrites), `login.ts`, `models.ts`, `pins.ts`, `session-accounts.ts`, `cache-keep.ts`, `control-plane.ts`, `menu.ts`, `sidebar-publisher.ts`, `socket-watch.ts` (closes a Codex WebSocket whose network path is lost).
