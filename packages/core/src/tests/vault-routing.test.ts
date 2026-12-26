@@ -62,7 +62,7 @@ test('fleet selection uses an eligible vault identity, not a plugin route id', a
       return { account_id: 'account-b', credential_id: 'credential-b' }
     },
   }))
-  expect(await chooseVaultRouting(input())).toBe('route-b')
+  expect(await chooseVaultRouting(input())).toEqual({ id: 'route-b' })
   expect(calls).toEqual([
     [
       'session',
@@ -72,6 +72,7 @@ test('fleet selection uses an eligible vault identity, not a plugin route id', a
         request_id: expect.any(String),
         hold_wait_max_s: 0,
         refusals: true,
+        paid_credits: true,
         candidates: {
           view_digest: expect.any(String),
           accounts: [
@@ -102,6 +103,7 @@ test.each([undefined, 'route-b'])(
         request_id: expect.any(String),
         hold_wait_max_s: 0,
         refusals: true,
+        paid_credits: true,
         candidates: expect.objectContaining({
           view_digest: expect.any(String),
         }),
@@ -151,7 +153,7 @@ test.each([
     ])
     expect(
       await chooseVaultRouting({ ...input(), capacityWait, waitsForSelection }),
-    ).toBe('route-b')
+    ).toEqual({ id: 'route-b' })
     expect(asks).toHaveLength(1)
     if (sent) expect(asks[0]).toHaveProperty('waits_for_selection', true)
     else expect(asks[0]).not.toHaveProperty('waits_for_selection')
@@ -176,7 +178,7 @@ test('a continue never waits for selection', async () => {
         },
       },
     }),
-  ).toBe('route-b')
+  ).toEqual({ id: 'route-b' })
   expect(asks).toEqual([
     expect.objectContaining({
       mode: 'continue',
@@ -198,7 +200,7 @@ test('a selection wait sends on the account routing then selects', async () => {
       capacityWait,
       waitsForSelection: true,
     }),
-  ).toBe('route-b')
+  ).toEqual({ id: 'route-b' })
   expect(reasons).toEqual(['selection', 'selection'])
   expect(asks).toHaveLength(3)
   for (const ask of asks) expect(ask).toEqual(asks[0]!)
@@ -376,7 +378,7 @@ test.each([
           maxSameAccountWait: setting,
         },
       }),
-    ).toBe('route-b')
+    ).toEqual({ id: 'route-b' })
     expect(calls).toEqual([
       [
         {
@@ -388,6 +390,7 @@ test.each([
             view_digest: expect.any(String),
           }),
           refusals: true,
+          paid_credits: true,
         },
         { deadlineMs: 1500 },
       ],
@@ -500,7 +503,7 @@ test('a continue offers accounts the plugin marked as used up, but none below th
       ...request,
       continuation: continuation(request.routing.now),
     }),
-  ).toBe('route-b')
+  ).toEqual({ id: 'route-b' })
   expect(asks[0]).toMatchObject({
     candidates: {
       // The exhausted account itself stays: routing has to be able to name it.
@@ -546,7 +549,7 @@ test('a continue waits for a saved reset, reading the accounts again before each
         routing: request.routing,
       }),
     }),
-  ).toBe('route-a')
+  ).toEqual({ id: 'route-a' })
   expect(waits).toEqual(
     Array(2).fill([5_000, { reason: 'capacity', cause: 'saved_reset' }]),
   )

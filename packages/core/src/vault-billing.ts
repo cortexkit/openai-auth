@@ -194,6 +194,8 @@ export class VaultBillingAttempt {
     private readonly attempt: number,
     private readonly warming?: (sessionId: string) => VaultBillingWarming,
     private readonly freeQuota = false,
+    /** The paid mark of the routing selection this send was made on. */
+    private readonly paidCredits = false,
   ) {}
 
   sentWithChain(chain: VaultBillingChain | undefined): void {
@@ -263,6 +265,7 @@ export class VaultBillingAttempt {
       ...(this.freeQuota
         ? { chargeBasis: 'subscription_included' as const }
         : {}),
+      ...(this.paidCredits ? { paidCredits: true } : {}),
       attempt: this.attempt,
       cache: {
         implicit: true,

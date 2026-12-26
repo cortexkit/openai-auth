@@ -150,6 +150,8 @@ export interface PiVaultRetry {
   identity: string | undefined
   accountKey: AccountKey | undefined
   requestId?: string
+  /** The paid mark of the routing selection that this retry is sent on. */
+  paidCredits?: true
   /**
    * Routing named this account without a hold, so it's routing's pick: only
    * the person's own minimum can still stop it, not the plugin's quota plan.

@@ -178,6 +178,15 @@ export function vaultRoutingFloors(
   )
 }
 
+/**
+ * What a selection by routing says about the requests sent on it. The mark
+ * belongs to that one selection: a new one without it is not paid.
+ */
+export interface VaultRoutingPaid {
+  /** Routing chose the account for its bought credit. */
+  paidCredits?: true
+}
+
 /** The vault's accounts now, and which of them the person's own minimum allows. */
 export interface VaultRoutingOffer {
   routes: readonly VaultRoutingRoute[]
@@ -190,7 +199,7 @@ export interface VaultRoutingOffer {
  * marks never filter: routing knows the limits, and it may be about to reopen
  * an account that is used up.
  *
- * Returns the account to use, a refusal, or, after a limit, a hold on the same
+ * Returns the id of the account to use, a refusal, or, after a limit, a hold on the same
  * account. Undefined means routing gave no answer.
  */
 export async function chooseVaultRouting(
@@ -228,7 +237,12 @@ export async function chooseVaultRouting(
      */
     waitsForSelection?: boolean
   },
-): Promise<string | RoutingRefusal | { holdMs: number } | undefined> {
+): Promise<
+  | ({ id: string } & VaultRoutingPaid)
+  | RoutingRefusal
+  | ({ holdMs: number } & VaultRoutingPaid)
+  | undefined
+> {
   const { request, sessionId, continuation, currentOffer } = input
   if (
     !input.vaultMode ||
@@ -280,6 +294,8 @@ export async function chooseVaultRouting(
     holdWaitMaxS: holdCap(input.routing.now),
     signal: input.signal,
     requestId: input.requestId ?? crypto.randomUUID(),
+    // Every host copies the selection's mark to its billing reports.
+    paidCredits: true,
   }
   const question: AskRoutingInput<VaultRoutingCandidate, true> = continuation
     ? {
@@ -304,15 +320,16 @@ export async function chooseVaultRouting(
       })
     : await askRouting<VaultRoutingCandidate, true>(question)
   if (!answer || 'refused' in answer) return answer
+  const paid: VaultRoutingPaid = answer.paidCredits ? { paidCredits: true } : {}
   // A hold is advice for the exhausted account only.
   if (!answer.hold || answer.candidate.id !== continuation?.previousId)
-    return answer.candidate.id
+    return { id: answer.candidate.id, ...paid }
   const holdMs = answer.hold.retry_after_ms
   const cap = holdCap(capacityWait?.now?.() ?? input.routing.now)
   // A shorter wait would resend to an account routing still considers exhausted.
   if (!cap || holdMs > cap * 1000)
     return { refused: { code: 'account_selection_refused' } }
-  return { holdMs }
+  return { holdMs, ...paid }
 }
 
 const ROUTED_READING_RETRY_MS = 1_000

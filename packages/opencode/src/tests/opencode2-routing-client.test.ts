@@ -153,6 +153,7 @@ test.each([
         modelId: 'gpt-5.5',
         hold_wait_max_s: 0,
         refusals: true,
+        paid_credits: true,
         waits_for_capacity: true,
         request_id: expect.any(String),
         warm_credential: 'credential-b',
@@ -1214,6 +1215,7 @@ test('OpenCode 2 follows its recorded ordered account without asking again', asy
       modelId: 'gpt-6',
       hold_wait_max_s: 0,
       refusals: true,
+      paid_credits: true,
       waits_for_capacity: true,
       waits_for_selection: true,
       request_id: expect.any(String),
@@ -1243,6 +1245,7 @@ test('OpenCode 2 cold sticky choice does not hint a provisional pin', async () =
       modelId: 'gpt-6',
       hold_wait_max_s: 0,
       refusals: true,
+      paid_credits: true,
       waits_for_capacity: true,
       waits_for_selection: true,
       request_id: expect.any(String),
@@ -2668,7 +2671,9 @@ async function billingFixture(
   vaultMode = true,
   accessor = true,
   mode: 'ordered' | 'sticky-balanced' = 'ordered',
-  accountFor?: () => Promise<{ account_id: string }>,
+  accountFor?: (ask: {
+    mode?: string
+  }) => Promise<{ account_id: string; paid_credits?: boolean }>,
 ) {
   const reports: Record<string, unknown>[] = []
   if (accessor)
@@ -3086,6 +3091,70 @@ test('billing HTTP cut then same-account continuation increments attempt and res
     expect(env.reports[2]!.attempt).toBe(1)
   } finally {
     continuation.mockRestore()
+    await env.installation.dispose()
+  }
+})
+
+test("billing repeats the paid mark of each attempt's own selection", async () => {
+  const asks: Record<string, unknown>[] = []
+  const answers = [
+    { account_id: 'account-b', paid_credits: true },
+    { account_id: 'account-a' },
+    { account_id: 'account-a', paid_credits: true },
+  ]
+  const env = await billingFixture(true, true, 'ordered', async (ask) => {
+    asks.push(ask)
+    return answers.shift()!
+  })
+  const refused = async (code: string) => {
+    const body = JSON.stringify({ error: { code, window: '5h' } })
+    await (await env.send(new Response(body, { status: 429 }))).text()
+    const retry = await env.host.fire('retry', {
+      ...scope('fleet-session'),
+      attempt: 1,
+      error: { type: 'provider.rate-limit', message: body, status: 429 },
+      decision: { retry: false },
+    })
+    expect(retry.decision.retry).toBe(true)
+  }
+  const served = async (kind?: 'title') =>
+    (await env.send(new Response(billingSse(billingTerminal())), kind)).text()
+  try {
+    env.openai.beginTurn('fleet-session')
+    await served()
+    // A tool step, then a short limit that is resent without a new selection.
+    await served()
+    await refused('rate_limit_exceeded')
+    await served()
+    // A used-up limit asks again, and that selection has no mark.
+    await refused('usage_limit_reached')
+    await served()
+    await served('title')
+    env.openai.beginTurn('fleet-session')
+    await served()
+
+    expect(asks.map((ask) => [ask.mode, ask.paid_credits])).toEqual([
+      [undefined, true],
+      ['continue', true],
+      [undefined, true],
+    ])
+    expect(
+      env.reports.map((report) => [
+        report.credential_id,
+        report.outcome,
+        report.paid_credits,
+      ]),
+    ).toEqual([
+      ['credential-b', 'completed', true],
+      ['credential-b', 'completed', true],
+      ['credential-b', 'failed', true],
+      ['credential-b', 'completed', true],
+      ['credential-b', 'failed', true],
+      ['credential-a', 'completed', undefined],
+      ['credential-a', 'completed', undefined],
+      ['credential-a', 'completed', true],
+    ])
+  } finally {
     await env.installation.dispose()
   }
 })

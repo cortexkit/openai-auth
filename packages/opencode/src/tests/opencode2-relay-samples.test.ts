@@ -180,6 +180,7 @@ test.each([
     expect(ask).toMatchObject({
       provider: 'openai',
       refusals: true,
+      paid_credits: true,
     })
     expect(ask?.candidates?.view_digest).toEqual(expect.any(String))
     expect(ask?.candidates?.accounts).toHaveLength(3)

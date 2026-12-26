@@ -140,6 +140,7 @@ import {
   type VaultBillingWarming,
   type VaultRoute,
   type VaultRoutingFeedback,
+  type VaultRoutingPaid,
   type VaultRoutingResponse,
   vaultModeNoRouteCause,
   vaultModeRefusalText,
@@ -299,7 +300,10 @@ export type VaultAccess = Pick<
  * credential is replaced (a new login, possibly of another account), and the
  * pool drops a reading whose token is not the row's own.
  */
-type RoutingQuestion = { requestId: string; modelId: string }
+type RoutingQuestion = {
+  requestId: string
+  modelId: string
+} & VaultRoutingPaid
 type RoutingChoice = RoutingQuestion & {
   routeId: string
   credentialId: string
@@ -701,6 +705,17 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     | undefined
   let routingLimitsHandled: WeakSet<Attempt<OpenAIAttemptData>> | undefined
   const routingFeedback = new WeakMap<LimitSignal, VaultRoutingFeedback>()
+  /** The selection of the attempt that met the limit; its resend keeps it. */
+  const limitedChoices = new WeakMap<LimitSignal, RoutingChoice>()
+  const keepFeedback = (
+    limit: LimitSignal,
+    feedback: VaultRoutingFeedback,
+    attempt: Attempt<OpenAIAttemptData>,
+  ) => {
+    routingFeedback.set(limit, feedback)
+    if (attempt.data?.kind === 'vault' && attempt.data.routingChoice)
+      limitedChoices.set(limit, attempt.data.routingChoice)
+  }
   const routingWakes = new WeakMap<
     object,
     Pick<ClaustrumScopedAttempt, 'accountIdentity' | 'credentialId'> & {
@@ -745,6 +760,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         count,
         deps.cacheWarming,
         attempt.data?.kind === 'vault' && attempt.data.freeQuota,
+        attempt.data?.kind === 'vault' &&
+          attempt.data.routingChoice?.paidCredits,
       )
       record.sentWithChain(chain)
       billing.set(attempt, record)
@@ -1658,8 +1675,13 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             })
             wait.answered()
             wait.signal?.throwIfAborted()
-            if (typeof answer === 'string')
-              question = { requestId, modelId: input.modelID }
+            const picked = answer && 'id' in answer ? answer : undefined
+            if (picked)
+              question = {
+                requestId,
+                modelId: input.modelID,
+                paidCredits: picked.paidCredits,
+              }
             if (wait.waited) {
               // A placement keeps offering the accounts it first asked with.
               // Refuse a stale pick without replacing it.
@@ -1669,7 +1691,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               selection = currentTargets(storage, at, vaultMode)
               if (
                 wait.selectionWaited &&
-                typeof answer !== 'string' &&
+                !picked &&
                 !vault
                   ?.routes()
                   .some(
@@ -1684,14 +1706,14 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 placementBlocked = true
                 break
               }
-              if (typeof answer === 'string') {
+              if (picked) {
                 // A route offered before a capacity wait may no longer be eligible.
-                routedTarget = livePick(answer, eligible, storage, at)
+                routedTarget = livePick(picked.id, eligible, storage, at)
                 if (!routedTarget) throw vaultRefusal()
                 break
               }
             }
-            if (typeof answer === 'string') account = answer
+            if (answer && 'id' in answer) account = answer.id
             else if (answer) {
               if (signInRequired(answer))
                 throw routingRefusal(input, SIGN_IN_REQUIRED_MESSAGE)
@@ -1870,9 +1892,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         return sameAccountHold(
           Math.max(0, feedback.retryAtMs - now()),
           feedback,
-          feedback.requestId
-            ? { requestId: feedback.requestId, modelId: input.modelID }
-            : undefined,
+          limitedChoices.get(signal),
         )
       if (feedback?.kind === 'exhausted') {
         // The retry hook gets no signal for this run, so the wait is stopped
@@ -1924,11 +1944,13 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             },
           })
           wait.signal?.throwIfAborted()
-          if (typeof answer === 'string') {
+          if (answer && 'id' in answer) {
+            const { id: pickedId, paidCredits } = answer
             await settleRoutedReading({
-              route: () => vault?.routes().find((route) => route.id === answer),
+              route: () =>
+                vault?.routes().find((route) => route.id === pickedId),
               settings: readStorage,
-              readingStored: vault?.readingStored?.(answer),
+              readingStored: vault?.readingStored?.(pickedId),
               requestReading: (id) => vault?.requestReading(id),
               now,
               signal: wait.signal,
@@ -1950,14 +1972,14 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             quotaMinimumBlocked = selection.quotaMinimumBlocked
             byId = new Map(targets.map((target) => [target.id, target]))
             routing = routingInput(targets, storage, at)
-            const pick = livePick(answer, offered, storage, at)
+            const pick = livePick(pickedId, offered, storage, at)
             if (!pick?.credentialId) {
               log?.warn(vaultRefusal().message)
               return { hostRetry: 'veto' }
             }
-            question = { requestId, modelId: input.modelID }
+            question = { requestId, modelId: input.modelID, paidCredits }
             // The host only sends to the refused account again through a hold.
-            if (answer === from)
+            if (pickedId === from)
               return sameAccountHold(
                 0,
                 {
@@ -1975,7 +1997,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 credentialId: feedback.exhausted.credentialId,
                 accountIdentity: feedback.exhausted.accountId,
               },
-              { requestId, modelId: input.modelID },
+              {
+                requestId,
+                modelId: input.modelID,
+                paidCredits: answer.paidCredits,
+              },
             )
           else if (answer) {
             // The host has already read the provider response. A retry veto
@@ -3160,7 +3186,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           ? { exhausted: true }
           : {}),
       }
-      if (feedback) routingFeedback.set(result, feedback)
+      if (feedback) keepFeedback(result, feedback, attempt)
       return result
     },
     inspectEvent: ({ data, transport, attempt }) => {
@@ -3286,7 +3312,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               ? { exhausted: true }
               : {}),
           }
-          if (feedback) routingFeedback.set(signal, feedback)
+          if (feedback) keepFeedback(signal, feedback, attempt)
           verdict = {
             ...verdict,
             ...(routed ? { outputStarted: false } : {}),
@@ -3389,7 +3415,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       const limit = limitProved(feedback, proof)
         ? { ...named, exhausted: true }
         : named
-      if (feedback) routingFeedback.set(limit, feedback)
+      if (feedback) keepFeedback(limit, feedback, attempt)
       if (routed) {
         routingLimitBodies ??= new WeakMap()
         routingLimitBodies.set(attempt, parsed)
@@ -3514,11 +3540,15 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             },
           )
           if (exhausted)
-            routingFeedback.set(limit, {
-              kind: 'exhausted',
-              exhausted,
-              requestId: metadata.requestId,
-            })
+            keepFeedback(
+              limit,
+              {
+                kind: 'exhausted',
+                exhausted,
+                requestId: metadata.requestId,
+              },
+              attempt,
+            )
         }
         if (
           !routingFeedback.has(limit) &&
@@ -3537,7 +3567,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             now: limit.observedAt,
             backoff: true,
           })
-          if (feedback) routingFeedback.set(limit, feedback)
+          if (feedback) keepFeedback(limit, feedback, attempt)
         }
       }
       routingLimitBodies?.delete(attempt)

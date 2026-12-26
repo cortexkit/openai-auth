@@ -66,7 +66,7 @@
   },
   "devDependencies": {
     "@ai-sdk/openai": "3.0.88",
-    "@cortexkit/common-auth": "^0.80.1",
+    "@cortexkit/common-auth": "^0.81.0",
     "@cortexkit/openai-auth-core": "workspace:*",
     "@cortexkit/opencode-sidebar": "0.3.1",
     "@opencode/plugin": "2.6.5"

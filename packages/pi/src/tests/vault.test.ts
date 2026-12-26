@@ -374,6 +374,48 @@ describe('Pi Thalamus placement', () => {
     )
   })
 
+  test("billing repeats the paid mark of each attempt's own selection", async () => {
+    const asks: Record<string, unknown>[] = []
+    const answers = [
+      { account_id: 'chatgpt-live', paid_credits: true },
+      { account_id: 'chatgpt-main' },
+      { account_id: 'chatgpt-live' },
+      { account_id: 'chatgpt-main', paid_credits: true },
+    ]
+    const reports = observeRouting((ask) => {
+      asks.push(ask)
+      return answers.shift()
+    })
+    codexStatus = () => [429, 200, 429, 200][codexTokens.length - 1] ?? 200
+    codexErrorBody = JSON.stringify({ error: provedLimit })
+    await withHostedPlacement(async (runtime) => {
+      for (let turn = 0; turn < 2; turn++)
+        expect((await send(runtime, placementOptions)).at(-1)?.type).toBe(
+          'done',
+        )
+      expect(asks.map((ask) => [ask.mode, ask.paid_credits])).toEqual([
+        [undefined, true],
+        ['continue', true],
+        [undefined, true],
+        ['continue', true],
+      ])
+      expect(
+        reports
+          .filter((report) => report.kind === 'billing')
+          .map((report) => [
+            report.account_id,
+            report.outcome,
+            report.paid_credits,
+          ]),
+      ).toEqual([
+        ['chatgpt-live', 'failed', true],
+        ['chatgpt-main', 'completed', undefined],
+        ['chatgpt-live', 'failed', undefined],
+        ['chatgpt-main', 'completed', true],
+      ])
+    })
+  })
+
   test('the first send uses the routing pick instead of vault order', async () => {
     const asks: unknown[] = []
     const sentAtAsk: number[] = []

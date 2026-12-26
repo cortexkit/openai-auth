@@ -115,6 +115,7 @@ import {
   type VaultModeRefusal,
   type VaultRoute,
   type VaultRoutingFeedback,
+  type VaultRoutingPaid,
   vaultAccountName,
   vaultLimitsNamespace,
   vaultModeNoRouteCause,
@@ -1440,10 +1441,10 @@ export class PiOpenAIRuntime {
       })
       wait.signal.throwIfAborted()
       if (answer === undefined) return undefined
-      if (typeof answer === 'string') {
-        const selected = routes.find((route) => route.id === answer)
+      if ('id' in answer) {
+        const selected = routes.find((route) => route.id === answer.id)
         if (selected?.identity && selected.credentialId)
-          return { ...selected, requestId }
+          return { ...selected, requestId, paidCredits: answer.paidCredits }
         throw new Error(vaultModeRefusalText('vault-refused', this.vault.name))
       }
       throw new Error(
@@ -1498,7 +1499,9 @@ export class PiOpenAIRuntime {
     }
     // Pi labels its uncached helper streams, but does not mark turn boundaries.
     const sessionId = options?.sessionId
-    let placement: (VaultRoute & { requestId: string }) | undefined
+    let placement:
+      | (VaultRoute & VaultRoutingPaid & { requestId: string })
+      | undefined
     if (
       authority === 'host' &&
       !vaultRetry &&
@@ -1633,7 +1636,7 @@ export class PiOpenAIRuntime {
                     (admitPiVaultRetry(route, vaultRetry)?.tier ?? false)
                   )
                 }),
-              pick?.requestId ?? vaultRetry?.requestId,
+              pick ?? vaultRetry,
             ).then((attempt) => {
               if (!attempt) vaultRefused = true
               return attempt
@@ -1667,6 +1670,7 @@ export class PiOpenAIRuntime {
               credentialId: feedback.credentialId,
               accountKey: account.accountKey,
               requestId: feedback.requestId,
+              paidCredits: (pick ?? vaultRetry)?.paidCredits,
             },
             Math.max(0, feedback.retryAtMs - this.now()),
           )
@@ -1722,9 +1726,10 @@ export class PiOpenAIRuntime {
               return refused
             return undefined
           }
-          if (typeof answer === 'string') {
+          if ('id' in answer) {
+            const { id: pickedId, paidCredits } = answer
             const selected = offered.find(
-              (candidate) => candidate.id === answer,
+              (candidate) => candidate.id === pickedId,
             )
             if (
               !selected?.credentialId ||
@@ -1735,9 +1740,9 @@ export class PiOpenAIRuntime {
               this.deps.firstReadingWaitMs ?? FIRST_READING_WAIT_MS
             await settleRoutedReading({
               route: () =>
-                this.vault.routes().find((route) => route.id === answer),
+                this.vault.routes().find((route) => route.id === pickedId),
               settings: currentSettings,
-              readingStored: this.vault.readingStored(answer),
+              readingStored: this.vault.readingStored(pickedId),
               requestReading: (id) => this.vault.requestReading(id),
               now: this.now,
               signal: wait.signal,
@@ -1766,6 +1771,7 @@ export class PiOpenAIRuntime {
                 identity: selected.identity,
                 credentialId: selected.credentialId,
                 requestId,
+                paidCredits,
                 accountKey: undefined,
                 picked: true,
               },
@@ -1779,6 +1785,7 @@ export class PiOpenAIRuntime {
                 credentialId: feedback.exhausted.credentialId,
                 accountKey: account.accountKey,
                 requestId,
+                paidCredits: answer.paidCredits,
               },
               answer.holdMs,
             )
@@ -1892,8 +1899,9 @@ export class PiOpenAIRuntime {
     execution: PiRouteExecution,
     receipt?: QuotaReceipt,
     freeQuota = false,
-    requestId?: string,
+    choice?: { requestId?: string } & VaultRoutingPaid,
   ): Promise<StreamAttempt> {
+    const requestId = choice?.requestId
     const kind = piRequestKind(options)
     const sessionId = options?.sessionId
     const cacheSessionId = kind === 'primary' ? sessionId : undefined
@@ -1928,6 +1936,7 @@ export class PiOpenAIRuntime {
         execution.billingAttempt,
         (sessionId) => this.cacheKeep.manager.warming(sessionId),
         freeQuota,
+        choice?.paidCredits,
       )
       if (kind !== 'primary') billing.sentWithChain(BILLING_NOT_CHAINED)
     }
@@ -2508,7 +2517,7 @@ export class PiOpenAIRuntime {
     revalidate?: (
       receipt: QuotaReceipt,
     ) => Promise<AdmissionTier | false | undefined>,
-    requestId?: string,
+    choice?: { requestId?: string } & VaultRoutingPaid,
   ): Promise<StreamAttempt | undefined> {
     let last: StreamAttempt | undefined
     const response = await this.vault.send(
@@ -2533,7 +2542,7 @@ export class PiOpenAIRuntime {
           execution,
           attempt,
           freeQuota,
-          requestId,
+          choice,
         )
         return new Response(null, { status: last.httpStatus ?? 200 })
       },
