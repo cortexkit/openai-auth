@@ -4,6 +4,7 @@
 // JSON line, and with `hold` stays alive until it is killed (a live process
 // on that layout).
 import { dirname } from 'node:path'
+import { PrivateFileError } from '@cortexkit/common-auth/fs'
 import { getAccountPaths, getCodexSessionsPath } from '../../core/account-paths'
 import { prepareRuntimeLayout } from '../../core/runtime-layout'
 
@@ -48,7 +49,18 @@ try {
     runtimeDir: dirname(getCodexSessionsPath('opencode2')),
   }
 } catch (error) {
-  line = { error: error instanceof Error ? error.message : String(error) }
+  const cause = error instanceof Error ? error.cause : undefined
+  line = {
+    error: error instanceof Error ? error.message : String(error),
+    ...(cause instanceof PrivateFileError && {
+      cause: {
+        stage: cause.stage,
+        path: cause.path,
+        reason: cause.reason,
+        win32Code: cause.win32Code,
+      },
+    }),
+  }
 }
 process.stdout.write(`${JSON.stringify(line)}\n`)
 if (mode === 'hold') setInterval(() => {}, 60_000)

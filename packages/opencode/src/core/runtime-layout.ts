@@ -183,8 +183,9 @@ export class RuntimeLayoutRefusal extends Error {
     readonly stateDir: string,
     readonly errorClass: string,
     message = refusalMessage(stateDir, errorClass),
+    options?: ErrorOptions,
   ) {
-    super(message)
+    super(message, options)
     this.name = 'RuntimeLayoutRefusal'
   }
 }
@@ -445,7 +446,12 @@ export function prepareRuntimeLayout(
       .catch((error: unknown) => {
         // Anything not handled on the way stops the start the same way.
         if (error instanceof RuntimeLayoutRefusal) throw error
-        throw new RuntimeLayoutRefusal(location.stateHomeDir, errorClass(error))
+        throw new RuntimeLayoutRefusal(
+          location.stateHomeDir,
+          errorClass(error),
+          undefined,
+          { cause: error },
+        )
       })
       .finally(() => {
         processState.runs.delete(runKey)
@@ -565,7 +571,9 @@ async function decide(
     // Only an existing marker settles the layout without the lock.
     marker = await readOwnMarker()
     if (marker && !overrideInDestination) return stateHome()
-    throw new RuntimeLayoutRefusal(stateDir, errorClass(error))
+    throw new RuntimeLayoutRefusal(stateDir, errorClass(error), undefined, {
+      cause: error,
+    })
   }
 
   const lock = layoutLock
@@ -581,7 +589,9 @@ async function decide(
         observe,
       )
     } catch (error) {
-      throw new RuntimeLayoutRefusal(stateDir, errorClass(error))
+      throw new RuntimeLayoutRefusal(stateDir, errorClass(error), undefined, {
+        cause: error,
+      })
     }
     setRuntimeLayout(location, 'legacy')
     return 'legacy'
@@ -1770,7 +1780,9 @@ async function readMarker(
     }
   }
   if (text === undefined)
-    throw new RuntimeLayoutRefusal(stateDir, errorClass(failure))
+    throw new RuntimeLayoutRefusal(stateDir, errorClass(failure), undefined, {
+      cause: failure,
+    })
   try {
     const value = JSON.parse(text) as Partial<LayoutMarker> | null
     if (
@@ -1831,7 +1843,9 @@ async function assertOwnFolder(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code === 'ENOENT' || code === 'ENOTDIR') return
-    throw new RuntimeLayoutRefusal(stateDir, errorClass(error))
+    throw new RuntimeLayoutRefusal(stateDir, errorClass(error), undefined, {
+      cause: error,
+    })
   }
   let owner: unknown
   try {
