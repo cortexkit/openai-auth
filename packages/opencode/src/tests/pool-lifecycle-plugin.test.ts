@@ -696,8 +696,10 @@ describe('later logins on a migrated install', () => {
   async function migratedPlugin(extra = {}) {
     await seedLegacy()
     const loaded = await loadPlugin({}, extra)
+    // The migration reads the placeholder back after writing it. A login that
+    // replaces it before then is adopted only at the next retry, a minute later.
     await waitFor(
-      async () => isPoolPlaceholder(await slotValue()),
+      async () => readJson(configFile)[POOL_MIGRATION_KEY]?.migratedAt > 0,
       'the migration',
     )
     return loaded
