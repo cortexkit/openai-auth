@@ -1,9 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
-import {
-  acquireRefreshFileLock,
-  writeJsonAtomic,
-} from '@cortexkit/common-auth/fs'
+import { writeJsonAtomic } from '@cortexkit/common-auth/fs'
 import {
   buildQuotaOperationError,
   formatRefreshBackoffMessage,
@@ -32,6 +29,7 @@ import type {
 } from './provider.ts'
 import { PRIMARY, SECONDARY } from './provider.ts'
 import { quotaWindowResetIsPast } from './quota-manager.ts'
+import { tryRefreshFileLock } from './refresh-lock'
 import { getSettingsDecision } from './settings-decisions.ts'
 import {
   assertNotTombstoneRefresh,
@@ -1319,7 +1317,7 @@ export async function acquireSaveAccountsLock(path: string, renew = false) {
   let attempts = 0
   while (Date.now() <= deadline) {
     attempts++
-    const lock = await acquireRefreshFileLock({
+    const lock = await tryRefreshFileLock({
       name: 'save',
       ttlMs: SAVE_ACCOUNTS_LOCK_TTL_MS,
       path,
@@ -2454,7 +2452,7 @@ const FALLBACK_REFRESH_JOIN_POLL_MS = 100
 const FALLBACK_REFRESH_RECORD_MS = 1_000
 
 type RefreshFileLock = NonNullable<
-  Awaited<ReturnType<typeof acquireRefreshFileLock>>
+  Awaited<ReturnType<typeof tryRefreshFileLock>>
 >
 
 export class FallbackAccountManager {
@@ -3020,7 +3018,7 @@ export class FallbackAccountManager {
 
     let sourceAccount = latestAccount ?? account
     const takeLock = () =>
-      acquireRefreshFileLock({
+      tryRefreshFileLock({
         name: fallbackRefreshLockName(sourceAccount.id),
         ttlMs: FALLBACK_REFRESH_LOCK_TTL_MS,
         path: this.paths.configPath,

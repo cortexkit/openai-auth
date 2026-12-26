@@ -1,10 +1,10 @@
-import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import type { AccountStorage } from './accounts'
 import {
   type RefreshAllQuotaDeps,
   type RefreshAllQuotaResult,
   refreshAllQuota,
 } from './refresh-all-quota'
+import { tryRefreshFileLock } from './refresh-lock'
 
 export const BACKGROUND_QUOTA_REFRESH_INTERVAL_MS = 5 * 60_000
 export const BACKGROUND_QUOTA_REFRESH_JITTER_MS = 30_000
@@ -48,7 +48,7 @@ export function acquireBackgroundRefreshLock(
   configPath: string,
   overrides?: { ttlMs?: number; renewIntervalMs?: number },
 ): Promise<BackgroundLockHandle | null> {
-  return acquireRefreshFileLock({
+  return tryRefreshFileLock({
     name: BACKGROUND_QUOTA_REFRESH_LOCK_NAME,
     ttlMs: BACKGROUND_QUOTA_REFRESH_LOCK_TTL_MS,
     path: configPath,

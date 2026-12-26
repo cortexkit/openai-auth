@@ -16,7 +16,6 @@ import { writeSettings } from '@cortexkit/openai-auth-core'
 import {
   type AccountStorage,
   acquireBackgroundRefreshLock,
-  acquireRefreshFileLock,
   assertCatalogTrusted,
   BackgroundQuotaRefresh,
   beginAccountLogin,
@@ -88,6 +87,7 @@ import {
   shouldFallbackStatus,
   type TokenResponse,
   TombstoneRefreshError,
+  tryRefreshFileLock,
   ttlForModel,
   vaultModeNoRouteCause,
   vaultModeRefusalText,
@@ -1572,7 +1572,7 @@ export async function CodexAuthPlugin(
                 throw new Error('Codex OAuth refresh is already in progress')
               }
 
-              const fileLock = await acquireRefreshFileLock({
+              const fileLock = await tryRefreshFileLock({
                 name: MAIN_REFRESH_LOCK_NAME,
                 ttlMs: MAIN_REFRESH_LOCK_TTL_MS,
                 path: configPath,

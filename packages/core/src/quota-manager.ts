@@ -10,7 +10,6 @@
  */
 
 import { createHash } from 'node:crypto'
-import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import type {
   AccountOperationError,
   AccountQuotaWindow,
@@ -23,6 +22,7 @@ import { certificateErrorOf } from './certificates.ts'
 import { quotaRecoveryAt, rateLimitWindowKey } from './limit-windows.ts'
 import { chatgptIdentityParts, sameChatgptAccount } from './oauth.ts'
 import { PRIMARY, type ProviderQuotaFn, SECONDARY } from './provider.ts'
+import { tryRefreshFileLock } from './refresh-lock'
 import { isTombstoned } from './tombstone.ts'
 
 export type { ProviderQuotaFn }
@@ -801,7 +801,7 @@ export class QuotaManager {
           if (this.main) return this.main.quota
           throw new Error('Quota API rate-limited — try again later')
         }
-        const fileLock = await acquireRefreshFileLock({
+        const fileLock = await tryRefreshFileLock({
           name: 'opencode-main-quota-refresh',
           ttlMs: 30_000,
           path: this.configPath,
@@ -859,7 +859,7 @@ export class QuotaManager {
           if (cached) return cached.quota
           throw new Error('Quota API rate-limited — try again later')
         }
-        const fileLock = await acquireRefreshFileLock({
+        const fileLock = await tryRefreshFileLock({
           name: QuotaManager.quotaLockName(accountId),
           ttlMs: 30_000,
           path: this.configPath,
