@@ -102,13 +102,13 @@ import {
   readClaustrumEnrollmentStatus,
 } from '@cortexkit/common-auth/claustrum'
 import {
-  acquireRefreshFileLock,
   lockPathFor,
   PrivateFileError,
   type RefreshFileLock,
   writeJsonAtomic,
 } from '@cortexkit/common-auth/fs'
 import {
+  tryRefreshFileLock,
   vaultEnrollmentName,
   vaultPaths,
   vaultStateDir,
@@ -2000,7 +2000,7 @@ async function waitForLock(
   for (;;) {
     let lock: RefreshFileLock | null = null
     try {
-      lock = await acquireRefreshFileLock({
+      lock = await tryRefreshFileLock({
         name,
         path,
         ttlMs: LOCK_TTL_MS,
@@ -2035,10 +2035,7 @@ async function waitForLock(
 function observeRenewal(
   observe: LayoutObserver,
   label?: string,
-): Pick<
-  Parameters<typeof acquireRefreshFileLock>[0],
-  'onRenewalTimer' | 'onStep'
-> {
+): Pick<Parameters<typeof tryRefreshFileLock>[0], 'onRenewalTimer' | 'onStep'> {
   let end: (() => void) | undefined
   const point = (event: string) => observe(`lock.renewal.${event}`, label)
   return {

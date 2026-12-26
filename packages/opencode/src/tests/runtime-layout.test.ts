@@ -1538,9 +1538,10 @@ describe('processes that could still write the old files', () => {
       spawnLayoutProcess('once'),
       spawnLayoutProcess('once'),
     ])
-    expect([one.result.layout, two.result.layout]).toEqual([
-      'state-home',
-      'state-home',
+    // The whole result, so a start that was refused shows its reason.
+    expect([one.result, two.result]).toEqual([
+      expect.objectContaining({ layout: 'state-home' }),
+      expect.objectContaining({ layout: 'state-home' }),
     ])
     expect(one.result.statePath).toBe(two.result.statePath as string)
     expect(present(runtimeDir(), files)).toEqual(files)

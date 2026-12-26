@@ -137,7 +137,6 @@ import { existsSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import {
-  acquireRefreshFileLock,
   LockOwnershipError,
   type RefreshFileLock,
   writeJsonAtomic,
@@ -172,6 +171,7 @@ import {
   sameChatgptIdentity,
   saveAccountState,
   tokenFingerprint,
+  tryRefreshFileLock,
 } from '@cortexkit/openai-auth-core/internal'
 import { getSettingsDecision } from '@cortexkit/openai-auth-core/settings-decisions'
 import { resolveSettingsInstall } from '@cortexkit/openai-auth-core/settings-install'
@@ -650,7 +650,7 @@ async function acquireLock(
   const started = performance.now()
   for (;;) {
     if (signal?.aborted) throw new LegacyLockContention(name)
-    const lock = await acquireRefreshFileLock({
+    const lock = await tryRefreshFileLock({
       name,
       path,
       ttlMs,
@@ -688,7 +688,7 @@ export async function withMainRefreshLock<T>(
   const locks = { ...LEGACY_LOCK_DEFAULTS, ...options }
   const started = performance.now()
   for (;;) {
-    const lock = await acquireRefreshFileLock({
+    const lock = await tryRefreshFileLock({
       name: MAIN_REFRESH_LOCK_NAME,
       path: configPath,
       ttlMs: locks.mainRefreshTtlMs,
@@ -897,7 +897,7 @@ export async function reclaimExpiredPoolTransfer(
   const record = expired(await readConfig(paths.configPath))
   if (!record) return false
   const locks = { ...LEGACY_LOCK_DEFAULTS, ...options.legacyLocks }
-  const runLock = await acquireRefreshFileLock({
+  const runLock = await tryRefreshFileLock({
     name: POOL_MIGRATION_LOCK_NAME,
     path: paths.configPath,
     ttlMs: locks.mainRefreshTtlMs,

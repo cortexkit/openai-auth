@@ -24,13 +24,11 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname } from 'node:path'
-import {
-  acquireRefreshFileLock,
-  type RefreshFileLock,
-} from '@cortexkit/common-auth/fs'
+import type { RefreshFileLock } from '@cortexkit/common-auth/fs'
 import {
   type CodexSessionMetadata,
   isRecord,
+  tryRefreshFileLock,
   uuidV7,
 } from '@cortexkit/openai-auth-core/internal'
 
@@ -52,7 +50,7 @@ export async function acquireCodexSessionsLock(
 ): Promise<RefreshFileLock | null> {
   const deadline = performance.now() + waitMs
   for (;;) {
-    const lock = await acquireRefreshFileLock({
+    const lock = await tryRefreshFileLock({
       name: CODEX_SESSIONS_LOCK_NAME,
       path,
       ttlMs: CODEX_SESSIONS_LOCK_TTL_MS,
