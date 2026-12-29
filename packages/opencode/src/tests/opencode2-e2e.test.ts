@@ -62,7 +62,7 @@ import {
 import { installPackedPlugin, PACKAGE_NAME } from './fixtures/opencode2-pack'
 
 const ENABLED = process.env.OPENAI_AUTH_OPENCODE2_E2E === '1'
-export const OPENCODE_CLI_VERSION = '2.6.7'
+export const OPENCODE_CLI_VERSION = '2.7.0'
 const PLACEHOLDER = placeholderSecret('openai')
 const PASSWORD = 'openai-auth-e2e-loopback-only'
 const HOUR = 3600_000
@@ -381,8 +381,12 @@ async function runScenario(input: {
    * `reason: "saved_reset"` `waits` times, then reopens B and names it.
    */
   savedReset?: { waits: number; waitMs: number; interrupt?: boolean }
-  /** Stream HTTP events separately; optionally abort the session before its terminal event. */
-  httpStream?: { terminalDelayMs: number; abortBeforeTerminal?: boolean }
+  /** Stream HTTP events separately and gate either the terminal event or EOF. */
+  httpStream?: {
+    terminalDelayMs: number
+    abortBeforeTerminal?: boolean
+    eofAfterBilling?: boolean
+  }
   /**
    * Seed an old vault registry and command locations without abort controllers,
    * then edit the live entry to load the current server code.
@@ -407,6 +411,7 @@ async function runScenario(input: {
           httpStream: {
             terminalDelayMs: input.httpStream.terminalDelayMs,
             holdBeforeTerminal: input.httpStream.abortBeforeTerminal,
+            eofAfterBilling: input.httpStream.eofAfterBilling,
           },
         }
       : {}),
@@ -488,6 +493,8 @@ async function runScenario(input: {
     )
   }
   if (input.billing) env.OPENAI_AUTH_E2E_BILLING = join(root, 'billing.jsonl')
+  if (input.httpStream?.eofAfterBilling)
+    env.OPENAI_AUTH_E2E_EOF_AFTER_BILLING = '1'
   if (input.routingRefusal)
     env.OPENAI_AUTH_E2E_ROUTING_REFUSAL = join(root, 'routing-refusal.jsonl')
   const savedResetTrace = join(root, 'saved-reset.jsonl')
@@ -901,6 +908,8 @@ async function runScenario(input: {
     `samples: ${JSON.stringify(mock.samples)}`,
     `stdout: ${JSON.stringify(stdout)}`,
     `retries: ${JSON.stringify(retries)}`,
+    `HTTP streams: ${JSON.stringify(mock.httpStreams)}`,
+    `billing: ${JSON.stringify(billingReports)}`,
     `routing asks: ${JSON.stringify(routingAsks)}`,
     ...clientLog,
     `--- plugin log (tail) ---\n${pluginLog.slice(-6000)}`,
@@ -1892,7 +1901,13 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
         `}`,
         `if (process.env.OPENAI_AUTH_E2E_BILLING) {`,
         `  globalThis[Symbol.for('cortexkit.routing')] = () => ({ report(payload) {`,
-        `    if (payload.kind === 'billing') appendFileSync(process.env.OPENAI_AUTH_E2E_BILLING, JSON.stringify({...payload, reportedAt: Date.now()}) + '\\n')`,
+        `    if (payload.kind !== 'billing') return`,
+        `    appendFileSync(process.env.OPENAI_AUTH_E2E_BILLING, JSON.stringify({...payload, reportedAt: Date.now()}) + '\\n')`,
+        `    if (process.env.OPENAI_AUTH_E2E_EOF_AFTER_BILLING && payload.request_kind === 'primary') {`,
+        `      return fetch(process.env.OPENAI_AUTH_E2E_MOCK_URL + '/e2e/billing-reported', { method: 'POST', body: payload.provider_response_id }).then(response => {`,
+        `        if (!response.ok) throw new Error('No matching mock response for billing')`,
+        `      })`,
+        `    }`,
         `  } })`,
         `}`,
         `if (process.env.CORTEXKIT_VAULT_HOST === 'thalamus') {`,
@@ -2664,7 +2679,7 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
     })
   }, 180_000)
 
-  test('billing http: cancellation after a delayed terminal event reports completed before the next request', async () => {
+  test('billing http: a delayed terminal event reports completed before the host drains to EOF', async () => {
     const result = await runScenario({
       transport: 'http',
       accounts: [],
@@ -2672,7 +2687,7 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
       vault: true,
       hostedVault: true,
       billing: true,
-      httpStream: { terminalDelayMs: 250 },
+      httpStream: { terminalDelayMs: 250, eofAfterBilling: true },
       turns: [{}, {}],
     })
     verify(result, () => {
@@ -2688,7 +2703,8 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
         expect(stream.terminalAt! - stream.requestAt).toBeGreaterThanOrEqual(
           250,
         )
-        expect(stream.cancelledAt).toBeGreaterThanOrEqual(stream.terminalAt!)
+        expect(stream.cancelledAt).toBeUndefined()
+        expect(stream.endedAt).toBeDefined()
         const report = reports.find(
           (row) => row.provider_response_id === stream.responseId,
         )
@@ -2698,6 +2714,7 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
           usage: { input: 11, output: 3 },
         })
         expect(report!.reportedAt).toBeGreaterThanOrEqual(stream.terminalAt!)
+        expect(report!.reportedAt).toBeLessThanOrEqual(stream.endedAt!)
         expect(Number(report!.reportedAt) - stream.terminalAt!).toBeLessThan(
           1000,
         )

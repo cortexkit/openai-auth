@@ -268,6 +268,7 @@ export interface MockCodex {
     responseId: string
     requestAt: number
     terminalAt?: number
+    endedAt?: number
     cancelledAt?: number
   }>
   /** Refuses the next agent-loop request of `account` once. */
@@ -285,14 +286,19 @@ export function startMockCodex(
     used?: Partial<Record<MockAccount, number>>
     /** Used percent in replies and quota polls, read at each use so a test can move it. */
     quota?: Partial<Record<MockAccount, number>>
-    /** Deliver each SSE event separately so the host can cancel after completion, before EOF. */
-    httpStream?: { terminalDelayMs: number; holdBeforeTerminal?: boolean }
+    /** Deliver each SSE event separately and optionally gate the end of the body. */
+    httpStream?: {
+      terminalDelayMs: number
+      holdBeforeTerminal?: boolean
+      eofAfterBilling?: boolean
+    }
   } = {},
 ): MockCodex {
   const records: WireRecord[] = []
   const samples: WireSample[] = []
   const cuts: MockCodex['cuts'] = []
   const httpStreams: MockCodex['httpStreams'] = []
+  const billingGates = new Map<string, () => void>()
   const usedNow = (account: MockAccount) =>
     options.quota?.[account] ?? MOCK_ACCOUNTS[account].used
   const quotaHeaders = (identity: Identity): Record<string, string> =>
@@ -469,6 +475,17 @@ export function startMockCodex(
         if (options.quota) options.quota.B = 0
         return new Response('ok')
       }
+      if (
+        request.method === 'POST' &&
+        new URL(request.url).pathname === '/e2e/billing-reported'
+      ) {
+        const id = await request.text()
+        const release = billingGates.get(id)
+        if (!release)
+          return new Response('no pending response', { status: 404 })
+        release()
+        return new Response('ok')
+      }
       const body = await request.text()
       if (
         request.method !== 'POST' ||
@@ -595,6 +612,11 @@ export function startMockCodex(
         } as MockCodex['httpStreams'][number]
         httpStreams.push(timing)
         const stream = options.httpStream
+        const gate =
+          stream.eofAfterBilling && kind === 'primary'
+            ? Promise.withResolvers<void>()
+            : undefined
+        if (gate) billingGates.set(timing.responseId, gate.resolve)
         let cancelled = false
         responseBody = new ReadableStream<Uint8Array>({
           async start(controller) {
@@ -608,14 +630,18 @@ export function startMockCodex(
               controller.enqueue(new TextEncoder().encode(toSSE([event])))
               if (type === 'response.completed') timing.terminalAt = Date.now()
             }
-            // Keep EOF separate from the terminal event. The host may cancel
-            // after consuming completion instead of asking for the next chunk.
-            await Bun.sleep(100)
-            if (!cancelled) controller.close()
+            // Hold EOF until billing over the terminal frame is observable.
+            await gate?.promise
+            billingGates.delete(timing.responseId)
+            if (!cancelled) {
+              timing.endedAt = Date.now()
+              controller.close()
+            }
           },
           cancel() {
             cancelled = true
             timing.cancelledAt = Date.now()
+            gate?.resolve()
           },
         })
       }
