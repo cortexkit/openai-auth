@@ -313,6 +313,8 @@ export async function startMockDaemon(input: {
       const row: Wire = {
         id,
         type: credential.type ?? 'oauth',
+        provider_ids: ['openai'],
+        auth_method: credential.type === 'api_key' ? 'apikey' : 'chatgpt',
         state: credential.state ?? 'active',
         record_version: credential.record_version,
         categories: credential.categories ?? [category],

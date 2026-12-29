@@ -2276,6 +2276,7 @@ for (const { outcome, plan, warming } of [
             credential_id: 'oauth:openai:vault',
             account_id: 'chatgpt-vault',
             provider: 'openai',
+            sign_in: { provider: 'openai', auth_method: 'chatgpt' },
             model: MODEL.id,
             charge_basis: 'subscription_included',
             outcome:

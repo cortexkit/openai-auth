@@ -10,6 +10,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -287,6 +288,11 @@ type SavedResetTrace = {
   wait?: { phase: 'start' | 'end'; reason: string; outcome?: string }
 }
 
+type ChoiceTrace =
+  | { event: 'change'; choice: string }
+  | { event: 'ask'; choice: string; step?: string }
+  | { event: 'send'; identity: WireRecord['identity']; rejected?: RejectMode }
+
 interface ScenarioResult {
   readonly reportedModels: EditableModel[]
   readonly reportedChunkTimeout?: number | false
@@ -294,6 +300,7 @@ interface ScenarioResult {
   readonly routingAsks: Array<Record<string, unknown>>
   /** What the saved-reset stand-in for routing was asked and told, in order. */
   readonly savedReset: SavedResetTrace[]
+  readonly choiceTrace: ChoiceTrace[]
   readonly billingReports: Array<Record<string, unknown>>
   readonly httpStreams: MockCodex['httpStreams']
   readonly destinations: string[]
@@ -381,6 +388,7 @@ async function runScenario(input: {
    * `reason: "saved_reset"` `waits` times, then reopens B and names it.
    */
   savedReset?: { waits: number; waitMs: number; interrupt?: boolean }
+  accountChoice?: { retry: boolean }
   /** Stream HTTP events separately; optionally abort the session before its terminal event. */
   httpStream?: { terminalDelayMs: number; abortBeforeTerminal?: boolean }
   /**
@@ -396,12 +404,20 @@ async function runScenario(input: {
   mkdirSync(project, { recursive: true })
   spawnSync('git', ['init', '-q'], { cwd: project })
   const quota: Partial<Record<MockAccount, number>> = {}
-  if (input.savedReset) {
+  if (input.savedReset || input.accountChoice) {
     writeFileSync(join(project, 'sentinel.txt'), 'TOOL-SENTINEL\n')
-    quota.B = 100
   }
+  if (input.savedReset) quota.B = 100
+  const choiceTracePath = join(root, 'account-choice.jsonl')
   const mock: MockCodex = startMockCodex([PLACEHOLDER], {
     quota,
+    ...(input.accountChoice && {
+      onPrimary: ({ identity, rejected }) =>
+        appendFileSync(
+          choiceTracePath,
+          `${JSON.stringify({ event: 'send', identity, rejected })}\n`,
+        ),
+    }),
     ...(input.httpStream
       ? {
           httpStream: {
@@ -508,6 +524,14 @@ async function runScenario(input: {
       second: MOCK_ACCOUNTS.V.id,
     })
   }
+  if (input.accountChoice) {
+    env.OPENAI_AUTH_E2E_ACCOUNT_CHOICE = JSON.stringify({
+      ...input.accountChoice,
+      trace: choiceTracePath,
+      first: MOCK_ACCOUNTS.B.id,
+      second: MOCK_ACCOUNTS.V.id,
+    })
+  }
   // The pool is seeded where versions before the move kept it; the plugin
   // moves its runtime files into the state home at its first start.
   seedPool(configDir, input.accounts, input.mode)
@@ -544,7 +568,7 @@ async function runScenario(input: {
             'oauth:openai:work': vaultLogin(MOCK_ACCOUNTS.V.id, {
               record_version: VAULT_RECORD_VERSION,
             }),
-            ...(input.savedReset
+            ...(input.savedReset || input.accountChoice
               ? {
                   'oauth:openai:other': vaultLogin(MOCK_ACCOUNTS.B.id, {
                     payload: JSON.stringify({
@@ -891,8 +915,15 @@ async function runScenario(input: {
           .map((line) => JSON.parse(line))
       : []
   const savedReset = readSavedReset()
+  const choiceTrace = existsSync(choiceTracePath)
+    ? readFileSync(choiceTracePath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as ChoiceTrace)
+    : []
   const diagnostics = [
     `saved reset: ${JSON.stringify(savedReset)}`,
+    `account choice: ${JSON.stringify(choiceTrace)}`,
     `exported credential: ${exported}`,
     `destinations: ${JSON.stringify(destinations)}`,
     `runtime files: ${JSON.stringify(runtime)}`,
@@ -931,6 +962,7 @@ async function runScenario(input: {
     ),
     routingAsks,
     savedReset,
+    choiceTrace,
     billingReports,
     httpStreams: mock.httpStreams,
     destinations,
@@ -1204,6 +1236,70 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
     },
   ]
   for (const transport of ['http', 'websocket'] as const) {
+    test.each([{ retry: false }, { retry: true }])(
+      `${transport}: account choice after a tool (retry=$retry)`,
+      async ({ retry }) => {
+        const afterChange: Turn['replies'] = retry
+          ? [
+              { account: 'V', mode: 'service-unavailable' },
+              { account: 'B', mode: 'tool-call' },
+            ]
+          : [{ account: 'V', mode: 'tool-call' }]
+        const result = await runScenario({
+          transport,
+          accounts: [],
+          turns: [
+            { replies: [{ account: 'B', mode: 'tool-call' }, ...afterChange] },
+          ],
+          vault: true,
+          hostedVault: true,
+          plugin: vaultPlugin,
+          accountChoice: { retry },
+        })
+        verify(result, () => {
+          expect(result.exits).toEqual([0])
+          expectOnlyPoolAccountsOnWire(result)
+          const expected: ChoiceTrace[] = [
+            { event: 'ask', step: 'main', choice: 'first' },
+            { event: 'send', identity: 'B', rejected: 'tool-call' },
+            { event: 'change', choice: 'second' },
+            { event: 'ask', step: 'main', choice: 'second' },
+            {
+              event: 'send',
+              identity: 'V',
+              rejected: retry ? 'service-unavailable' : 'tool-call',
+            },
+          ]
+          if (retry) {
+            expected.push(
+              { event: 'change', choice: 'first' },
+              { event: 'ask', step: 'main', choice: 'first' },
+              { event: 'send', identity: 'B', rejected: 'tool-call' },
+            )
+          }
+          expected.push({ event: 'send', identity: retry ? 'B' : 'V' })
+          // The mock identifies a send only when its bearer and account header both match.
+          expect(result.choiceTrace).toEqual(expected)
+          const primary = primaries(result.wire)
+          expect(primary.map(({ transport }) => transport)).toEqual(
+            expected.flatMap(({ event }) =>
+              event === 'send' ? [transport === 'http' ? 'http' : 'ws'] : [],
+            ),
+          )
+          if (transport === 'websocket') {
+            expect(primary[1]?.connection).not.toBe(primary[0]?.connection)
+            expect(primary.at(-1)?.connection).toBe(primary.at(-2)?.connection)
+            const last = bodyOf(samplesOn(result, 'ws').at(-1))
+            expect(last.previous_response_id).toBeDefined()
+            expect(last.input.map(({ type }) => type)).toEqual([
+              'function_call_output',
+            ])
+          }
+        })
+      },
+      90_000,
+    )
+
     test(`${transport}: a tool turn whose last account is used up waits for a saved reset and finishes on the reopened account`, async () => {
       // Set the number of 2.5-second waits higher to hold the retry hook for
       // as long as a real reset can take.
@@ -1917,7 +2013,37 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
         '    pollIntervalMs: 0,',
         '  },',
         '})',
-        'export default process.env.OPENAI_AUTH_E2E_ROUTING_REFUSAL ? { ...configured, async setup(ctx) {',
+        'const choicePlan = JSON.parse(process.env.OPENAI_AUTH_E2E_ACCOUNT_CHOICE ?? "null")',
+        'const choiceProbe = async (ctx) => {',
+        '  let choice = "first"',
+        '  let firstToolDone = false',
+        '  let restore = false',
+        '  const hooks = []',
+        '  const trace = (row) => appendFileSync(choicePlan.trace, JSON.stringify(row) + "\\n")',
+        '  const change = (next) => { choice = next; trace({ event: "change", choice }) }',
+        '  globalThis[Symbol.for("cortexkit.routing")] = () => ({',
+        '    account_choice() { return choice },',
+        '    async accountFor(ask) {',
+        '      trace({ event: "ask", choice, step: ask.step })',
+        '      return { account_id: choice === "second" ? choicePlan.second : choicePlan.first }',
+        '    },',
+        '  })',
+        // Skip the concurrent title request so the trace can check every question.
+        '  hooks.push(await ctx.session.hook("title", (draft) => { draft.result = "Account choice" }, { providerID: "openai" }))',
+        '  hooks.push(await ctx.tool.hook("execute.after", ({tool, status}) => {',
+        '    if (tool === "read" && status === "completed") firstToolDone = true',
+        '  }))',
+        '  hooks.push(await ctx.session.hook("context", () => {',
+        '    if (restore) { if (choice === "second") change("first") }',
+        '    else if (firstToolDone && choice === "first") change("second")',
+        '  }, { providerID: "openai" }))',
+        '  const dispose = await configured.setup(ctx)',
+        '  hooks.push(await ctx.session.hook("retry", (draft) => {',
+        '    if (choicePlan.retry && draft.decision.retry && draft.error.type === "provider.internal") restore = true',
+        '  }, { providerID: "openai" }))',
+        '  return async () => { for (const hook of hooks) await hook.dispose(); await dispose?.() }',
+        '}',
+        'export default choicePlan ? { ...configured, setup: choiceProbe } : process.env.OPENAI_AUTH_E2E_ROUTING_REFUSAL ? { ...configured, async setup(ctx) {',
         '  const dispose = await configured.setup(ctx)',
         '  const retry = await ctx.session.hook("retry", (draft) => {',
         '    appendFileSync(process.env.OPENAI_AUTH_E2E_RETRIES, JSON.stringify({ error: draft.error, decision: draft.decision }) + "\\n")',
@@ -2762,6 +2888,7 @@ describe.skipIf(!ENABLED)('openai-auth on OpenCode 2 (real host)', () => {
         outcome: 'completed',
         credential_id: 'oauth:openai:work',
         provider: 'openai',
+        sign_in: { provider: 'openai', auth_method: 'chatgpt' },
         attempt: 1,
       })
       expect(primary[0]!.usage).toMatchObject({

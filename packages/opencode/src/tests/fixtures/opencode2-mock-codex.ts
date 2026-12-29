@@ -55,6 +55,7 @@ export type RejectMode =
   | 'proved-limit'
   | 'short-limit'
   | 'failed-before-output'
+  | 'service-unavailable'
   | 'failed-after-text'
   | 'failed-after-tool'
   | 'cut-after-text'
@@ -287,9 +288,14 @@ export function startMockCodex(
     quota?: Partial<Record<MockAccount, number>>
     /** Deliver each SSE event separately so the host can cancel after completion, before EOF. */
     httpStream?: { terminalDelayMs: number; holdBeforeTerminal?: boolean }
+    onPrimary?: (record: WireRecord) => void
   } = {},
 ): MockCodex {
   const records: WireRecord[] = []
+  const recordRequest = (record: WireRecord) => {
+    records.push(record)
+    if (record.kind === 'primary') options.onPrimary?.(record)
+  }
   const samples: WireSample[] = []
   const cuts: MockCodex['cuts'] = []
   const httpStreams: MockCodex['httpStreams'] = []
@@ -491,7 +497,7 @@ export function startMockCodex(
           body: parse(body),
           bodyText: body,
         })
-      records.push({
+      recordRequest({
         transport: 'http',
         action: 'request',
         kind,
@@ -500,6 +506,11 @@ export function startMockCodex(
         forbiddenSeen,
         ...(rejected ? { rejected } : {}),
       })
+      if (rejected === 'service-unavailable')
+        return Response.json(
+          { error: { code: 'server_error', message: 'Service unavailable' } },
+          { status: 503, headers: { 'retry-after': '0' } },
+        )
       if (
         rejected === 'usage-limit' ||
         rejected === 'proved-limit' ||
@@ -638,7 +649,7 @@ export function startMockCodex(
           (body as { generate?: boolean } | null)?.generate === false
         const index = ++requests
         const rejected = prewarm ? undefined : takeReject(identity)
-        records.push({
+        recordRequest({
           transport: 'ws',
           action: 'frame',
           connection,
@@ -650,6 +661,14 @@ export function startMockCodex(
         })
         const { reasoned, action } = scriptOf(rejected)
         const send = (event: unknown) => socket.send(JSON.stringify(event))
+        if (rejected === 'service-unavailable') {
+          send({
+            type: 'error',
+            status: 503,
+            error: { code: 'server_error', message: 'Service unavailable' },
+          })
+          return
+        }
         const sendAll = (events: unknown[]) => {
           const id = `ws${connection}_${index}`
           for (const event of reasoned

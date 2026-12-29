@@ -67,6 +67,8 @@ While connected to the [vault](vault.md), the menu shows only vault accounts, an
 
 For a plugin-managed vault connection, Vault → **Connect** proposes this host's enrollment and shows the `ck` approval and grant commands. Approval waits in the background; the menu stays usable and the outcome appears in the session that requested it. Connecting from a running host does not require stopping any other OpenCode or Pi host. Normal setup requires all OpenCode and Pi processes to stop because it also changes host configuration; `setup --enroll-only` can run while hosts are running. Vault → **Disconnect** removes the local connection files after confirmation. If Thalamus supplies the connection, the Vault menu shows its status but has neither **Connect** nor **Disconnect**; manage the connection in Thalamus. Each vault account offers **Disable on this host** or **Enable on this host** without changing local accounts or deleting the account from the vault. These controls work on Windows, Linux and macOS.
 
+When Thalamus supports model and speed changes during a turn, the plugin checks which vault account to use on the next model step after a change. A reply that has already started stays on its account. Unchanged steps use the same account without checking again, unless Thalamus picked it to spend paid credits. In that case the plugin checks again before each step.
+
 ## Sidebar
 
 OpenCode 2 shows the same quota sidebar as OpenCode 1: each account's quota bars, figures and time until reset, the account and route the current session uses, health and killswitch status, and saved reset credits. In vault mode it shows only vault accounts. Click its title to collapse or expand it.

@@ -1,8 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { QuotaReceipt } from '@cortexkit/common-auth/claustrum'
+import type {
+  ClaustrumScopedAttempt,
+  QuotaReceipt,
+} from '@cortexkit/common-auth/claustrum'
 import {
   type BillingRequestKind,
   type BillingUsage,
+  billingSignIn,
   type CacheChainReason,
   isCacheWarmStopReason,
   reportRouting,
@@ -188,7 +192,8 @@ export class VaultBillingAttempt {
 
   constructor(
     private readonly sessionId: string,
-    private readonly receipt: QuotaReceipt,
+    private readonly receipt: QuotaReceipt &
+      Pick<ClaustrumScopedAttempt, 'rowFacts'>,
     private readonly requestKind: BillingRequestKind,
     private readonly model: string,
     private readonly attempt: number,
@@ -245,6 +250,7 @@ export class VaultBillingAttempt {
   ): void {
     if (this.reported) return
     this.reported = true
+    const signIn = billingSignIn(this.receipt.rowFacts, 'openai')
     let warming: VaultBillingWarming | undefined
     try {
       warming = this.warming?.(this.sessionId)
@@ -261,6 +267,7 @@ export class VaultBillingAttempt {
         ? { accountId: this.receipt.accountIdentity }
         : {}),
       provider: 'openai',
+      ...(signIn ? { signIn } : {}),
       model: this.model,
       ...(this.freeQuota
         ? { chargeBasis: 'subscription_included' as const }

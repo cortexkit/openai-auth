@@ -1364,6 +1364,7 @@ for (const hosted of [undefined, 'relay'] as const) {
       credential_id: 'oauth:openai:vault',
       account_id: 'chatgpt-vault',
       provider: 'openai',
+      sign_in: { provider: 'openai', auth_method: 'chatgpt' },
       model: 'gpt-5.5',
       charge_basis: 'subscription_included',
       outcome: 'completed',
