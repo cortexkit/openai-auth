@@ -2673,12 +2673,15 @@ async function billingFixture(
   mode: 'ordered' | 'sticky-balanced' = 'ordered',
   accountFor?: (ask: {
     mode?: string
+    step?: string
   }) => Promise<{ account_id: string; paid_credits?: boolean }>,
+  accountChoice?: () => string,
 ) {
   const reports: Record<string, unknown>[] = []
   if (accessor)
     Reflect.set(globalThis, key, () => ({
       accountFor,
+      account_choice: accountChoice,
       report: (payload: Record<string, unknown>) => {
         if (payload.kind === 'billing') reports.push(payload)
         return new Promise(() => {})
@@ -3217,6 +3220,66 @@ test("billing repeats the paid mark of each attempt's own selection", async () =
       ['credential-a', 'completed', undefined],
       ['credential-a', 'completed', undefined],
       ['credential-a', 'completed', true],
+    ])
+  } finally {
+    await env.installation.dispose()
+  }
+})
+
+test('a paid continue pick makes the next main step ask again', async () => {
+  const asks: { mode?: string; step?: string }[] = []
+  const env = await billingFixture(
+    true,
+    true,
+    'ordered',
+    async ({ mode, step }) => {
+      asks.push({ mode, step })
+      return asks.length === 1
+        ? { account_id: 'account-a' }
+        : {
+            account_id: 'account-b',
+            ...(mode === 'continue' && { paid_credits: true }),
+          }
+    },
+    () => 'unchanged-choice',
+  )
+  const served = async () =>
+    (await env.send(new Response(billingSse(billingTerminal())))).text()
+  try {
+    env.openai.beginTurn('fleet-session')
+    const body = JSON.stringify({
+      error: { code: 'usage_limit_reached', window: '5h' },
+    })
+    await (await env.send(new Response(body, { status: 429 }))).text()
+    const retry = await env.host.fire('retry', {
+      ...scope('fleet-session'),
+      attempt: 1,
+      error: { type: 'provider.rate-limit', message: body, status: 429 },
+      decision: { retry: false },
+    })
+    expect(retry.decision.retry).toBe(true)
+    await served()
+    expect(asks).toEqual([
+      { mode: undefined, step: 'main' },
+      { mode: 'continue', step: undefined },
+    ])
+    await served()
+    await served()
+    expect(asks).toEqual([
+      { mode: undefined, step: 'main' },
+      { mode: 'continue', step: undefined },
+      { mode: undefined, step: 'main' },
+    ])
+    expect(
+      env.reports.map(({ credential_id, paid_credits }) => [
+        credential_id,
+        paid_credits,
+      ]),
+    ).toEqual([
+      ['credential-a', undefined],
+      ['credential-b', true],
+      ['credential-b', undefined],
+      ['credential-b', undefined],
     ])
   } finally {
     await env.installation.dispose()

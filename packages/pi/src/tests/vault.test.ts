@@ -1677,6 +1677,7 @@ describe('Pi and the Claustrum vault', () => {
             outcome: 'completed',
             status: 200,
             credential_id: 'oauth:openai:vault',
+            sign_in: { provider: 'openai', auth_method: 'chatgpt' },
           }),
         ],
       )

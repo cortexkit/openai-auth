@@ -76,6 +76,7 @@ import {
 } from '@cortexkit/common-auth/quota'
 import type { RoutingRow, StickyPin } from '@cortexkit/common-auth/routing'
 import {
+  accountChoice,
   type RoutingRefusal,
   SELECTION_WAIT_ENDED_MESSAGE,
   SIGN_IN_REQUIRED_MESSAGE,
@@ -309,7 +310,10 @@ type RoutingChoice = RoutingQuestion & {
   credentialId: string
   accountIdentity: string | undefined
 }
-type RoutingTurn = { choice?: RoutingChoice }
+type RoutingTurn = {
+  choice?: RoutingChoice
+  placement?: { key: string; modelId: string }
+}
 
 /** The wait after a confirmed limit, which belongs to the turn that hit it. */
 interface LimitWait {
@@ -1614,6 +1618,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     const primary = input.kind === 'primary'
     let routedTarget: VaultRoute | undefined
     let question: RoutingQuestion | undefined
+    let placementKey: string | undefined
     let askedPlacement = false
     let placementBlocked = false
     if (
@@ -1631,6 +1636,15 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
       const wait = routingCapacityWait(input)
       try {
         for (let retried = false; ; retried = true) {
+          placementKey =
+            primary && input.pinnedAccountId === undefined
+              ? accountChoice(input.sessionID)
+              : undefined
+          const recheck =
+            placementKey !== undefined &&
+            (placementKey !== turn?.placement?.key ||
+              input.modelID !== turn.placement.modelId ||
+              previousChoice?.paidCredits)
           const routes = (vault?.routes() ?? [])
             .filter((route) => route.kind === 'oauth')
             .map((route) => ({ ...route, quota: route.quota }))
@@ -1639,7 +1653,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             (route) => floors.get(route.id) !== false,
           )
           let account = current
-          if (place) {
+          if (place || recheck || retried) {
             if (
               !eligible.some((route) => route.identity && route.credentialId)
             ) {
@@ -1656,7 +1670,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               vaultMode,
               fresh: true,
               sessionId: input.sessionID,
-              request: { modelId: input.modelID, kind: input.kind },
+              request: {
+                modelId: input.modelID,
+                kind: input.kind,
+                ...(placementKey !== undefined ? { step: 'main' } : {}),
+              },
               requestId,
               routes,
               routing: routingInput(routes, storage, at, floors),
@@ -2517,7 +2535,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 routedTarget.identity === receipt.accountIdentity
                 ? bindQuestion(question, accountId, receipt)
                 : undefined
-              : !askedPlacement &&
+              : (!askedPlacement || placementKey !== undefined) &&
                   previousChoice?.routeId === accountId &&
                   previousChoice.credentialId === receipt.credentialId &&
                   previousChoice.accountIdentity === receipt.accountIdentity
@@ -2613,7 +2631,16 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
           if (heldReservation) pins.finish(heldReservation, nextPin)
           // Only primary requests update the active account; auxiliary choices are per request.
           if (primary) {
-            if (turn) turn.choice = routingChoice
+            if (turn) {
+              turn.choice = routingChoice
+              // Keep the choice read before asking, not a change made during the wait.
+              if (askedPlacement && question && routingChoice) {
+                turn.placement =
+                  placementKey === undefined
+                    ? undefined
+                    : { key: placementKey, modelId: question.modelId }
+              }
+            }
             sessionAccounts.record(input.sessionID, chosenId)
             deps.onRoute?.(input.sessionID, chosenId, mode)
           }
