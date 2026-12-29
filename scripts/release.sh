@@ -60,7 +60,7 @@ echo ""
 
 # CI covers the source commit, before the version-only release edits.
 RELEASE_SHA=$(git rev-parse HEAD)
-REQUIRED_JOBS='["check", "check-macos", "runtime-layout-windows (windows-latest)", "runtime-layout-windows (windows-2022)"]'
+REQUIRED_JOBS='["check", "check-macos", "check-macos-intel", "runtime-layout-windows (windows-latest)", "runtime-layout-windows (windows-2022)"]'
 CI_REASON=""
 ci_passed() {
   local runs_json run run_id jobs_json failed_jobs

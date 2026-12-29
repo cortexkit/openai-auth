@@ -16,6 +16,7 @@ const fixtures: string[] = []
 const requiredJobs = [
   'check',
   'check-macos',
+  'check-macos-intel',
   'runtime-layout-windows (windows-latest)',
   'runtime-layout-windows (windows-2022)',
 ]

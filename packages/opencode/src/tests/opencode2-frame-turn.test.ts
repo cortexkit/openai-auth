@@ -85,59 +85,12 @@ describe('deep JSON wire parity', () => {
   const frame = (depth: number, append: boolean) =>
     `{"type":"response.create","model":"gpt-6.2-sol","input":[${JSON.stringify(user('opening'))},{"type":"message","role":"assistant","content":${nested(depth)}}${append ? `,${JSON.stringify(user('follow-up'))}` : ''}]}`
 
-  function acceptsDepth(depth: number) {
-    const text = frame(depth, true)
-    try {
-      return JSON.stringify(JSON.parse(text)) === text
-    } catch {
-      return false
-    }
-  }
-
-  function maxDepth(accepts = acceptsDepth) {
-    // Bun's native stringify is superlinear near its depth limit, where
-    // each attempt can cost about a second. Check the pinned Bun's limit
-    // for this fixture first, and search only if it differs on this runtime.
-    const seed = 39_997
-    if (accepts(seed) && !accepts(seed + 1)) return seed
-
-    let low = 0
-    let high = 1_000
-    while (accepts(high)) {
-      low = high
-      high *= 10
-    }
-    while (high - low > 1) {
-      const mid = Math.floor((high + low) / 2)
-      if (accepts(mid)) low = mid
-      else high = mid
-    }
-    expect(low).toBeGreaterThanOrEqual(1_000)
-    return low
-  }
-
-  it('uses only two depth probes at the pinned Bun limit', () => {
-    const attempts: number[] = []
-    const depth = maxDepth((candidate) => {
-      attempts.push(candidate)
-      return candidate <= 39_997
-    })
-    expect(depth).toBe(39_997)
-    expect(attempts).toEqual([39_997, 39_998])
-  })
-
-  it.each([32_000, 50_000])(
-    'finds a different runtime limit of %i',
-    (limit) => {
-      expect(maxDepth((depth) => depth <= limit)).toBe(limit)
-    },
-  )
-
-  let probedDepth: number | undefined
+  // Far deeper than any request nests, and below the depth at which Bun's own
+  // JSON.stringify overflows the stack. That limit depends on the processor and
+  // on how deep the caller already is, so the test doesn't go up to it.
+  const depth = 20_000
   for (const transport of ['HTTP', 'WebSocket']) {
-    it(`${transport} preserves wire bytes and turns at Bun's JSON depth limit`, async () => {
-      probedDepth ??= maxDepth()
-      const depth = probedDepth
+    it(`${transport} preserves wire bytes and turns of deeply nested JSON`, async () => {
       const makeSender = () => {
         const { clock, runtime: rt } = runtime()
         const effort = new MidConversationEffort(
@@ -188,8 +141,7 @@ describe('deep JSON wire parity', () => {
       }
       expect(turns[1]).toBe(turns[0])
       expect(turns[2]).not.toBe(turns[1])
-      console.info(`${transport} maximum JSON depth: ${depth}`)
-    }, 30_000)
+    })
   }
 })
 

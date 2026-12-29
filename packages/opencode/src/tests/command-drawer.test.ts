@@ -14,6 +14,10 @@ import {
   sectionOptions,
 } from '../tui/command-dialogs'
 
+// The render tests compile and start the whole dialog in a process of their
+// own, which alone can take longer than Bun's 5 s default on a slow Mac.
+const CHILD_RENDER_MS = 30_000
+
 type Captured =
   | {
       kind: 'select'
@@ -422,52 +426,60 @@ describe('the /openai drawer', () => {
     ).toBeUndefined()
   })
 
-  test('renders every Diagnostics action and Back below multiline section context', async () => {
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        '--conditions=browser',
-        '--preload',
-        '@opentui/solid/preload',
-        'src/tests/fixtures/command-dialogs-render.tsx',
-      ],
-      {
-        cwd: join(import.meta.dir, '..', '..'),
-        stdout: 'pipe',
-        stderr: 'pipe',
-      },
-    )
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ])
-    expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
-    expect(stdout).toContain('command-dialogs-render passed')
-  })
+  test(
+    'renders every Diagnostics action and Back below multiline section context',
+    async () => {
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          '--conditions=browser',
+          '--preload',
+          '@opentui/solid/preload',
+          'src/tests/fixtures/command-dialogs-render.tsx',
+        ],
+        {
+          cwd: join(import.meta.dir, '..', '..'),
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+      )
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ])
+      expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
+      expect(stdout).toContain('command-dialogs-render passed')
+    },
+    CHILD_RENDER_MS,
+  )
 
-  test('renders OpenCode 2 sections and actions without multiline description clipping', async () => {
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        '--conditions=browser',
-        '--preload',
-        '@opentui/solid/preload',
-        'src/tests/fixtures/command-dialogs-render.tsx',
-        'v2',
-      ],
-      {
-        cwd: join(import.meta.dir, '..', '..'),
-        stdout: 'pipe',
-        stderr: 'pipe',
-      },
-    )
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ])
-    expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
-    expect(stdout).toContain('command-dialogs-render v2 passed')
-  })
+  test(
+    'renders OpenCode 2 sections and actions without multiline description clipping',
+    async () => {
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          '--conditions=browser',
+          '--preload',
+          '@opentui/solid/preload',
+          'src/tests/fixtures/command-dialogs-render.tsx',
+          'v2',
+        ],
+        {
+          cwd: join(import.meta.dir, '..', '..'),
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+      )
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ])
+      expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
+      expect(stdout).toContain('command-dialogs-render v2 passed')
+    },
+    CHILD_RENDER_MS,
+  )
 })

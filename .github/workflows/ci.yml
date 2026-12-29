@@ -50,6 +50,37 @@ jobs:
           done
       - run: bun run build
       - run: bun run test
+  # Intel Macs run other builds of Bun and both OpenCode hosts than Apple silicon.
+  check-macos-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - run: bun install --frozen-lockfile
+      - name: Install locked OpenCode host fixtures without lifecycle scripts
+        run: |
+          for host in opencode1 opencode2; do
+            npm ci --ignore-scripts --prefix packages/opencode/src/tests/fixtures/$host-host || exit
+          done
+      - run: bun run build
+      # GitHub's Intel Macs are several times slower than the other runners, so
+      # tests that start whole programs need more than Bun's 5 s default here.
+      - name: Unit tests
+        run: |
+          for package in core opencode pi; do
+            (cd packages/$package && bun test src/tests --timeout 20000) || exit
+          done
+      - name: OpenCode 2 end to end
+        env:
+          OPENAI_AUTH_OPENCODE2_E2E: "1"
+        working-directory: packages/opencode
+        run: bun test src/tests/opencode2-e2e.test.ts
+      - name: OpenCode 1 end to end
+        env:
+          OPENAI_AUTH_OPENCODE1_E2E: "1"
+        working-directory: packages/opencode
+        run: bun test src/tests/opencode1-e2e.test.ts
   # Runs the plugin's OpenCode 2 entry, packed as a consumer installs it, in
   # the real OpenCode 2 CLI (pinned in its locked fixture) against a loopback
   # mock of the Codex backend. It fails when a host
