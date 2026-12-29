@@ -2861,17 +2861,28 @@ test('billing WebSocket cache chain: a seat change within one workspace is an ac
 })
 
 test.each(['response.completed', 'response.incomplete'])(
-  'billing HTTP %s reports exact vault usage once after body end',
+  'billing HTTP %s reports exact vault usage before the body ends',
   async (type) => {
     const env = await billingFixture()
     const clone = spyOn(Request.prototype, 'clone')
+    let upstream!: ReadableStreamDefaultController<Uint8Array>
     try {
       const response = await env.send(
-        new Response(billingSse(billingTerminal(type))),
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              upstream = controller
+            },
+          }),
+        ),
       )
       expect(clone).toHaveBeenCalledTimes(1)
       expect(env.reports).toEqual([])
-      await response.text()
+      upstream.enqueue(
+        new TextEncoder().encode(billingSse(billingTerminal(type))),
+      )
+      const reader = response.body!.getReader()
+      expect(await reader.read()).toMatchObject({ done: false })
       expect(env.reports).toEqual([
         {
           kind: 'billing',
@@ -2901,6 +2912,9 @@ test.each(['response.completed', 'response.incomplete'])(
           },
         },
       ])
+      upstream.close()
+      expect(await reader.read()).toMatchObject({ done: true })
+      expect(env.reports).toHaveLength(1)
     } finally {
       clone.mockRestore()
       await env.installation.dispose()
@@ -2914,7 +2928,7 @@ test.each([
   ['response.failed', 'cancelled', 'failed'],
   ['error', 'cancelled', 'failed'],
   ['response.output_text.delta', 'cancelled', 'cut'],
-  ['response.completed', 'failed', 'cut'],
+  ['response.completed', 'post-terminal read error', 'completed'],
 ] as const)(
   'billing HTTP %s then %s reports %s',
   async (type, end, outcome) => {
@@ -2935,7 +2949,9 @@ test.each([
       )
       const reader = response.body!.getReader()
       await reader.read()
-      expect(env.reports).toEqual([])
+      const terminalSuccess =
+        type === 'response.completed' || type === 'response.incomplete'
+      expect(env.reports).toHaveLength(terminalSuccess ? 1 : 0)
       if (end === 'cancelled') await reader.cancel()
       else {
         controller.error(new Error('transport read failed'))
@@ -2953,6 +2969,54 @@ test.each([
     }
   },
 )
+
+test('billing HTTP leaves the wrapped body readable and cancellable during a post-terminal drain', async () => {
+  const env = await billingFixture()
+  const upstreamCancel = mock((_reason: unknown) => {})
+  let upstream!: ReadableStreamDefaultController<Uint8Array>
+  try {
+    const response = await env.send(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            upstream = controller
+          },
+          cancel: upstreamCancel,
+        }),
+      ),
+    )
+    const encode = (event: unknown) =>
+      new TextEncoder().encode(billingSse(event))
+    const terminal = encode(billingTerminal())
+    upstream.enqueue(terminal)
+    const reader = response.body!.getReader()
+    expect(await reader.read()).toEqual({ value: terminal, done: false })
+    expect(env.reports).toHaveLength(1)
+    const firstReport = env.reports[0]!
+    expect(firstReport).toMatchObject({
+      outcome: 'completed',
+      provider_response_id: 'resp-billed',
+    })
+
+    // Let the driver start draining before the upstream sends any more bytes.
+    const pending = reader.read()
+    const late = encode(billingTerminal('response.incomplete'))
+    upstream.enqueue(late)
+    expect(await pending).toEqual({ value: late, done: false })
+    expect(upstreamCancel).not.toHaveBeenCalled()
+
+    // Upstream never sends EOF. A bounded drain may cancel a pending read.
+    const stalled = reader.read()
+    const reason = new Error('drain stopped')
+    await reader.cancel(reason)
+    expect(await stalled).toEqual({ value: undefined, done: true })
+    expect(upstreamCancel).toHaveBeenCalledTimes(1)
+    expect(upstreamCancel).toHaveBeenCalledWith(reason)
+    expect(env.reports).toEqual([firstReport])
+  } finally {
+    await env.installation.dispose()
+  }
+})
 
 test('billing HTTP 429 fails without usage', async () => {
   const env = await billingFixture()

@@ -3237,6 +3237,15 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         if (record) {
           record.event(event)
           billingDone = transport === 'ws' && (failed || incomplete)
+          if (transport === 'http' && (completed || incomplete)) {
+            const status = routingResponses.get(attempt)?.status
+            if (status !== undefined) {
+              // The model call is complete even if the host keeps reading to
+              // return the connection to its HTTP pool. Do not end the stream.
+              billing.delete(attempt)
+              record.end(false, true, status)
+            }
+          }
         }
         if (
           vaultRoutingStreamMayFail(data) ||
@@ -3321,8 +3330,8 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         }
       }
       if (verdict?.outputStarted) attemptsWithOutput.add(attempt)
-      // HTTP acceptance belongs to the body reader, not an SSE lifecycle
-      // frame. A WebSocket has no body end, so its completion is explicit.
+      // Leave HTTP attempt cleanup to the body reader, independent of billing.
+      // A WebSocket has no body end, so its completion is explicit.
       if (billingDone || (transport === 'ws' && completed))
         verdict = { ...verdict, done: true }
       // An HTTP body can still fail after the final frame. Block continuation
