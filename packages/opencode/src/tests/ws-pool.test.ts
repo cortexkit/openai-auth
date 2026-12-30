@@ -3208,6 +3208,13 @@ describe('transport close provenance', () => {
               response: { id: 'resp-1' },
             }),
           )
+          message(
+            JSON.stringify({
+              type: 'response.metadata',
+              response_id: 'resp-1',
+            }),
+          )
+          message(JSON.stringify({ type: 'keepalive' }))
           close(1006, 'socket closed')
         },
       }),

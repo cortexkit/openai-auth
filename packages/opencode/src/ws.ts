@@ -1282,11 +1282,11 @@ const SYNTHETIC_COMPLETED_EVENT = {
  * These frames are still forwarded to the reader; they are only left out when
  * deciding what the reader has been shown.
  *
- * Two lifecycle frames announce a response without carrying any of it, and
- * the `codex.` frames are the transport's own envelope. In the parser the
- * stock host runtime uses (@ai-sdk/openai 3.0.88, `doStream` in
- * dist/index.mjs), `response.created` yields only a `response-metadata` part
- * (response id, timestamp, model), which carries no content. Neither
+ * The lifecycle frames announce a response without carrying any of it, and the
+ * `codex.` frames are the transport's own envelope. In the parser the stock host
+ * runtime uses (@ai-sdk/openai 3.0.88, `doStream` in dist/index.mjs),
+ * `response.created` yields only a `response-metadata` part (response id,
+ * timestamp, model), which carries no content. Neither
  * `response.in_progress` nor any `codex.` type is in its chunk schema, so
  * they parse through the catch-all as `unknown_chunk`, which the stream
  * transform has no branch for and yields nothing. The experimental native
@@ -1295,15 +1295,22 @@ const SYNTHETIC_COMPLETED_EVENT = {
  * the reader nothing at all. `codex.rate_limits` never reaches here; it is
  * consumed for quota further up.
  *
+ * OpenCode 2's parser (`step` in open-responses.ts, 2.6.7 and 2.7.0) ends the
+ * same way. Both hosts act only on `error` and `response.` frames, so another
+ * type, such as a keepalive, shows nothing. `response.queued` and
+ * `response.metadata` describe the response and have no branch in either.
+ *
  * Everything else counts, including the frame that merely opens a reasoning or
  * text part, because the host opens a durable part from it. Whether what
  * counted may still be retried is decided by recordEmittedCallFrame.
  */
 export function isNonEmittingFrame(type: string): boolean {
   return (
+    (type !== 'error' && !type.startsWith('response.')) ||
     type === 'response.created' ||
+    type === 'response.queued' ||
     type === 'response.in_progress' ||
-    type.startsWith('codex.')
+    type === 'response.metadata'
   )
 }
 

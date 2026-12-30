@@ -567,6 +567,60 @@ async function receiveWebSocketFrames(
     })
 }
 
+describe('An overloaded answer before output', () => {
+  const overloaded = {
+    type: 'error',
+    error: { code: 'server_is_overloaded', message: 'overloaded' },
+  }
+  const created = { type: 'response.created', response: { id: 'resp_1' } }
+  for (const [name, frames, retried] of [
+    ['response.queued', [created, { type: 'response.queued' }], true],
+    ['response.metadata', [created, { type: 'response.metadata' }], true],
+    ['a keepalive', [created, { type: 'keepalive' }], true],
+    ['only response.created', [created], true],
+    [
+      'an opened reasoning item',
+      [
+        created,
+        {
+          type: 'response.output_item.added',
+          item: { id: 'rs_1', type: 'reasoning' },
+        },
+      ],
+      false,
+    ],
+  ] as const) {
+    for (const end of ['failed-overloaded', 'error'] as const) {
+      test(`${name}, then ${end}: the host's retry is ${retried ? 'kept' : 'stopped'}`, async () => {
+        const f = await fixture()
+        try {
+          await receiveWebSocketFrames(
+            f.host,
+            ...frames,
+            end === 'error' ? overloaded : terminalFrames[end],
+          )
+          const retry = {
+            sessionID: 'ses_1',
+            model: { providerID: 'openai', id: 'gpt-5.5' },
+            attempt: 1,
+            error: { type: 'provider.internal', message: 'overloaded' },
+            decision: { retry: true, delay: 2_000 } as {
+              retry: boolean
+              delay?: number
+            },
+          }
+          await f.host.fire('retry', retry)
+          expect(retry.decision).toEqual(
+            retried ? { retry: true, delay: 2_000 } : { retry: false },
+          )
+        } finally {
+          await f.installation.dispose()
+        }
+      })
+    }
+  }
+})
+
 describe('A terminal or error frame after output blocks continuation', () => {
   for (const [name, frame] of Object.entries(terminalFrames)) {
     test(`HTTP pool: ${name} then body read failure is not continued`, async () => {

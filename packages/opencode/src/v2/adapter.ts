@@ -616,7 +616,9 @@ function inspectParsedCodexEvent(
   }
   const limit = limitOfEvent(event, now, reading)
   if (limit) return { limit }
-  if (type === undefined || type === 'error') return undefined
+  // A failure shows nothing by itself; output from before it was already seen.
+  if (type === undefined || type === 'error' || type === 'response.failed')
+    return undefined
   return isNonEmittingFrame(type) ? undefined : { outputStarted: true }
 }
 
