@@ -129,6 +129,22 @@ const sequence = async () => { try {
   const b = await (await ctx()).client.session.create()
   const c = await (await ctx()).client.session.create({ location: { directory: ${JSON.stringify(join(input.root, 'other-project'))} } })
   record('sessions', { a: a.id, b: b.id, c: c.id })
+  const readyCount = (directory) => readFileSync(${JSON.stringify(trace)}, 'utf8').split('\\n').filter(line => {
+    try {
+      const entry = JSON.parse(line)
+      return entry.event === 'server-ready' && (!directory || entry.directory === directory)
+    } catch { return false }
+  }).length
+  // Listing a location's commands activates it, but its plugin sets up
+  // afterwards; on a slow machine that takes longer than the pause below.
+  const locationReady = async (directory) => {
+    await (await ctx()).client.command.list({ location: { directory } })
+    await new Promise(resolve => {
+      const check = () => { if (readyCount(directory) > 0) { watcher.close(); resolve() } }
+      const watcher = watch(${JSON.stringify(trace)}, check)
+      check()
+    })
+  }
   const invoke = async (session, fresh = false) => {
     const phase = ++probe.phase
     const navigate = async () => {
@@ -139,6 +155,7 @@ const sequence = async () => { try {
       await navigate()
       await new Promise(resolve => setTimeout(resolve, 1100))
     }
+    await locationReady(session.location.directory)
     const commands = await (await ctx()).client.command.list({ location: { directory: session.location.directory } })
     record('commands', { phase, count: commands.data.filter(x => x.name === 'openai').length, slots: probe.slots })
     const done = new Promise(resolve => { probe.finish = resolve })
@@ -165,12 +182,6 @@ const sequence = async () => { try {
     }
   }
   await countBoth('both-set-up')
-  const readyCount = (directory) => readFileSync(${JSON.stringify(trace)}, 'utf8').split('\\n').filter(line => {
-    try {
-      const entry = JSON.parse(line)
-      return entry.event === 'server-ready' && (!directory || entry.directory === directory)
-    } catch { return false }
-  }).length
   const previousReady = readyCount()
   await (await ctx()).client.location.reload()
   // Location reload returns before asynchronous plugin setup. Listing each
