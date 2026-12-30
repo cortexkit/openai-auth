@@ -99,7 +99,8 @@ export interface MockReport {
  * `usage.watch` on insula's). `accept` holds it open and sends notice seq 1
  * at once, as a current module does. `unsupported` refuses with
  * `unknown_method`, as a module from before watches does. `not_accepting`
- * ends it at once with no notice, as a draining vault does.
+ * refuses it before any notice, as a stopping vault or one without room for
+ * another watch does.
  */
 export type MockWatchMode = 'accept' | 'unsupported' | 'not_accepting'
 
@@ -291,7 +292,9 @@ export async function startMockDaemon(input: {
       return
     }
     if (mode === 'not_accepting') {
-      writeResponse(socket, header, { result: {} })
+      writeResponse(socket, header, {
+        result: { error: { code: 'not_found', class: 'permanent' } },
+      })
       return
     }
     const watch: OpenWatch = { socket, header, kind, seq: 1 }
