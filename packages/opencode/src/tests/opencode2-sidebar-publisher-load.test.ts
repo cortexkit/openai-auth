@@ -427,6 +427,25 @@ test('OpenCode 2 publisher: a refused write is not taken for written', async () 
   expect(await used()).toBe(21)
 })
 
+test('OpenCode 2 publisher: a session on an account newer than the last build reaches the file', async () => {
+  const f = load(2)
+  await f.step()
+  const added = 'vault:chatgpt:openai:new'
+  f.shared.rows = [
+    ...f.shared.rows,
+    { ...f.shared.rows[0]!, routeId: added, label: added },
+  ]
+  f.handles[0]?.route('one', added, 'ordered')
+  // No tick and no build in between: the session's change itself must do it.
+  let state = await getSidebarState(f.file)
+  const start = performance.now()
+  while (state.activeId !== added && performance.now() - start < 2_000) {
+    await Bun.sleep(5)
+    state = await getSidebarState(f.file)
+  }
+  expect(state.activeRouting?.one?.activeId).toBe(added)
+})
+
 test('OpenCode 2 publisher: a release does not wait for the next second', async () => {
   const f = load(3, 2_000)
   await f.handles[0]?.publish()

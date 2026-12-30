@@ -392,6 +392,16 @@ class SidebarPublisher {
   }
 }
 
+function canServe(
+  accounts: readonly SidebarAccountState[] | undefined,
+  accountId: string | undefined,
+): boolean {
+  if (accountId === undefined || accountId === 'main') return true
+  return !!accounts?.some(
+    (row) => row.id === accountId && row.enabled !== false && !row.killed,
+  )
+}
+
 const writeSidebar: SidebarWrite = async (
   file,
   producer,
@@ -438,7 +448,13 @@ const writeSidebar: SidebarWrite = async (
   )
   const hooks = { canWrite, vaultMode }
   let built = written.built.get(key)
-  if (build || built?.vaultMode !== vaultMode) {
+  // An entry for an account that can't serve is dropped from the file, so an
+  // account that is new or usable again since the last build needs a new one.
+  if (
+    build ||
+    built?.vaultMode !== vaultMode ||
+    sessions.some(([, change]) => !canServe(built?.accounts, change.accountId))
+  ) {
     const machine = vaultMode
       ? buildVaultSidebarMachineState(
           producer.vault.snapshot()?.rows,
@@ -489,7 +505,9 @@ const writeSidebar: SidebarWrite = async (
       hooks,
     )
     if (!canWrite()) return
-    written.routes.set(sessionId, { accountId, route, at: now })
+    if (canServe(built.accounts, accountId))
+      written.routes.set(sessionId, { accountId, route, at: now })
+    else written.routes.delete(sessionId)
     written.activeId = accountId
   }
   for (const [sessionId, { at }] of written.routes)
