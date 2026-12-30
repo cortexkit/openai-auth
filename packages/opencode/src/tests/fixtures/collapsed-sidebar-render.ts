@@ -340,7 +340,9 @@ try {
   await Promise.all([...polls.values()].map((refresh) => refresh()))
   for (let pass = 0; pass < 3; pass++) await view.renderOnce()
   Date.now = () => now
-  assert.deepEqual(drawn, [settled, settled, settled])
+  // On a slow machine the renderer may draw a frame of its own besides these.
+  assert.ok(drawn.length >= 3, `only ${drawn.length} frames were drawn`)
+  for (const shown of drawn) assert.equal(shown, settled)
 
   // At the widths OpenCode gives the plugin (37 on OpenCode 2, 36 on
   // OpenCode 1 once its sidebar scrollbar shows) every account line still
