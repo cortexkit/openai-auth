@@ -389,7 +389,9 @@ test('OpenCode 2 publisher: routing floor killswitch and successful apply publis
     expect(
       (await f.a.client.apply({ command: 'openai', ...operation })).ok,
     ).toBe(true)
-    await changed(f.file, before)
+    // A floor changes nothing in the sidebar until the killswitch is on.
+    if (operation.actionId !== operations[1]?.actionId)
+      await changed(f.file, before)
   }
   const state = await getSidebarState(f.file)
   expect(state.route).toBe('fallback-first')
@@ -452,14 +454,9 @@ test('OpenCode 2 publisher: vault locations agree on the changed shared mode des
   for (const { configPath } of [f.files, f.secondFiles])
     writeFileSync(configPath, `${readFileSync(configPath, 'utf8')}\n`)
   await observation.tick(f.file)
-  const states = publish.mock.calls.map(
-    ([{ lastUpdated: _, ...state }]) => state,
-  )
-  expect(states.map((state) => state.route)).toEqual([
-    'main-first',
-    'main-first',
-  ])
-  expect(states[0]).toEqual(states[1])
+  // Each store builds the same accounts and mode, so the file already has them.
+  expect(publish).not.toHaveBeenCalled()
+  expect((await getSidebarState(f.file)).route).toBe('main-first')
   const settled = readFileSync(f.file, 'utf8')
   await observation.tick(f.file)
   expect(readFileSync(f.file, 'utf8')).toBe(settled)
@@ -514,9 +511,10 @@ test('OpenCode 2 publisher retries a rejected observation write on the next unch
     'setSidebarMachineState',
   ).mockRejectedValueOnce(new Error('sidebar write failed'))
   cleanups.push(() => publish.mockRestore())
+  const config = JSON.parse(readFileSync(f.files.configPath, 'utf8'))
   writeFileSync(
     f.files.configPath,
-    `${readFileSync(f.files.configPath, 'utf8')}\n`,
+    JSON.stringify({ ...config, routing: { mode: 'main-first' } }),
   )
   await observation.tick(f.file)
   expect(publish).toHaveBeenCalledTimes(1)
