@@ -126,22 +126,23 @@ describe('BackgroundQuotaRefresh', () => {
     const configPath = join(dir, 'config.json')
     try {
       const deps = { paths: getAccountPaths(configPath) } as RefreshAllQuotaDeps
-      let resolveRefresh!: () => void
-      const refreshFn = mock(
-        () =>
-          new Promise<RefreshAllQuotaResult[]>((resolve) => {
-            resolveRefresh = () => resolve([])
-          }),
-      )
+      const started = Promise.withResolvers<void>()
+      const finish = Promise.withResolvers<RefreshAllQuotaResult[]>()
+      const refreshFn = mock(() => {
+        started.resolve()
+        return finish.promise
+      })
 
       const first = refreshQuotaInBackground(deps, refreshFn)
       const second = refreshQuotaInBackground(deps, refreshFn)
-      await new Promise((resolve) => setTimeout(resolve, 100))
+      // The tick without the lock ends while the other one still refreshes.
+      await Promise.all([started.promise, Promise.race([first, second])])
 
       expect(refreshFn).toHaveBeenCalledTimes(1)
 
-      resolveRefresh()
+      finish.resolve([])
       await Promise.all([first, second])
+      expect(refreshFn).toHaveBeenCalledTimes(1)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

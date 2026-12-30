@@ -10,8 +10,8 @@ import {
   type Harness,
   harness,
   poolTokens,
-  SHORT_LOCKS,
   seedLegacyInstall,
+  TEST_LOCKS,
 } from './fixtures/pool-migration-harness.ts'
 
 let h: Harness
@@ -96,10 +96,10 @@ describe('migration after losing the transfer leases', () => {
       })
       const runA = migrateToPool(
         h.deps({
-          ...SHORT_LOCKS,
+          ...TEST_LOCKS,
           // A's leases stay live until the test explicitly expires them.
           legacyLocks: {
-            ...SHORT_LOCKS.legacyLocks,
+            ...TEST_LOCKS.legacyLocks,
             mainRefreshTtlMs: 600_000,
             renew: false,
           },
@@ -127,7 +127,7 @@ describe('migration after losing the transfer leases', () => {
         expireTransferLeases()
         const outcomeB = await migrateToPool(
           h.deps({
-            ...SHORT_LOCKS,
+            ...TEST_LOCKS,
             slot: slotB,
             onStep: (step) => {
               stepsB.push(step)

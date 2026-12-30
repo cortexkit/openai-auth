@@ -592,18 +592,22 @@ export function runChild(
   })
 }
 
-/** Lock timing shared by crash children and the runs that follow them. */
-export const SHORT_LOCKS = {
+/**
+ * Lock timing shared by crash children and the runs that follow them. The
+ * harness expires a dead child's locks, so nothing waits for these leases, and
+ * they are long enough that a slow computer's stall doesn't lose one.
+ */
+export const TEST_LOCKS = {
   legacyLocks: {
-    mainRefreshTtlMs: 1_000,
-    fallbackTtlMs: 1_000,
-    saveTtlMs: 1_000,
+    mainRefreshTtlMs: 30_000,
+    fallbackTtlMs: 30_000,
+    saveTtlMs: 30_000,
     renew: true,
-    renewIntervalMs: 250,
+    renewIntervalMs: 5_000,
     timeoutMs: 10_000,
     retryMs: 25,
   },
   store: {
-    lockOptions: { ttlMs: 1_000, renewIntervalMs: 250, timeoutMs: 10_000 },
+    lockOptions: { ttlMs: 30_000, renewIntervalMs: 5_000, timeoutMs: 10_000 },
   },
 } satisfies Partial<PoolMigrationDeps>

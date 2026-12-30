@@ -12,7 +12,7 @@ import {
   CRASH_EXIT_CODE,
   fileSlot,
   OPEN_FENCE,
-  SHORT_LOCKS,
+  TEST_LOCKS,
 } from './pool-migration-harness.ts'
 
 // Every line below is followed by process.exit. On macOS stdout to a pipe is
@@ -65,9 +65,9 @@ const deps = {
   },
   slot: fileSlot(join(task.dir, 'auth.json')),
   leaseWait: { timeoutMs: 300, pollMs: 20 },
-  legacyLocks: SHORT_LOCKS.legacyLocks,
+  legacyLocks: TEST_LOCKS.legacyLocks,
   store: {
-    ...SHORT_LOCKS.store,
+    ...TEST_LOCKS.store,
     onStep: (step: string, info: { operation: string }) =>
       reach(`store:${info.operation}:${step}`),
   },

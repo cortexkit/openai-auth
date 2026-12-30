@@ -37,9 +37,9 @@ import {
   poolTokens,
   refreshAsOlderBuild,
   runChild,
-  SHORT_LOCKS,
   seedLegacyInstall,
   T0,
+  TEST_LOCKS,
 } from './fixtures/pool-migration-harness.ts'
 import {
   expireDeadChildLocks,
@@ -411,7 +411,7 @@ describe('a crash at every step of the migration', () => {
 
         // The re-run completes.
         const outcome = await clock.phase('migration re-run', () =>
-          settle(() => migrateToPool(h.deps({ ...SHORT_LOCKS }))),
+          settle(() => migrateToPool(h.deps({ ...TEST_LOCKS }))),
         )
         expect(['completed', 'already-migrated']).toContain(outcome.status)
         expect(isPoolPlaceholder(await h.slotValue())).toBe(true)
@@ -499,7 +499,7 @@ describe('the carry-over of the legacy main state', () => {
     // The re-run resumes the recorded transfer after the `main` row write
     // and carries the legacy quota and backoff over a second time.
     expect(
-      await settle(() => migrateToPool(h.deps({ ...SHORT_LOCKS }))),
+      await settle(() => migrateToPool(h.deps({ ...TEST_LOCKS }))),
     ).toMatchObject({ status: 'completed', operation: 'resumed' })
     expect((await h.row('main'))?.quota).toEqual(expectedQuota)
     const legacyMain = (await h.state()).accounts.main
@@ -567,7 +567,7 @@ describe('the shield lasts until the placeholder is in the slot', () => {
       ).toBe(false)
       expect(await h.bytes()).toEqual(before)
       const outcome = await settle(() =>
-        migrateToPool(h.deps({ ...SHORT_LOCKS })),
+        migrateToPool(h.deps({ ...TEST_LOCKS })),
       )
       expect(['completed', 'already-migrated']).toContain(outcome.status)
       expect(await poolTokens(h)).toEqual(['r-fb1', 'r-main'])
@@ -601,7 +601,7 @@ describe('the shield lasts until the placeholder is in the slot', () => {
     })
 
     expect(
-      await settle(() => migrateToPool(h.deps({ ...SHORT_LOCKS }))),
+      await settle(() => migrateToPool(h.deps({ ...TEST_LOCKS }))),
     ).toMatchObject({
       status: 'completed',
       operation: 'resumed',
@@ -676,7 +676,7 @@ describe('a crash while adopting a later login', () => {
       refresh: 'r-main',
     })
     const outcome = await settle(() =>
-      adoptHostSlotLogin(h.deps({ ...SHORT_LOCKS })),
+      adoptHostSlotLogin(h.deps({ ...TEST_LOCKS })),
     )
     expect(outcome).toMatchObject({
       status: 'completed',
@@ -703,7 +703,7 @@ describe('a crash while adopting a later login', () => {
     })
     expect((await h.slotValue())?.refresh).toBe('r-main-2')
     const outcome = await settle(() =>
-      adoptHostSlotLogin(h.deps({ ...SHORT_LOCKS })),
+      adoptHostSlotLogin(h.deps({ ...TEST_LOCKS })),
     )
     expect(outcome).toMatchObject({
       status: 'completed',
@@ -741,7 +741,7 @@ describe('a crash while adopting a later login', () => {
     const outcome = await settle(() =>
       adoptHostSlotLogin(
         h.deps({
-          ...SHORT_LOCKS,
+          ...TEST_LOCKS,
           log: { info: () => {}, warn: (message) => logged.push(message) },
         }),
       ),
@@ -755,7 +755,7 @@ describe('a crash while adopting a later login', () => {
     expect((await h.config())[POOL_MIGRATION_KEY].pending).toBeUndefined()
     // A later adoption run must not write the older token still in the slot
     // over the rotated row credential.
-    expect(await adoptHostSlotLogin(h.deps({ ...SHORT_LOCKS }))).toEqual({
+    expect(await adoptHostSlotLogin(h.deps({ ...TEST_LOCKS }))).toEqual({
       status: 'nothing-to-import',
       slot: 'declined',
     })
@@ -764,7 +764,7 @@ describe('a crash while adopting a later login', () => {
     })
     // A new login puts a fresh credential into the slot, which is adopted.
     await h.setSlot(login('acct-main', 'r-main-4', 'again'))
-    expect(await adoptHostSlotLogin(h.deps({ ...SHORT_LOCKS }))).toMatchObject({
+    expect(await adoptHostSlotLogin(h.deps({ ...TEST_LOCKS }))).toMatchObject({
       status: 'completed',
       rowId: 'main',
       operation: 'replace',
