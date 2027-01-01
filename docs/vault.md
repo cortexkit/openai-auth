@@ -49,7 +49,7 @@ For OpenCode 2's vault activation command and login method, see [Vault-only host
 
 With a plugin-managed enrollment or a vault connection supplied by Thalamus (**vault mode**), requests use only vault accounts. A Thalamus connection does not require the plugin to hold a local vault token.
 
-- When the plugin chooses the account, it uses the same [routing modes and limits](accounts-and-routing.md) as for local accounts. On OpenCode 2, [Thalamus can choose the vault account](accounts-and-routing.md#routing) instead.
+- When the plugin chooses the account, it uses the same [routing modes and limits](accounts-and-routing.md) as for local accounts. On OpenCode 2 and Pi, [Thalamus can choose the vault account](accounts-and-routing.md#routing) instead. If that login needs attention before the first send of an unpinned request, the plugin asks Thalamus again without it rather than falling back to its own order.
 - Each request asks the vault for a token. If the vault is unreachable, the plugin can reuse the last token it served for that account from memory, but only while more than one minute remains before it expires.
 - When the plugin reports a provider HTTP 401, the report names the exact version of the vault credential used for that send. OpenCode 2 never reports a refused WebSocket handshake. Before any output, it can retry an HTTP 401 once if the vault supplies a newer version of the same login. If a token kept for an outage gets a 401, the plugin neither reports it nor retries with it. That account stops serving until the vault is reachable again.
 - No local account (a pool row, OpenCode's slot login, Pi's own login) is sent with, refreshed, polled or warmed, and the local pool files are left exactly as they are.

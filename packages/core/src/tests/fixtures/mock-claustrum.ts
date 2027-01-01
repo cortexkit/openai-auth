@@ -76,6 +76,8 @@ export interface MockCredential {
   wire?: Record<string, unknown>
   /** get_scoped refuses with this code while set. */
   refuse?: string
+  /** Class of that refusal; the default represents a login needing sign-in. */
+  refusalClass?: 'auth_required' | 'permanent' | 'transient'
   /** Served identity when it differs from the listed one; null omits it. */
   served_account_id?: string | null
   /**
@@ -170,6 +172,10 @@ interface OpenWatch {
 
 function error(code: string, errorClass = 'permanent'): Wire {
   return { error: { code, class: errorClass } }
+}
+
+function scopedRefusal(code: string, errorClass = 'permanent'): Wire {
+  return { result: error(code, errorClass) }
 }
 
 export async function startMockDaemon(input: {
@@ -389,10 +395,14 @@ export async function startMockDaemon(input: {
         enrollment_token: params.enrollment_token as string | undefined,
       })
       const credential = id ? state.credentials[id] : undefined
-      if (!credential) return error('not_found')
-      if (credential.refuse) return error(credential.refuse, 'auth_required')
+      if (!credential) return scopedRefusal('not_found')
+      if (credential.refuse)
+        return scopedRefusal(
+          credential.refuse,
+          credential.refusalClass ?? 'auth_required',
+        )
       if ((credential.state ?? 'active') !== 'active')
-        return error('needs_reauth', 'auth_required')
+        return scopedRefusal('needs_reauth', 'auth_required')
       const served =
         credential.served_account_id === null
           ? undefined

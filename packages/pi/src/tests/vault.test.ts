@@ -26,6 +26,7 @@ import {
   mutateAccounts,
   OpenAiVault,
   type RoutingMode,
+  VAULT_MODE_REFUSALS,
   VAULT_ROUTING_REFUSAL_MESSAGE,
   vaultPaths,
 } from '@cortexkit/openai-auth-core/internal'
@@ -299,6 +300,243 @@ async function withHostedPlacement(
 }
 
 describe('Pi Thalamus placement', () => {
+  test('re-asks for a lost login on Pi and bills the replacement', async () => {
+    const asks: Record<string, unknown>[] = []
+    const reports = observeRouting((ask) => {
+      asks.push(ask)
+      expect(codexTokens).toHaveLength(0)
+      return { account_id: asks.length === 1 ? 'chatgpt-live' : 'chatgpt-main' }
+    })
+    await withHostedPlacement(async (runtime) => {
+      daemon.credentials['chatgpt:openai:live']!.refuse = 'needs_reauth'
+      const { lists, gets } = daemon
+      const reads = gets.length
+      expect((await send(runtime, placementOptions)).at(-1)?.type).toBe('done')
+      expect(asks).toEqual([placementAsk, placementAsk])
+      const requestId = asks[1]?.request_id
+      expect(requestId).toBeString()
+      expect(requestId).not.toBe(asks[0]?.request_id)
+      expect(asks[1]).toMatchObject({
+        candidates: {
+          accounts: [
+            { account_id: 'chatgpt-main', credential_id: 'chatgpt:openai' },
+          ],
+        },
+      })
+      expect(asks[1]).not.toHaveProperty('warm_credential')
+      expect(codexTokens).toEqual([chatgptAccessToken('chatgpt-main')])
+      expect(daemon.lists).toBe(lists)
+      expect(gets.slice(reads).map((get) => get.credential_id)).toEqual([
+        'chatgpt:openai:live',
+        'chatgpt:openai',
+      ])
+      expect(reports.filter((report) => report.kind === 'billing')).toEqual([
+        expect.objectContaining({
+          account_id: 'chatgpt-main',
+          outcome: 'completed',
+        }),
+      ])
+      expect(reports.filter((report) => report.outcome === 'served')).toEqual([
+        expect.objectContaining({
+          account_id: 'chatgpt-main',
+          request_id: requestId,
+        }),
+      ])
+    })
+  })
+
+  test('Pi ends concurrent not_found refusals without waiting for one shared list', async () => {
+    const asks: Record<string, unknown>[] = []
+    observeRouting((ask) => {
+      asks.push(ask)
+      return { account_id: 'chatgpt-live' }
+    })
+    await withHostedPlacement(async (runtime, target) => {
+      const lists = daemon.lists
+      const reads = daemon.gets.length
+      delete daemon.credentials['chatgpt:openai:live']
+      const runRefresh = target.refresh.bind(target)
+      const allowRefresh = Promise.withResolvers<void>()
+      const refreshed = Promise.withResolvers<void>()
+      const refresh = spyOn(target, 'refresh').mockImplementation(async () => {
+        await allowRefresh.promise
+        try {
+          return await runRefresh()
+        } finally {
+          refreshed.resolve()
+        }
+      })
+      try {
+        const replies = await Promise.all([
+          send(runtime, placementOptions),
+          send(runtime, { ...placementOptions, sessionId: 'session-2' }),
+        ])
+        expect(replies.map(errorMessage)).toEqual([
+          VAULT_MODE_REFUSALS['vault-refused'],
+          VAULT_MODE_REFUSALS['vault-refused'],
+        ])
+        expect(asks).toHaveLength(2)
+        expect(daemon.gets).toHaveLength(reads + 2)
+        expect(codexTokens).toEqual([])
+        expect(refresh).toHaveBeenCalledTimes(1)
+        expect(daemon.lists).toBe(lists)
+        allowRefresh.resolve()
+        await refreshed.promise
+        expect(daemon.lists).toBe(lists + 1)
+        expect(target.routes().map((route) => route.identity)).toEqual([
+          'chatgpt-main',
+        ])
+      } finally {
+        allowRefresh.resolve()
+        refresh.mockRestore()
+      }
+    })
+  })
+
+  test.each(['third serves', 'all lost', 'all unavailable'] as const)(
+    'Pi asks only while there are logins left: %s',
+    async (result) => {
+      const order = ['live', 'main', 'third']
+      const asks: Record<string, unknown>[] = []
+      observeRouting((ask) => {
+        asks.push(ask)
+        return { account_id: `chatgpt-${order[asks.length - 1]}` }
+      })
+      await withHostedPlacement(
+        async (runtime) => {
+          Object.assign(daemon.credentials['chatgpt:openai:live']!, {
+            refuse: 'corrupt',
+            refusalClass: 'permanent',
+          })
+          Object.assign(daemon.credentials['chatgpt:openai']!, {
+            refuse: 'federation_setup_invalid',
+            refusalClass: 'permanent',
+          })
+          if (result === 'all lost')
+            daemon.credentials['chatgpt:openai:third']!.refuse = 'needs_reauth'
+          if (result === 'all unavailable')
+            Object.assign(daemon.credentials['chatgpt:openai:third']!, {
+              refuse: 'corrupt',
+              refusalClass: 'permanent',
+            })
+          const events = await send(runtime, placementOptions)
+          if (result === 'third serves') {
+            expect(events.at(-1)?.type).toBe('done')
+            expect(codexTokens).toEqual([chatgptAccessToken('chatgpt-third')])
+          } else {
+            expect(errorMessage(events)).toBe(
+              result === 'all lost'
+                ? SIGN_IN_REQUIRED_MESSAGE
+                : VAULT_MODE_REFUSALS['vault-refused'],
+            )
+            expect(codexTokens).toEqual([])
+          }
+          expect(asks).toHaveLength(3)
+          for (const [index, ask] of asks.entries()) {
+            const { accounts } = ask.candidates as {
+              accounts: { account_id: string }[]
+            }
+            expect(
+              accounts.map((account) => account.account_id).sort(),
+            ).toEqual(
+              order
+                .slice(index)
+                .map((id) => `chatgpt-${id}`)
+                .sort(),
+            )
+          }
+        },
+        { 'chatgpt:openai:third': vaultLogin('chatgpt-third') },
+      )
+    },
+  )
+
+  test.each([
+    'transient',
+    'unreachable',
+    'without routing',
+    'second ask unanswered',
+    'limit continuation',
+  ] as const)(
+    'Pi keeps the original routing refusal policy: %s',
+    async (control) => {
+      const asks: Record<string, unknown>[] = []
+      if (control !== 'without routing')
+        observeRouting((ask) => {
+          asks.push(ask)
+          if (asks.length === 1) return { account_id: 'chatgpt-live' }
+          if (control === 'limit continuation')
+            return { account_id: 'chatgpt-main' }
+        })
+      if (control === 'limit continuation') {
+        codexStatus = () => 429
+        codexErrorBody = JSON.stringify({ error: provedLimit })
+      }
+      await withHostedPlacement(async (runtime, vault) => {
+        const { lists, gets } = daemon
+        const reads = gets.length
+        const target =
+          daemon.credentials[
+            control === 'without routing' || control === 'limit continuation'
+              ? 'chatgpt:openai'
+              : 'chatgpt:openai:live'
+          ]!
+        let unreachableReads = 0
+        const unreachable =
+          control === 'unreachable'
+            ? spyOn(vault, 'send').mockImplementation(
+                async (_id, _dispatch, options) => {
+                  unreachableReads++
+                  options.onUnreachable?.()
+                  return undefined
+                },
+              )
+            : undefined
+        if (!unreachable) {
+          target.refuse = 'needs_reauth'
+          if (control === 'transient') target.refusalClass = 'transient'
+        }
+        const events = await send(runtime, placementOptions).finally(() =>
+          unreachable?.mockRestore(),
+        )
+        if (control === 'without routing') {
+          expect(events.at(-1)?.type).toBe('done')
+          expect(codexTokens).toEqual([chatgptAccessToken('chatgpt-live')])
+          expect(gets.slice(reads).map((get) => get.credential_id)).toEqual([
+            'chatgpt:openai',
+            'chatgpt:openai:live',
+          ])
+        } else if (control === 'limit continuation') {
+          expect(events.at(-1)?.type).toBe('error')
+          expect(codexTokens).toEqual([chatgptAccessToken('chatgpt-live')])
+          expect(gets.slice(reads).map((get) => get.credential_id)).toEqual([
+            'chatgpt:openai:live',
+            'chatgpt:openai',
+          ])
+          expect(asks[1]).toMatchObject({ mode: 'continue' })
+        } else {
+          expect(errorMessage(events)).toBe(
+            VAULT_MODE_REFUSALS[
+              control === 'unreachable' ? 'vault-unreachable' : 'vault-refused'
+            ],
+          )
+          expect(codexTokens).toEqual([])
+          expect(gets).toHaveLength(reads + (unreachable ? 0 : 1))
+          if (unreachable) expect(unreachableReads).toBe(1)
+        }
+        expect(daemon.lists).toBe(lists)
+        expect(asks).toHaveLength(
+          control === 'without routing'
+            ? 0
+            : control === 'second ask unanswered' ||
+                control === 'limit continuation'
+              ? 2
+              : 1,
+        )
+      })
+    },
+  )
+
   test('routing reports carry the question and time of each HTTP send', async () => {
     let now = Date.now()
     const asks: Record<string, unknown>[] = []

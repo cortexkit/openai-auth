@@ -112,6 +112,7 @@ import {
   VaultBillingAttempt,
   type VaultBillingChain,
   VaultBillingChainHistory,
+  type VaultLoginLost,
   type VaultModeRefusal,
   type VaultRoute,
   type VaultRoutingFeedback,
@@ -122,6 +123,7 @@ import {
   vaultModeRefusalText,
   vaultRoutingFloors,
   vaultStateDir,
+  waitForVaultRoutingRead,
   whamUsageFn,
 } from '@cortexkit/openai-auth-core/internal'
 import {
@@ -1412,19 +1414,29 @@ export class PiOpenAIRuntime {
     modelId: string,
     sessionId: string,
     settings: AccountStorage | null,
+    lost: ReadonlyMap<string, VaultLoginLost>,
     requestSignal?: AbortSignal,
+    superseded?: AbortSignal,
   ) {
-    const routes = this.vault.routes().filter((route) => route.kind === 'oauth')
+    const routes = this.vault
+      .routes()
+      .filter((route) => route.kind === 'oauth' && !lost.has(route.id))
     const routing = vaultPlacementInput(routes, settings, this.now())
     if (
       !routes.some(
         ({ id, identity, credentialId }) =>
           identity && credentialId && routing.killswitch.get(id) !== false,
       )
-    )
+    ) {
+      if (lost.size > 0) {
+        if ([...lost.values()].includes('sign-in'))
+          throw new Error(SIGN_IN_REQUIRED_MESSAGE)
+        throw new Error(vaultModeRefusalText('vault-refused', this.vault.name))
+      }
       return undefined
+    }
 
-    const wait = this.vaultCapacityWait(sessionId, requestSignal)
+    const wait = this.vaultCapacityWait(sessionId, requestSignal, superseded)
     try {
       const requestId = crypto.randomUUID()
       const answer = await chooseVaultRouting({
@@ -1440,7 +1452,13 @@ export class PiOpenAIRuntime {
         capacityWait: wait.options,
       })
       wait.signal.throwIfAborted()
-      if (answer === undefined) return undefined
+      if (answer === undefined) {
+        if (lost.size > 0)
+          throw new Error(
+            vaultModeRefusalText('vault-refused', this.vault.name),
+          )
+        return undefined
+      }
       if ('id' in answer) {
         const selected = routes.find((route) => route.id === answer.id)
         if (selected?.identity && selected.credentialId)
@@ -1499,6 +1517,7 @@ export class PiOpenAIRuntime {
     }
     // Pi labels its uncached helper streams, but does not mark turn boundaries.
     const sessionId = options?.sessionId
+    const lost = new Map<string, VaultLoginLost>()
     let placement:
       | (VaultRoute & VaultRoutingPaid & { requestId: string })
       | undefined
@@ -1515,6 +1534,7 @@ export class PiOpenAIRuntime {
           model.id,
           sessionId,
           settings,
+          lost,
           options?.signal,
         )
       } catch (error) {
@@ -1522,14 +1542,15 @@ export class PiOpenAIRuntime {
         throw error
       }
     }
-    const pick = placement ?? (vaultRetry?.picked ? vaultRetry : undefined)
+    let pick = placement ?? (vaultRetry?.picked ? vaultRetry : undefined)
     const admitPick = (settings: AccountStorage | null) => {
-      if (!pick) return undefined
-      const live = this.vault.routes().find((route) => route.id === pick.id)
+      const selected = pick
+      if (!selected) return undefined
+      const live = this.vault.routes().find((route) => route.id === selected.id)
       if (
         live?.kind !== 'oauth' ||
-        live.identity !== pick.identity ||
-        live.credentialId !== pick.credentialId
+        live.identity !== selected.identity ||
+        live.credentialId !== selected.credentialId
       )
         return undefined
       const routing = vaultPlacementInput([live], settings, this.now())
@@ -1552,6 +1573,7 @@ export class PiOpenAIRuntime {
     let unreadableDuringRetry = false
     let candidates = 0
     let quotaFiltered = false
+    let loginLost: VaultLoginLost | undefined
     const route: PiRouteContext<StreamAttempt> = {
       accounts: () => {
         const accounts = this.accounts(settings).filter(
@@ -1597,7 +1619,7 @@ export class PiOpenAIRuntime {
       },
       send: async (account, tier) => {
         if (options?.signal?.aborted) return undefined
-        await assertCatalogTrusted()
+        await waitForVaultRoutingRead(assertCatalogTrusted, options?.signal)
         return account.vault
           ? this.vaultAttempt(
               model,
@@ -1637,6 +1659,11 @@ export class PiOpenAIRuntime {
                   )
                 }),
               pick ?? vaultRetry,
+              placement && !lost.has(account.id)
+                ? (cause) => {
+                    loginLost = cause
+                  }
+                : undefined,
             ).then((attempt) => {
               if (!attempt) vaultRefused = true
               return attempt
@@ -1814,12 +1841,62 @@ export class PiOpenAIRuntime {
         info: (message, data) => routingLog.info(message, data),
       },
     }
-    const admitted = pick && admitPick(this.settings(await this.storage()))
-    const result = pick
-      ? admitted
-        ? await sendPiVaultTarget(route, admitted.account, admitted.tier)
-        : { kind: 'vault-refused' as const }
-      : await routePiRequest(route, vaultRetry)
+    let admitted: ReturnType<typeof admitPick>
+    let result: PiRouteResult<StreamAttempt>
+    for (;;) {
+      admitted =
+        pick &&
+        admitPick(
+          this.settings(
+            await waitForVaultRoutingRead(
+              () => this.storage(),
+              options?.signal,
+            ),
+          ),
+        )
+      result = pick
+        ? admitted
+          ? await sendPiVaultTarget(route, admitted.account, admitted.tier)
+          : { kind: 'vault-refused' }
+        : await routePiRequest(route, vaultRetry)
+      if (
+        result.kind !== 'vault-refused' ||
+        !placement ||
+        !loginLost ||
+        !sessionId
+      )
+        break
+
+      lost.set(placement.id, loginLost)
+      loginLost = undefined
+      vaultRefused = false
+      try {
+        const signal = options?.signal
+          ? AbortSignal.any([options.signal, execution.superseded])
+          : execution.superseded
+        const settings = this.settings(
+          await waitForVaultRoutingRead(() => this.storage(), signal),
+        )
+        await waitForVaultRoutingRead(assertCatalogTrusted, signal)
+        placement = await this.chooseVaultPlacement(
+          model.id,
+          sessionId,
+          settings,
+          lost,
+          options?.signal,
+          execution.superseded,
+        )
+        if (!placement)
+          throw new Error(
+            vaultModeRefusalText('vault-refused', this.vault.name),
+          )
+        pick = placement
+      } catch (error) {
+        if (options?.signal?.aborted || execution.superseded.aborted)
+          return { kind: 'vault-refused' }
+        throw error
+      }
+    }
     if (result.kind === 'vault-refused' && unreadableDuringRetry)
       return unreadableRefusal
     const unreachableRefusal =
@@ -2518,6 +2595,7 @@ export class PiOpenAIRuntime {
       receipt: QuotaReceipt,
     ) => Promise<AdmissionTier | false | undefined>,
     choice?: { requestId?: string } & VaultRoutingPaid,
+    onLoginLost?: (cause: VaultLoginLost) => void,
   ): Promise<StreamAttempt | undefined> {
     let last: StreamAttempt | undefined
     const response = await this.vault.send(
@@ -2550,6 +2628,7 @@ export class PiOpenAIRuntime {
         site: 'model',
         ...(options?.signal ? { signal: options.signal } : {}),
         onUnreachable,
+        ...(onLoginLost ? { onLoginLost } : {}),
       },
     )
     return response ? last : undefined

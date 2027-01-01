@@ -15,6 +15,7 @@ import type { OpenCodeLimitSource } from '../core/limit-source'
 import {
   type OpenAIAttemptData,
   SELECTION_WAIT_ENDED_MESSAGE,
+  SIGN_IN_REQUIRED_MESSAGE,
 } from '../v2/adapter'
 import { SessionAccounts } from '../v2/session-accounts'
 import { installPoolHooks } from '../v2/setup'
@@ -2678,12 +2679,14 @@ async function billingFixture(
   accountChoice?: () => string,
 ) {
   const reports: Record<string, unknown>[] = []
+  const served: Record<string, unknown>[] = []
   if (accessor)
     Reflect.set(globalThis, key, () => ({
       accountFor,
       account_choice: accountChoice,
       report: (payload: Record<string, unknown>) => {
         if (payload.kind === 'billing') reports.push(payload)
+        if (payload.outcome === 'served') served.push(payload)
         return new Promise(() => {})
       },
     }))
@@ -2694,13 +2697,14 @@ async function billingFixture(
   const send = async (
     response: Response,
     kind: 'primary' | 'title' = 'primary',
+    wireModel = 'gpt-6',
   ) => {
     const request = await host.fire('http.request', {
       ...scope('fleet-session', kind),
       request: new Request('https://codex.test/responses', {
         method: 'POST',
         headers: { authorization: `Bearer ${placeholderSecret('openai')}` },
-        body: JSON.stringify({ model: 'gpt-6', input: [] }),
+        body: JSON.stringify({ model: wireModel, input: [] }),
       }),
     })
     const received = await host.fire('http.response', {
@@ -2710,8 +2714,214 @@ async function billingFixture(
     })
     return received.response
   }
-  return { ...env, host, installation, reports, send }
+  return { ...env, host, installation, reports, served, send }
 }
+
+test.each(['first pick', 'kept account'] as const)(
+  're-asks for a lost login on OpenCode 2: %s',
+  async (when) => {
+    const asks: unknown[] = []
+    const env = await billingFixture(
+      true,
+      true,
+      'sticky-balanced',
+      async (ask) => {
+        asks.push(ask)
+        return { account_id: asks.length === 1 ? 'account-a' : 'account-b' }
+      },
+      () => 'main-choice',
+    )
+    const send = async () =>
+      (
+        await env.send(
+          new Response(billingSse(billingTerminal())),
+          'primary',
+          'gpt-5.5',
+        )
+      ).text()
+    try {
+      if (when === 'kept account') {
+        await send()
+        expect(asks).toHaveLength(1)
+        expect(env.openai.activeAccount(env.request.sessionID)).toBe('vault:a')
+      }
+      env.lost.set('vault:a', 'sign-in')
+      await send()
+      expect(asks).toHaveLength(2)
+      expect(asks[1]).toMatchObject({
+        modelId: (asks[0] as { modelId: string }).modelId,
+        step: 'main',
+        candidates: {
+          accounts: [
+            { account_id: 'account-b', credential_id: 'credential-b' },
+          ],
+        },
+      })
+      expect(asks[1]).not.toHaveProperty('warm_credential')
+      expect(placementId(asks[1])).toBeString()
+      expect(placementId(asks[1])).not.toBe(placementId(asks[0]))
+      expect(env.authorized).toEqual(
+        when === 'kept account'
+          ? ['vault:a', 'vault:a', 'vault:b']
+          : ['vault:a', 'vault:b'],
+      )
+      expect(env.pins.get(env.request.sessionID)).toBe('vault:b')
+      expect(env.openai.activeAccount(env.request.sessionID)).toBe('vault:b')
+      expect(env.reports.at(-1)).toMatchObject({
+        kind: 'billing',
+        credential_id: 'credential-b',
+      })
+      expect(env.served.at(-1)).toMatchObject({
+        credential_id: 'credential-b',
+        request_id: placementId(asks[1]),
+      })
+      await send()
+      expect(asks).toHaveLength(2)
+      expect(env.authorized.at(-1)).toBe('vault:b')
+      expect(env.served.at(-1)).toMatchObject({
+        request_id: placementId(asks[1]),
+      })
+    } finally {
+      await env.installation.dispose()
+      env.openai.dispose()
+    }
+  },
+)
+
+test('a title that loses the kept login on OpenCode 2 leaves the next step to routing', async () => {
+  const env = await placementRequest([
+    { account_id: 'account-a' },
+    { account_id: 'account-b' },
+    { account_id: 'account-b' },
+  ])
+  try {
+    expect(await env.send()).toBe('Bearer vault:a-token')
+    env.lost.set('vault:a', 'sign-in')
+    expect(await env.send('title')).toBe('Bearer vault:b-token')
+    // A title never decides the session's account.
+    expect(env.openai.activeAccount(env.request.sessionID)).toBeUndefined()
+    expect(await env.send()).toBe('Bearer vault:b-token')
+    expect(accountAsks(env)).toHaveLength(3)
+    expect(env.openai.activeAccount(env.request.sessionID)).toBe('vault:b')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test.each([
+  ['third serves', undefined],
+  ['all lost, one needs sign-in', SIGN_IN_REQUIRED_MESSAGE],
+  ['all lost, none needs sign-in', VAULT_MODE_REFUSALS['vault-refused']],
+] as const)('OpenCode 2 lost logins: %s', async (_name, message) => {
+  const env = await placementRequest(
+    ['a', 'b', 'c'].map((id) => ({ account_id: `account-${id}` })),
+  )
+  env.routes.push({
+    ...env.routes[0]!,
+    id: 'vault:c',
+    identity: 'account-c',
+    credentialId: 'credential-c',
+  })
+  env.lost.set(
+    'vault:a',
+    message === SIGN_IN_REQUIRED_MESSAGE ? 'sign-in' : 'unavailable',
+  )
+  env.lost.set('vault:b', 'unavailable')
+  if (message) env.lost.set('vault:c', 'unavailable')
+  try {
+    if (message) await expect(env.send()).rejects.toThrow(message)
+    else expect(await env.send()).toBe('Bearer vault:c-token')
+    expect(env.authorized).toEqual(['vault:a', 'vault:b', 'vault:c'])
+    const asks = accountAsks(env)
+    expect(asks).toHaveLength(3)
+    for (const [index, ask] of asks.entries()) {
+      expect(ask).toMatchObject({
+        candidates: {
+          accounts: ['a', 'b', 'c'].slice(index).map((id) => ({
+            account_id: `account-${id}`,
+            credential_id: `credential-${id}`,
+          })),
+        },
+      })
+    }
+    if (message) expect(env.pins.get(env.request.sessionID)).toBeUndefined()
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('OpenCode 2 cancels a capacity wait after losing the routing pick', async () => {
+  const env = await placementRequest([
+    { account_id: 'account-a' },
+    shortPlacementRefusal,
+    { account_id: 'account-b' },
+  ])
+  env.lost.set('vault:a', 'sign-in')
+  try {
+    const sent = env.send()
+    const wait = await env.waitBeforeSend(sent)
+    expect(wait.delay).toBe(3000)
+    env.controller.abort()
+    expect(await sent.catch((error: unknown) => error)).toHaveProperty(
+      'name',
+      'AbortError',
+    )
+    expect(accountAsks(env)).toHaveLength(2)
+    expect(env.authorized).toEqual(['vault:a'])
+    expect(env.providerFetch).not.toHaveBeenCalled()
+    expect(env.pins.placementSnapshot().size).toBe(0)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test.each([
+  'transient',
+  'unreachable',
+  'pinned',
+  'without routing',
+  'second ask unanswered',
+] as const)(
+  'OpenCode 2 keeps the original routing refusal policy: %s',
+  async (control) => {
+    const accountFor = mock(async () =>
+      accountFor.mock.calls.length === 1
+        ? { account_id: 'account-a' }
+        : undefined,
+    )
+    if (control !== 'without routing')
+      Reflect.set(globalThis, key, () => ({ accountFor }))
+    const env = fixture()
+    if (control === 'unreachable') env.unreachable.add('vault:a')
+    else if (control === 'transient') env.refused.add('vault:a')
+    else env.lost.set('vault:a', 'sign-in')
+    try {
+      const choice = env.openai.adapter.chooseAccount({
+        ...env.request,
+        ...(control === 'pinned' ? { pinnedAccountId: 'vault:a' } : {}),
+      })
+      if (control === 'without routing') expect(await choice).toBe('vault:b')
+      else
+        await expect(choice).rejects.toThrow(
+          VAULT_MODE_REFUSALS[
+            control === 'unreachable' ? 'vault-unreachable' : 'vault-refused'
+          ],
+        )
+      expect(env.authorized).toEqual(
+        control === 'without routing' ? ['vault:a', 'vault:b'] : ['vault:a'],
+      )
+      expect(accountFor).toHaveBeenCalledTimes(
+        control === 'without routing'
+          ? 0
+          : control === 'second ask unanswered'
+            ? 2
+            : 1,
+      )
+    } finally {
+      env.openai.dispose()
+    }
+  },
+)
 
 const fullBillingFrame = {
   type: 'response.create',

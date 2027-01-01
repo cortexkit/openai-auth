@@ -139,6 +139,7 @@ import {
   type VaultBillingChain,
   VaultBillingChainHistory,
   type VaultBillingWarming,
+  type VaultLoginLost,
   type VaultRoute,
   type VaultRoutingFeedback,
   type VaultRoutingPaid,
@@ -149,6 +150,7 @@ import {
   vaultRoutingPlacementRetryMs,
   vaultRoutingStreamFailed,
   vaultRoutingStreamMayFail,
+  waitForVaultRoutingRead,
 } from '@cortexkit/openai-auth-core/internal'
 import { getResolvedSettingsView } from '../config'
 import { retryAfterMs } from '../core/http-retry-after'
@@ -1623,32 +1625,33 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     let placementKey: string | undefined
     let askedPlacement = false
     let placementBlocked = false
-    if (
-      routingEnabled &&
-      input.phase === 'request' &&
-      !input.wake &&
-      !input.rerouteFrom &&
-      !input.excluded?.length
-    ) {
-      const current =
+    const lostLogins = new Set<string>()
+    let lostSignIn = false
+    const placeWithRouting = async () => {
+      const active =
         sessionAccounts.activeAccount(input.sessionID) ??
         pins.get(input.sessionID)
+      const current = active && !lostLogins.has(active) ? active : undefined
       const newTurn = primary && unplacedTurns.delete(input.sessionID)
-      const place = newTurn || current === undefined
+      const replacing = lostLogins.size > 0
+      const place = replacing || newTurn || current === undefined
       const wait = routingCapacityWait(input)
       try {
         for (let retried = false; ; retried = true) {
-          placementKey =
-            primary && input.pinnedAccountId === undefined
-              ? accountChoice(input.sessionID)
-              : undefined
+          if (!replacing)
+            placementKey =
+              primary && input.pinnedAccountId === undefined
+                ? accountChoice(input.sessionID)
+                : undefined
           const recheck =
             placementKey !== undefined &&
             (placementKey !== turn?.placement?.key ||
               input.modelID !== turn.placement.modelId ||
               previousChoice?.paidCredits)
           const routes = (vault?.routes() ?? [])
-            .filter((route) => route.kind === 'oauth')
+            .filter(
+              (route) => route.kind === 'oauth' && !lostLogins.has(route.id),
+            )
             .map((route) => ({ ...route, quota: route.quota }))
           const floors = vaultRoutingFloors(routes, storage, at)
           const eligible = routes.filter(
@@ -1659,6 +1662,11 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             if (
               !eligible.some((route) => route.identity && route.credentialId)
             ) {
+              if (replacing) {
+                if (lostSignIn)
+                  throw routingRefusal(input, SIGN_IN_REQUIRED_MESSAGE)
+                throw vaultRefusal()
+              }
               placementBlocked = true
               break
             }
@@ -1705,12 +1713,13 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             if (wait.waited) {
               // A placement keeps offering the accounts it first asked with.
               // Refuse a stale pick without replacing it.
-              storage = await readStorage()
+              storage = await waitForVaultRoutingRead(readStorage, wait.signal)
               wait.signal?.throwIfAborted()
               at = now()
               selection = currentTargets(storage, at, vaultMode)
               if (
                 wait.selectionWaited &&
+                !replacing &&
                 !picked &&
                 !vault
                   ?.routes()
@@ -1763,13 +1772,13 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 end?.(wait.stopped())
                 throw error
               }
-              await assertCatalogTrusted()
-              storage = await readStorage()
+              await waitForVaultRoutingRead(assertCatalogTrusted, signal)
+              storage = await waitForVaultRoutingRead(readStorage, signal)
               signal.throwIfAborted()
               at = now()
               selection = currentTargets(storage, at, vaultMode)
               continue
-            }
+            } else if (replacing) throw vaultRefusal()
           }
           if (account !== undefined) {
             routedTarget = eligible.find((route) => route.id === account)
@@ -1781,6 +1790,14 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         wait.end()
       }
     }
+    if (
+      routingEnabled &&
+      input.phase === 'request' &&
+      !input.wake &&
+      !input.rerouteFrom &&
+      !input.excluded?.length
+    )
+      await placeWithRouting()
     const firstReading =
       routedTarget || placementBlocked
         ? undefined
@@ -2373,7 +2390,7 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
     const excluded = new Set<string>(
       input.rerouteFrom ? [input.rerouteFrom.accountId] : [],
     )
-    const mode: RoutingMode = storage?.routing?.mode ?? 'main-first'
+    let mode: RoutingMode = storage?.routing?.mode ?? 'main-first'
     const activeAccount = sessionAccounts.activeAccount(input.sessionID)
     // Accounts that have nothing to send this request with: a pool row
     // without a usable token (its refresh failed, or it was signed out), or a
@@ -2521,13 +2538,24 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         } else {
           if (!vault) break
           let unreachable = false
+          let loginLost: VaultLoginLost | undefined
+          const canReplace =
+            routedTarget !== undefined &&
+            input.phase === 'request' &&
+            input.pinnedAccountId === undefined &&
+            !lostLogins.has(accountId)
           // Routing's answer can take long. Refuse before the vault read.
-          await assertCatalogTrusted()
+          await waitForVaultRoutingRead(assertCatalogTrusted, input.signal)
           const receipt = await vault.authorize(accountId, {
             signal: input.signal,
             onUnreachable: () => {
               unreachable = true
             },
+            ...(canReplace && {
+              onLoginLost: (cause: VaultLoginLost) => {
+                loginLost = cause
+              },
+            }),
           })
           input.signal?.throwIfAborted()
           if (receipt) {
@@ -2551,6 +2579,36 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
             break
           }
           if (routedTarget) {
+            if (loginLost) {
+              lostLogins.add(accountId)
+              lostSignIn ||= loginLost === 'sign-in'
+              releaseReservation()
+              reservation = undefined
+              if (pins.get(input.sessionID) === accountId)
+                pins.forget(input.sessionID)
+              if (sessionAccounts.activeAccount(input.sessionID) === accountId)
+                sessionAccounts.forget(input.sessionID)
+              const key = receiptKey({ ...input, accountId })
+              dropRequestHandoff(key)
+              keptChoices.get(key)?.drop()
+              keptChoices.delete(key)
+              receipts.delete(key)
+              if (turn?.choice?.routeId === accountId) turn.choice = undefined
+              routedTarget = undefined
+              question = undefined
+
+              storage = await waitForVaultRoutingRead(readStorage, input.signal)
+              at = now()
+              selection = currentTargets(storage, at, vaultMode)
+              await waitForVaultRoutingRead(assertCatalogTrusted, input.signal)
+              await placeWithRouting()
+              targets = selection.targets
+              quotaMinimumBlocked = selection.quotaMinimumBlocked
+              byId = new Map(targets.map((target) => [target.id, target]))
+              routing = routingInput(targets, storage, at)
+              mode = storage?.routing?.mode ?? 'main-first'
+              continue
+            }
             const refusal = vaultRefusal(
               unreachable ? 'vault-unreachable' : 'vault-refused',
             )
@@ -2631,7 +2689,9 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
         const nextPin = plannedPin
         const commit = () => {
           if (heldReservation) pins.finish(heldReservation, nextPin)
-          // Only primary requests update the active account; auxiliary choices are per request.
+          // Only primary requests update the active account; auxiliary choices are
+          // per request. One that lost the turn's login has cleared it, so the
+          // next primary step asks routing itself.
           if (primary) {
             if (turn) {
               turn.choice = routingChoice

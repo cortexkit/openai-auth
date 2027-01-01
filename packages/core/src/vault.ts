@@ -24,7 +24,10 @@
 import { statSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { resolveClaustrumConnectionPath } from '@cortexkit/claustrum-client'
+import {
+  ClaustrumCredentialError,
+  resolveClaustrumConnectionPath,
+} from '@cortexkit/claustrum-client'
 import {
   assertHostSlotMatchesMode,
   ClaustrumConsumer,
@@ -313,9 +316,37 @@ export interface OpenAiVaultOptions {
   afterDisconnect?: () => Promise<void>
 }
 
+export type VaultLoginLost = 'sign-in' | 'unavailable'
+
 type VaultAuthorizeOptions = ClaustrumScopedAuthorizeOptions & {
   signal?: AbortSignal
   onUnreachable?: () => void
+  onLoginLost?: (cause: VaultLoginLost) => void
+}
+
+/** Cancel this request's wait without interrupting reads shared with others. */
+export async function waitForVaultRoutingRead<T>(
+  read: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return read()
+  signal.throwIfAborted()
+  const { promise, reject } = Promise.withResolvers<never>()
+  const abort = () => reject(signal.reason)
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    const result = await Promise.race([
+      Promise.resolve().then(() => {
+        signal.throwIfAborted()
+        return read()
+      }),
+      promise,
+    ])
+    signal.throwIfAborted()
+    return result
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
 }
 
 type VaultInsulaQuota = NonNullable<
@@ -349,6 +380,7 @@ export class OpenAiVault {
    * it: this class, the consumer's poll, its vault watch or a send.
    */
   #discovery: Promise<VaultRosterFile | undefined> | undefined
+  #refusalRefresh: Promise<VaultRosterFile | undefined> | undefined
   #polling = false
   #closed = false
   /** Settles once this instance's first roster discovery has, either way. */
@@ -670,6 +702,28 @@ export class OpenAiVault {
     }
   }
 
+  #reportLoginLost(
+    error: unknown,
+    onLoginLost: (cause: VaultLoginLost) => void,
+    signal?: AbortSignal,
+  ): void {
+    if (!(error instanceof ClaustrumCredentialError) || signal?.aborted) return
+    if (error.class === 'auth_required') {
+      onLoginLost('sign-in')
+      return
+    }
+    if (error.class !== 'permanent') return
+    if (error.code === 'corrupt' || error.code === 'federation_setup_invalid')
+      onLoginLost('unavailable')
+    else if (error.code === 'not_found' && !this.#refusalRefresh) {
+      // The vault also says not_found when the enrollment was revoked. Refresh
+      // for later requests without moving or holding the one that was refused.
+      this.#refusalRefresh = this.refresh().finally(() => {
+        this.#refusalRefresh = undefined
+      })
+    }
+  }
+
   snapshot(): VaultRosterFile | undefined {
     return this.#consumer.snapshot()
   }
@@ -750,7 +804,7 @@ export class OpenAiVault {
    * refused before anything was sent (not enrolled, declined, cold,
    * unreachable): the caller treats the account like a row with no token.
    * `onUnreachable` lets request routing distinguish a transport failure from
-   * an answered refusal, without exposing vault details to the host.
+   * an answered refusal; `onLoginLost` identifies a login that needs attention.
    * An error from `dispatch` itself (a transport failure, an abort) is
    * rethrown.
    */
@@ -760,7 +814,11 @@ export class OpenAiVault {
       token: string,
       attempt: ClaustrumScopedAttempt,
     ) => Promise<Response>,
-    { onUnreachable, ...options }: VaultAuthorizeOptions & { site: string },
+    {
+      onUnreachable,
+      onLoginLost,
+      ...options
+    }: VaultAuthorizeOptions & { site: string },
   ): Promise<Response | undefined> {
     let dispatched = false
     try {
@@ -776,6 +834,7 @@ export class OpenAiVault {
       if (dispatched) throw error
       this.#fail('vault refused to serve an account', error)
       if (error instanceof ClaustrumUnreachableError) onUnreachable?.()
+      if (onLoginLost) this.#reportLoginLost(error, onLoginLost, options.signal)
       return undefined
     }
   }
@@ -787,18 +846,25 @@ export class OpenAiVault {
    * against (`reportFailure`). Undefined when the vault refused (not
    * enrolled, declined, cold, unreachable): the caller treats the account
    * like a row with no token. `onUnreachable` distinguishes a transport
-   * failure from an answered refusal. Authorize again for every send so the
-   * consumer decides whether a kept receipt can be used.
+   * failure from an answered refusal; `onLoginLost` identifies a login that
+   * needs attention. Authorize again for every send so the consumer decides
+   * whether a kept receipt can be used.
    */
   async authorize(
     routeId: string,
-    { signal, onUnreachable, ...options }: VaultAuthorizeOptions = {},
+    {
+      signal,
+      onUnreachable,
+      onLoginLost,
+      ...options
+    }: VaultAuthorizeOptions = {},
   ): Promise<ClaustrumScopedAttempt | undefined> {
     try {
       return await this.#consumer.authorize(routeId, signal, options)
     } catch (error) {
       this.#fail('vault refused to serve an account', error)
       if (error instanceof ClaustrumUnreachableError) onUnreachable?.()
+      if (onLoginLost) this.#reportLoginLost(error, onLoginLost, signal)
       return undefined
     }
   }

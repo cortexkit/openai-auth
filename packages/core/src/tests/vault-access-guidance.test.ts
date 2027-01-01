@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, mock, test } from 'bun:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,6 +12,7 @@ import {
   OpenAiVault,
   VAULT_FAMILY,
   VAULT_MODE_REFUSALS,
+  type VaultLoginLost,
   vaultApprovalInstructions,
   vaultConnectOutcome,
   vaultModeNoRouteCause,
@@ -320,7 +321,7 @@ describe('vault-mode refusal for an empty account list', () => {
   })
 })
 
-describe('a real vault connection reports its grants', () => {
+describe('a real vault connection', () => {
   const cleanups: Array<() => Promise<void>> = []
   afterEach(async () => {
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
@@ -382,4 +383,31 @@ describe('a real vault connection reports its grants', () => {
     expect(vault.snapshot()?.rows).toHaveLength(1)
     expect(vault.grantReach()?.grants).toBe(1)
   })
+
+  test.each([
+    ['auth_required', 'needs_reauth', 'sign-in'],
+    ['permanent', 'corrupt', 'unavailable'],
+    ['permanent', 'federation_setup_invalid', 'unavailable'],
+    ['permanent', 'unknown_code', undefined],
+    ['transient', 'corrupt', undefined],
+  ] as const)(
+    'reports login loss for %s/%s only when it needs attention',
+    async (refusalClass, refuse, cause) => {
+      const { vault, daemon } = await connected([READ_GRANT], {
+        a: { ...vaultLogin('account-a'), refuse, refusalClass },
+      })
+      const route = vault.routes()[0]!
+      const lists = daemon.lists
+      const onLoginLost = mock((_cause: VaultLoginLost) => {})
+      const dispatch = mock(async () => new Response('ok'))
+      expect(await vault.authorize(route.id, { onLoginLost })).toBeUndefined()
+      expect(
+        await vault.send(route.id, dispatch, { site: 'model', onLoginLost }),
+      ).toBeUndefined()
+      expect(dispatch).not.toHaveBeenCalled()
+      expect(daemon.gets.map((get) => get.credential_id)).toEqual(['a', 'a'])
+      expect(onLoginLost.mock.calls).toEqual(cause ? [[cause], [cause]] : [])
+      expect(daemon.lists).toBe(lists)
+    },
+  )
 })

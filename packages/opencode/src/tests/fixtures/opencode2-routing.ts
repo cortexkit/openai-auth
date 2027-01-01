@@ -6,7 +6,10 @@ import {
 } from '@cortexkit/common-auth/opencode2'
 import type { QuotaMap } from '@cortexkit/common-auth/quota'
 import type { PoolRow } from '@cortexkit/common-auth/store'
-import type { AccountStorage } from '@cortexkit/openai-auth-core/internal'
+import type {
+  AccountStorage,
+  VaultLoginLost,
+} from '@cortexkit/openai-auth-core/internal'
 import {
   createOpenAIAdapter,
   type OpenAIAdapterDeps,
@@ -137,6 +140,8 @@ export function fixture(
   }))
   const readRoutes = mock(() => routes)
   const refused = new Set<string>()
+  const lost = new Map<string, VaultLoginLost>()
+  const unreachable = new Set<string>()
   const authorized: string[] = []
   // The token returned when a route is authorized, by route id; `<id>-token` by default.
   const accessTokens = new Map<string, string>()
@@ -164,8 +169,17 @@ export function fixture(
       enrolled: () => vaultMode,
       authority: async () => (vaultMode ? 'vault' : 'local'),
       snapshot: () => undefined,
-      authorize: async (id) => {
+      authorize: async (id, options) => {
         authorized.push(id)
+        const cause = lost.get(id)
+        if (cause) {
+          options?.onLoginLost?.(cause)
+          return undefined
+        }
+        if (unreachable.has(id)) {
+          options?.onUnreachable?.()
+          return undefined
+        }
         if (refused.has(id)) return undefined
         const route = routes.find((route) => route.id === id)
         if (!route) throw new Error(`Unknown fixture route ${id}`)
@@ -202,6 +216,8 @@ export function fixture(
     routes,
     readRoutes,
     refused,
+    lost,
+    unreachable,
     authorized,
     accessTokens,
     request,
