@@ -2572,7 +2572,9 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
                 ? previousChoice
                 : undefined
             receipts.set(receiptKey({ ...input, accountId }), {
-              receipt,
+              // A retry is sent only after the host's delay. The login or the
+              // enrollment can be replaced by then, so that send asks again.
+              ...(input.phase === 'request' && { receipt }),
               freeQuota: admissionTiers?.get(accountId) === 'free',
               routingChoice,
             })
@@ -2933,14 +2935,20 @@ export function createOpenAIAdapter(deps: OpenAIAdapterDeps): OpenAIAdapter {
               : undefined,
           )
         }
+        // Routing chose one login. Another one that took its place since then
+        // wasn't chosen and must not serve this request.
+        if (
+          choice?.routingChoice &&
+          (choice.routingChoice.credentialId !== receipt.credentialId ||
+            choice.routingChoice.accountIdentity !== receipt.accountIdentity)
+        )
+          throw refuse(vaultModeRefusalText('vault-refused', vault.name))
         const data: OpenAIAttemptData = {
           kind: 'vault',
           routeId: accountId,
           receipt,
           ...(choice?.freeQuota ? { freeQuota: true } : {}),
-          ...(choice?.routingChoice &&
-          choice.routingChoice.credentialId === receipt.credentialId &&
-          choice.routingChoice.accountIdentity === receipt.accountIdentity
+          ...(choice?.routingChoice
             ? { routingChoice: choice.routingChoice }
             : {}),
         }

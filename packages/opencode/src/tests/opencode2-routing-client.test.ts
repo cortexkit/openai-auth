@@ -2788,6 +2788,53 @@ test.each(['first pick', 'kept account'] as const)(
   },
 )
 
+test.each(['token', 'login'] as const)(
+  "a retry sent after the vault replaced the %s of its account doesn't use the old one",
+  async (replaced) => {
+    const env = await placementRequest([
+      { account_id: 'account-a' },
+      { account_id: 'account-b' },
+    ])
+    const draft = { ...scope(env.request.sessionID) }
+    const headers = { authorization: `Bearer ${placeholderSecret('openai')}` }
+    const limit = {
+      error: {
+        type: 'usage_limit_reached',
+        limit_window_minutes: 300,
+        resets_in_seconds: 600,
+      },
+    }
+    try {
+      await env.host.fire('model.request', { ...draft, headers })
+      const { request } = await env.host.fire('http.request', {
+        ...draft,
+        request: new Request('https://codex.test/v1/responses', { headers }),
+      })
+      expect(request.headers.get('authorization')).toBe('Bearer vault:a-token')
+      await env.host.fire('http.response', {
+        ...draft,
+        request,
+        response: Response.json(limit, { status: 429 }),
+      })
+      const { decision } = await env.host.fire('retry', {
+        ...draft,
+        attempt: 2,
+        decision: { retry: true, delay: 2000 },
+        error: { type: 'api', message: JSON.stringify(limit), status: 429 },
+      })
+      expect(decision.retry).toBe(true)
+      env.accessTokens.set('vault:b', 'replaced-token')
+      if (replaced === 'login') {
+        const route = env.routes.find(({ id }) => id === 'vault:b')!
+        route.credentialId = 'credential-new'
+        await expect(env.send()).rejects.toThrow()
+      } else expect(await env.send()).toBe('Bearer replaced-token')
+    } finally {
+      await env.dispose()
+    }
+  },
+)
+
 test('a title that loses the kept login on OpenCode 2 leaves the next step to routing', async () => {
   const env = await placementRequest([
     { account_id: 'account-a' },

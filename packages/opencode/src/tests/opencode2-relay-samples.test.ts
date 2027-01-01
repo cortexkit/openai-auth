@@ -244,7 +244,8 @@ test.each([
         expect(result.decision.delay).toBe(0)
         expect(await env.send()).toBe('Bearer vault:b-token')
         expect(env.providerFetch).toHaveBeenCalledTimes(2)
-        expect(env.authorized).toEqual(['vault:a', 'vault:b'])
+        // The pick is checked when it's chosen, and read again for the send.
+        expect(env.authorized).toEqual(['vault:a', 'vault:b', 'vault:b'])
       } else {
         // A continue refusal can only veto the host's retry; the message goes
         // to the log.
