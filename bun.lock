@@ -29,7 +29,7 @@
     },
     "packages/opencode": {
       "name": "@cortexkit/opencode-openai-auth",
-      "version": "1.36.3",
+      "version": "1.36.4",
       "bin": {
         "opencode-openai-auth": "./dist/bin.js",
       },
@@ -60,7 +60,7 @@
     },
     "packages/pi": {
       "name": "@cortexkit/pi-openai-auth",
-      "version": "1.36.3",
+      "version": "1.36.4",
       "dependencies": {
         "@cortexkit/claustrum-client": "^0.29.1",
         "@cortexkit/private-files": "^0.2.2",
