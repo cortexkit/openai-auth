@@ -318,6 +318,13 @@ export interface OpenAiVaultOptions {
 
 export type VaultLoginLost = 'sign-in' | 'unavailable'
 
+/** The vault's refusals while the computer that holds a login is away. */
+const LOGIN_HOME_AWAY: ReadonlySet<string> = new Set([
+  'home_unreachable',
+  'home_unavailable',
+  'credential_moving',
+])
+
 type VaultAuthorizeOptions = ClaustrumScopedAuthorizeOptions & {
   signal?: AbortSignal
   onUnreachable?: () => void
@@ -710,6 +717,12 @@ export class OpenAiVault {
     if (!(error instanceof ClaustrumCredentialError) || signal?.aborted) return
     if (error.class === 'auth_required') {
       onLoginLost('sign-in')
+      return
+    }
+    // Another computer's vault holds this login and can be off for hours. The
+    // library has already tried the last token and waited, so another login goes on.
+    if (error.class === 'transient' && LOGIN_HOME_AWAY.has(error.code)) {
+      onLoginLost('unavailable')
       return
     }
     if (error.class !== 'permanent') return

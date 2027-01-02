@@ -389,9 +389,14 @@ describe('a real vault connection', () => {
     ['permanent', 'corrupt', 'unavailable'],
     ['permanent', 'federation_setup_invalid', 'unavailable'],
     ['permanent', 'unknown_code', undefined],
+    ['permanent', 'home_unreachable', undefined],
+    ['transient', 'home_unreachable', 'unavailable'],
+    ['transient', 'home_unavailable', 'unavailable'],
+    ['transient', 'credential_moving', 'unavailable'],
+    ['transient', 'refresh_failed', undefined],
     ['transient', 'corrupt', undefined],
   ] as const)(
-    'reports login loss for %s/%s only when it needs attention',
+    'reports login loss for %s/%s only when this login cannot serve',
     async (refusalClass, refuse, cause) => {
       const { vault, daemon } = await connected([READ_GRANT], {
         a: { ...vaultLogin('account-a'), refuse, refusalClass },
@@ -400,12 +405,16 @@ describe('a real vault connection', () => {
       const lists = daemon.lists
       const onLoginLost = mock((_cause: VaultLoginLost) => {})
       const dispatch = mock(async () => new Response('ok'))
-      expect(await vault.authorize(route.id, { onLoginLost })).toBeUndefined()
+      // Without the library's wait for passing refusals.
+      const options = { onLoginLost, refreshRetry: false }
+      expect(await vault.authorize(route.id, options)).toBeUndefined()
       expect(
-        await vault.send(route.id, dispatch, { site: 'model', onLoginLost }),
+        await vault.send(route.id, dispatch, { site: 'model', ...options }),
       ).toBeUndefined()
       expect(dispatch).not.toHaveBeenCalled()
-      expect(daemon.gets.map((get) => get.credential_id)).toEqual(['a', 'a'])
+      // The library asks a second time for a login that is moving, without
+      // demanding a token that stays valid for five minutes.
+      expect(daemon.gets).toHaveLength(refuse === 'credential_moving' ? 4 : 2)
       expect(onLoginLost.mock.calls).toEqual(cause ? [[cause], [cause]] : [])
       expect(daemon.lists).toBe(lists)
     },
