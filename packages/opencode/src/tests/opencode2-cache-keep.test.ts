@@ -416,6 +416,43 @@ describe('OpenCode 2 keep-warm caps', () => {
 })
 
 describe('OpenCode 2 keep-warm capture and replay', () => {
+  test('a WebSocket replay source is read once, only when its hinted model is due', async () => {
+    const fake = served()
+    const { lease, clock } = acquire(fake.location)
+    const input = captured('ses')
+    const bodyText = '{"model":"gpt-5.6","input":[],"stream":true}'
+    let reads = 0
+    await lease.capture({
+      ...input,
+      request: {
+        url: input.request.url,
+        headers: input.request.headers,
+        modelHint: 'gpt-5.6',
+        body: {
+          bytes: Buffer.byteLength(bodyText),
+          text: () => {
+            reads++
+            return bodyText
+          },
+        },
+      },
+    })
+    expect(lease.manager.status().targets).toMatchObject([
+      { ttlMs: 30 * MINUTE },
+    ])
+    await advance(lease, clock, 4 * MINUTE)
+    expect(reads).toBe(0)
+    expect(fake.sent).toHaveLength(0)
+    await advance(lease, clock, 25 * MINUTE)
+    expect(reads).toBe(1)
+    expect(fake.sent).toHaveLength(1)
+    expect(fake.sent[0]!.body).toMatchObject({
+      model: 'gpt-5.6',
+      input: [],
+      stream: true,
+    })
+  })
+
   for (const [model, ttl] of [
     ['gpt-5.5', 5 * MINUTE],
     ['gpt-5.6', 30 * MINUTE],
@@ -1068,7 +1105,7 @@ describe('OpenCode 2 keep-warm holders', () => {
     const key = JSON.stringify([paths.configPath, paths.statePath])
     const first = acquire(fake.location, { paths }).lease
     const olderEntry = registry.get(key)!
-    Object.assign(olderEntry, { registryShape: -1 })
+    Object.assign(olderEntry, { registryShape: 3 })
     const successor = acquire(fake.location, { paths }).lease
     expect(successor.manager).not.toBe(first.manager)
     const replacement = registry.get(key)!
@@ -1471,8 +1508,9 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     const input = [{ role: 'user', content: 'hello' }]
     state.advanceFrame('ses_ws', { type: 'response.create', input })
     const bodyText = JSON.stringify({ model: 'gpt-5.5', input, stream: true })
+    const body = { bytes: Buffer.byteLength(bodyText), text: () => bodyText }
     const request = prepareCodexReplayCapture(
-      { sessionID: 'ses_ws', responseID: 'r1', bodyText },
+      { sessionID: 'ses_ws', responseID: 'r1', body },
       'wss://chatgpt.com/backend-api/codex/responses',
       new Headers({
         authorization: 'Bearer private',
@@ -1486,7 +1524,7 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     expect(request.headers.has('authorization')).toBe(false)
     expect(request.headers.has('cookie')).toBe(false)
     expect(request.headers.get('chatgpt-account-id')).toBe('chatgpt-main')
-    expect(request.bodyText).toBe(bodyText)
+    expect('body' in request && request.body).toBe(body)
   })
 
   test('WebSocket replay refuses a URL with credentials', () => {
@@ -1496,7 +1534,11 @@ describe('OpenCode 2 WebSocket keep-warm', () => {
     for (const userinfo of ['user', ':pass']) {
       expect(
         prepareCodexReplayCapture(
-          { sessionID: 'ses_ws', responseID: 'r1', bodyText: '{}' },
+          {
+            sessionID: 'ses_ws',
+            responseID: 'r1',
+            body: { bytes: 2, text: () => '{}' },
+          },
           `wss://${userinfo}@codex.test/backend-api/codex/responses`,
           new Headers(),
           state,
@@ -1954,7 +1996,7 @@ test('GPT-6.2 HTTP and WebSocket subagent captures and warms match the baseline'
         capture: {
           url: meta.url,
           headers: meta.replayHeaders,
-          bodyText: capture.bodyText,
+          bodyText: capture.bodyText ?? capture.body?.text(),
         },
         warm: {
           url: warm.url,
@@ -2062,6 +2104,8 @@ test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', as
       )
       expect(track).toHaveBeenCalledTimes(1)
       const [capture] = track.mock.calls[0]!
+      expect(capture.body).toBeUndefined()
+      const bodyText = capture.bodyText!
       const targets = lease.manager.status().targets
       if (variant === 'oversized') {
         expect(targets).toHaveLength(0)
@@ -2069,10 +2113,8 @@ test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', as
         expect(fake.sent).toHaveLength(0)
         results.push({
           variant,
-          candidateBytes: Buffer.byteLength(capture.bodyText),
-          candidateSha256: createHash('sha256')
-            .update(capture.bodyText)
-            .digest('hex'),
+          candidateBytes: Buffer.byteLength(bodyText),
+          candidateSha256: createHash('sha256').update(bodyText).digest('hex'),
           tracked: targets.length,
           warmed: fake.sent.length,
         })
@@ -2087,7 +2129,7 @@ test('replaced, Lite, and oversized HTTP keep-warm bytes match the baseline', as
         variant,
         ttlMs,
         capture: {
-          bodyText: capture.bodyText,
+          bodyText,
           url: capture.meta?.url,
           headers: capture.meta?.replayHeaders,
         },

@@ -2498,14 +2498,20 @@ export class PiOpenAIRuntime {
             if (cacheSessionId && execution.isCurrent()) {
               const effectiveAccountId = piCodexAccountId(token)
               if (!inputTransformed && cacheCapture && effectiveAccountId) {
-                const { bodyText, replayHeaders, identity, endpoint } =
-                  cacheCapture
+                const {
+                  bodyText,
+                  modelHint,
+                  replayHeaders,
+                  identity,
+                  endpoint,
+                } = cacheCapture
                 runtime.cacheKeep.capture({
                   sessionKey: cacheSessionId,
                   accountId,
                   bodyText,
                   meta: {
                     replayHeaders,
+                    ...(modelHint === undefined ? {} : { modelHint }),
                     ...(identity !== undefined
                       ? { chatgptAccountId: identity }
                       : { effectiveAccountId }),

@@ -179,7 +179,7 @@ test('WebSocket completion captures a 4 MiB request without parsing or reading i
     expect({
       ...wholeRequestCounts(calls),
       requestText: read.mock.calls.length,
-    }).toEqual({ parses: 0, stringifies: 1, requestText: 0 })
+    }).toEqual({ parses: 0, stringifies: 0, requestText: 0 })
   } finally {
     read.mockRestore()
   }

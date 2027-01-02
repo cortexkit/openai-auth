@@ -1414,7 +1414,19 @@ test.each(['sse', 'websocket-cached'] as const)(
           fetch: mockFetch(async () => sseResponse(++turn, events(turn))),
         }),
       }
-      const first = await runtime.stream(model, context, options).result()
+      const first = await (async () => {
+        const track = spyOn(manager, 'track')
+        try {
+          const result = await runtime.stream(model, context, options).result()
+          expect(track.mock.calls[0]?.[0]).toMatchObject({
+            bodyText: expect.any(String),
+            meta: { modelHint: model.id },
+          })
+          return result
+        } finally {
+          track.mockRestore()
+        }
+      })()
       expect(first.responseId).toBe('resp_1')
       expect(manager.status().tracked).toBe(1)
       const secondContext = {

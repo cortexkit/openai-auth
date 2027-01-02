@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
+import { PackedJsonItems } from '@cortexkit/common-auth/cachekeep'
 import { CACHE_KEEP_CAPS } from '../core/cachekeep'
 import {
   acquireFrameMirror,
@@ -122,6 +123,7 @@ describe('OpenCode 2 frame mirror', () => {
     })
     const stringify = JSON.stringify
     const lengths: number[] = []
+    const append = spyOn(PackedJsonItems.prototype, 'append')
     const spy = spyOn(JSON, 'stringify').mockImplementation(((
       ...args: Parameters<typeof JSON.stringify>
     ) => {
@@ -133,13 +135,24 @@ describe('OpenCode 2 frame mirror', () => {
       mirror.send('ses', sent)
       mirror.receive('ses', created)
       for (const frame of output) mirror.receive('ses', frame)
-      mirror.receive('ses', completed)
+      mirror.receive('ses', completed, () => {})
+      expect(append.mock.calls).toEqual([
+        [
+          [
+            stringify(user('next')),
+            ...Array.from({ length: 50 }, (_, i) =>
+              stringify(text(`item-${i}`)),
+            ),
+          ],
+        ],
+      ])
       expect(lengths.length).toBeGreaterThanOrEqual(50)
       expect(Math.max(...lengths)).toBeLessThan(1024)
       expect(lengths.reduce((sum, value) => sum + value, 0)).toBeLessThan(
         10_000,
       )
     } finally {
+      append.mockRestore()
       spy.mockRestore()
     }
     mirror.send('ses', delta('r2', []))
@@ -220,7 +233,7 @@ describe('OpenCode 2 frame mirror', () => {
       'r4',
       'r5',
     ])
-    expect(JSON.parse(tracked.at(-1)!.bodyText)).toEqual(replay(mirror))
+    expect(JSON.parse(tracked.at(-1)!.body.text())).toEqual(replay(mirror))
     expect(replay(mirror)).not.toHaveProperty('type')
     expect(replay(mirror)).not.toHaveProperty('previous_response_id')
     expect(mirror.status().sessions).toEqual([
@@ -231,6 +244,62 @@ describe('OpenCode 2 frame mirror', () => {
       }),
     ])
   })
+
+  test.each([
+    { stream: false, instructions: 'early' },
+    { instructions: 'mid', stream: null, store: true },
+    { instructions: 'missing' },
+  ])(
+    'packed captures match the old JSON bytes across deltas and reconnects (%j)',
+    (settings) => {
+      const mirror = new FrameMirror(true)
+      const captures: FrameMirrorCapture[] = []
+      const expected: string[] = []
+      const fields = {
+        model: 'gpt-5.6',
+        ...settings,
+        tools: [{ type: 'function', name: 'read', description: undefined }],
+      }
+      const wireFields = JSON.parse(JSON.stringify(fields))
+      let history: unknown[] = []
+      for (let step = 0; step < 5; step++) {
+        const reconnect = step === 0 || step === 3
+        const input = [
+          user(`quote " 雪🙂 \\ud800 \ud800 ${step}`),
+          {
+            type: 'function_call_output',
+            call_id: 'call',
+            output: 'tool\nresult',
+          },
+        ]
+        const body = {
+          type: 'response.create',
+          ...fields,
+          ...(reconnect ? {} : { previous_response_id: `r${step - 1}` }),
+          input: reconnect ? [...history, ...input] : input,
+        }
+        const frame = JSON.stringify(body)
+        mirror.send('ses', frame, undefined, { text: frame, body })
+        const output = [
+          { type: 'reasoning', id: `rs${step}`, encrypted_content: 'opaque雪' },
+          text(step === 1 ? '🙂'.repeat(20_000) : 'escaped\r\n\udc00'),
+        ]
+        complete(mirror, 'ses', `r${step}`, output, (capture) =>
+          captures.push(capture),
+        )
+        history = [...history, ...input, ...output]
+        expected.push(
+          JSON.stringify({ ...wireFields, input: history, stream: true }),
+        )
+      }
+      expect(captures).toHaveLength(expected.length)
+      for (const [i, capture] of captures.entries()) {
+        expect(capture.modelHint).toBe('gpt-5.6')
+        expect(capture.body.text()).toBe(expected[i]!)
+        expect(capture.body.bytes).toBe(Buffer.byteLength(expected[i]!))
+      }
+    },
+  )
 
   test('tracks exactly once per completed response and ignores unrelated or duplicate events', () => {
     const mirror = new FrameMirror(true)
@@ -346,6 +415,65 @@ describe('OpenCode 2 frame mirror', () => {
     complete(mirror, 'ses', 'r2')
     expect(replay(mirror)?.input).toEqual([...userInput, ...suffix])
   })
+
+  test('unpacks fields only when their prefix hash differs, preserving the original field order', () => {
+    const mirror = new FrameMirror(true)
+    const fields = {
+      tools: [{ type: 'function', name: 'read' }],
+      instructions: 'stay',
+    }
+    mirror.send('ses', full([user('first')], fields))
+    complete(mirror, 'ses', 'r0')
+    const join = spyOn(PackedJsonItems.prototype, 'join')
+    try {
+      mirror.send('ses', delta('r0', [user('second')], fields))
+      complete(mirror, 'ses', 'r1')
+      expect(join).not.toHaveBeenCalled()
+      mirror.send(
+        'ses',
+        delta('r1', [user('third')], {
+          instructions: fields.instructions,
+          tools: [{ name: 'read', type: 'function' }],
+        }),
+      )
+      complete(mirror, 'ses', 'r2')
+      expect(join).toHaveBeenCalledTimes(1)
+    } finally {
+      join.mockRestore()
+    }
+    expect(mirror.replay('ses')).toBe(
+      JSON.stringify({
+        model: 'gpt-5.5',
+        ...fields,
+        input: [user('first'), user('second'), user('third')],
+        stream: true,
+      }),
+    )
+  })
+
+  test.each([
+    ['-0', '0'],
+    ['1e400', 'null'],
+  ])(
+    'raw frames distinguish %s from %s even when JSON.stringify does not',
+    (before, after) => {
+      const mirror = new FrameMirror(true)
+      mirror.send(
+        'ses',
+        `{"type":"response.create","input":[],"extension":${before}}`,
+      )
+      complete(mirror, 'ses', 'r1')
+      expect(mirror.replay('ses')).toBe(
+        `{"extension":${after},"input":[],"stream":true}`,
+      )
+      mirror.send(
+        'ses',
+        `{"type":"response.create","previous_response_id":"r1","input":[],"extension":${after}}`,
+      )
+      complete(mirror, 'ses', 'r2')
+      expect(mirror.replay('ses')).toBeUndefined()
+    },
+  )
 
   test.each([
     ['missing instructions', { instructions: undefined }],
@@ -684,6 +812,7 @@ describe('OpenCode 2 frame mirror', () => {
     const baseline = new FrameMirror()
     let instructions: string | undefined
     const legacy = {
+      registryShape: 2,
       setEnabled: baseline.setEnabled.bind(baseline),
       receive: baseline.receive.bind(baseline),
       replay: baseline.replay.bind(baseline),
@@ -725,7 +854,7 @@ describe('OpenCode 2 frame mirror', () => {
         tracked.push(capture),
       )
       expect(
-        tracked.map(({ bodyText }) => JSON.parse(bodyText).instructions),
+        tracked.map(({ body }) => JSON.parse(body.text()).instructions),
         'The upgraded mirror must not publish a warm replay for changed instructions',
       ).toEqual([])
 

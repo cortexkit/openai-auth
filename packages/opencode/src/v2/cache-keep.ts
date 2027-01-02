@@ -32,7 +32,10 @@
 // waits a bounded time for a warm in flight to end.
 
 import { resolve } from 'node:path'
-import type { CacheKeepLogger } from '@cortexkit/common-auth/cachekeep'
+import type {
+  CacheKeepBodySource,
+  CacheKeepLogger,
+} from '@cortexkit/common-auth/cachekeep'
 import {
   type Attempt,
   DEFAULT_MAX_RECORDS,
@@ -53,6 +56,7 @@ import {
   type OpenAICacheKeepManager,
   type OpenAICacheKeepMeta,
   type OpenAiVault,
+  readModelFromBody,
   shouldCaptureSessionCache,
   VaultBillingAttempt,
   type VaultBillingWarming,
@@ -161,12 +165,14 @@ export interface CacheKeepManagerSetup {
   joinTimeoutMs?: number
 }
 
-export interface CacheKeepBody {
-  bodyText: string
+export type CacheKeepBody = (
+  | { bodyText: string }
+  | { body: CacheKeepBodySource }
+) & {
   modelHint?: string
 }
 
-export interface CacheKeepReplay extends CacheKeepBody {
+export type CacheKeepReplay = CacheKeepBody & {
   url: string
   headers: Headers
 }
@@ -235,7 +241,7 @@ type Entry = {
 // load more than once, so the registry lives on a process-wide symbol.
 const registryKey = Symbol.for('@cortexkit/openai-auth/opencode2-cache-keep')
 // Bump when a new bundle cannot reuse a previous bundle's manager or state.
-const registryShape = 3
+const registryShape = 4
 const processState = globalThis as typeof globalThis & {
   [registryKey]?: Map<string, Entry>
 }
@@ -301,13 +307,8 @@ function createEntry(
       if (!receipt.credentialId || !hasVaultRoutingAccessor()) return undefined
       const sessionId = target.meta.routingSessionId
       if (!sessionId) return undefined
-      let model: unknown
-      try {
-        model = JSON.parse(body).model
-      } catch {
-        return undefined
-      }
-      if (typeof model !== 'string') return undefined
+      const model = target.meta.modelHint ?? readModelFromBody(body)
+      if (model === undefined) return undefined
       const route = need()
         .vault.routes()
         .find((route) => route.id === target.accountId)
@@ -589,10 +590,7 @@ export function acquireCacheKeep(
         return
       if (input.kind !== 'primary' && input.kind !== 'generate') return
       if (input.kind !== 'primary') {
-        if (
-          !('bodyText' in request) &&
-          isHostWarm(await request.clone().text())
-        ) {
+        if ('clone' in request && isHostWarm(await request.clone().text())) {
           if (!active()) return
           // The shared manager cannot defer an existing target without resetting
           // its idle and retry counters. Let the host own warming until the next
@@ -618,10 +616,15 @@ export function acquireCacheKeep(
         (location.parentOf !== undefined &&
           (await location.parentOf(input.sessionID)) !== undefined)
       if (isSubagent && !settings.subagents) return
-      const { bodyText, modelHint } =
-        'bodyText' in request
-          ? request
-          : { bodyText: await request.clone().text(), modelHint: undefined }
+      const replay =
+        'clone' in request
+          ? { bodyText: await request.clone().text(), modelHint: undefined }
+          : request
+      const body =
+        'body' in replay ? { body: replay.body } : { bodyText: replay.bodyText }
+      const modelHint =
+        replay.modelHint ??
+        ('bodyText' in replay ? readModelFromBody(replay.bodyText) : undefined)
       if (!active() || !send || !currentPrimary()) return
       reclaim()
       send.session.latest = send.sent
@@ -632,7 +635,7 @@ export function acquireCacheKeep(
         : undefined
       owned.track({
         sessionKey: input.sessionID,
-        bodyText,
+        ...body,
         accountId: input.attempt.accountId,
         isSubagent,
         meta: {

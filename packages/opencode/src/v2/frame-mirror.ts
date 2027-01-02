@@ -1,6 +1,11 @@
 import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import {
+  type CacheKeepBodySource,
+  PackedJsonItems,
+} from '@cortexkit/common-auth/cachekeep'
 import { DEFAULT_MAX_RECORDS } from '@cortexkit/common-auth/opencode2'
 import {
   type AccountPaths,
@@ -17,7 +22,7 @@ const log = createLogger('cachekeep')
 export interface FrameMirrorCapture {
   sessionID: string
   responseID: string
-  bodyText: string
+  body: CacheKeepBodySource
   modelHint?: string
   order?: symbol
 }
@@ -34,11 +39,11 @@ type DoneItem = { index?: number; item?: Fields }
 type Head = {
   responseID: string
   responseIDBytes: number
-  input: unknown[]
-  inputBytes: number
+  input: PackedJsonItems
 }
 type Pending = {
   order?: symbol
+  /** Parsed until the reply ends: writing a full frame out again would delay its send. */
   input: unknown[]
   inputBytes: number
   output: DoneItem[]
@@ -46,9 +51,16 @@ type Pending = {
   responseID?: string
   responseIDBytes: number
 }
+type PackedFields = {
+  packed: PackedJsonItems
+  bytes: number
+  prefixHash: string
+  modelHint?: string
+  hasStream: boolean
+  replayOverhead: number
+}
 type Entry = {
-  fields: Fields
-  fieldsBytes: number
+  fields: PackedFields
   head?: Head
   pending?: Pending
   bytes: number
@@ -58,9 +70,8 @@ function jsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value))
 }
 
-/** Item sums exclude array punctuation, which is derived from the item count. */
-function inputBytes(items: unknown[]): number {
-  return items.reduce<number>((bytes, item) => bytes + jsonBytes(item), 0)
+function itemTexts(items: unknown[]): string[] {
+  return Array.from(items, (item) => JSON.stringify(item) ?? 'null')
 }
 
 function arrayBytes(bytes: number, count: number): number {
@@ -73,13 +84,13 @@ function entryBytes(entry: Entry): number {
   const pending = entry.pending
   return (
     '{"fields":'.length +
-    entry.fieldsBytes +
+    entry.fields.bytes +
     '}'.length +
     (head
       ? ',"head":{"responseID":'.length +
         head.responseIDBytes +
         ',"input":'.length +
-        arrayBytes(head.inputBytes, head.input.length) +
+        arrayBytes(head.input.bytes, head.input.count) +
         '}'.length
       : 0) +
     (pending
@@ -125,6 +136,64 @@ function prefixFields(fields: Fields): Fields {
     prefix.client_metadata = metadata
   }
   return prefix
+}
+
+function preserveNumbers(_key: string, value: unknown): unknown {
+  // A raw frame can spell numbers that JSON.stringify normalizes. Preserve
+  // them for deep comparison, but normalize them in the replay itself.
+  if (Object.is(value, -0)) return JSON.rawJSON('-0')
+  if (value === Infinity) return JSON.rawJSON('1e400')
+  if (value === -Infinity) return JSON.rawJSON('-1e400')
+  return value
+}
+
+function packFields(
+  fields: Fields,
+  fieldsText: string,
+  prefixHash: string,
+  prepared: boolean,
+): PackedFields {
+  const bytes = Buffer.byteLength(fieldsText)
+  const hasStream = 'stream' in fields
+  return {
+    packed: PackedJsonItems.empty.append([
+      prepared ? fieldsText : JSON.stringify(fields, preserveNumbers),
+    ]),
+    bytes,
+    prefixHash,
+    ...(typeof fields.model === 'string' ? { modelHint: fields.model } : {}),
+    hasStream,
+    replayOverhead:
+      bytes +
+      (fieldsText === '{}' ? 0 : 1) +
+      '"input":'.length +
+      (hasStream
+        ? 'true'.length - jsonBytes(fields.stream)
+        : ',"stream":true'.length),
+  }
+}
+
+function replayBody(
+  fields: PackedFields,
+  input: PackedJsonItems,
+): CacheKeepBodySource {
+  return {
+    bytes: fields.replayOverhead + arrayBytes(input.bytes, input.count),
+    text() {
+      // Replacing an existing stream value leaves its key where it was. A
+      // missing stream key follows input, just as when spreading the fields.
+      const envelope = JSON.parse(fields.packed.join()) as Fields
+      if (fields.hasStream) envelope.stream = true
+      const prefix = JSON.stringify(envelope)
+      return (
+        prefix.slice(0, -1) +
+        (prefix === '{}' ? '' : ',') +
+        `"input":[${input.join()}]` +
+        (fields.hasStream ? '' : ',"stream":true') +
+        '}'
+      )
+    },
+  }
 }
 
 function indexedOutput(done: DoneItem[]): Fields[] | undefined {
@@ -230,45 +299,48 @@ export class FrameMirror {
       input: _input,
       ...rawFields
     } = body
-    const input: unknown[] = body.input
-    const fieldsText = matched ? JSON.stringify(rawFields) : undefined
+    const fieldsText = JSON.stringify(rawFields)
     // Shaping can set undefined tool fields. Keep only fields on the wire.
-    const fields: Fields =
-      fieldsText === undefined ? rawFields : JSON.parse(fieldsText)
+    const fields: Fields = matched ? JSON.parse(fieldsText) : rawFields
+    const prefix = prefixFields(fields)
+    const prefixHash = createHash('sha256')
+      .update(JSON.stringify(prefix, matched ? undefined : preserveNumbers))
+      .digest('hex')
     if (
       chained &&
       prior &&
-      !isDeepStrictEqual(prefixFields(fields), prefixFields(prior.fields))
+      prefixHash !== prior.fields.prefixHash &&
+      !isDeepStrictEqual(
+        prefix,
+        prefixFields(JSON.parse(prior.fields.packed.join())),
+      )
     ) {
       this.invalidate(sessionID, 'fields-changed')
       return
     }
-    const wireFieldsBytes =
-      fieldsText === undefined ? undefined : Buffer.byteLength(fieldsText)
+    const input: unknown[] = body.input
     // Remove the fields object, the extra field separators and the input
     // punctuation. The remaining bytes are the sum of the serialized items.
-    const itemsBytes =
-      wireFieldsBytes === undefined
-        ? inputBytes(input)
-        : Buffer.byteLength(frame) -
-          wireFieldsBytes -
-          '"type":"response.create","input":'.length -
-          (fieldsText === '{}' ? 0 : 1) -
-          (chained && head
-            ? ',"previous_response_id":'.length + head.responseIDBytes
-            : 0) -
-          arrayBytes(0, input.length)
+    const inputBytes = matched
+      ? Buffer.byteLength(frame) -
+        Buffer.byteLength(fieldsText) -
+        '"type":"response.create","input":'.length -
+        (fieldsText === '{}' ? 0 : 1) -
+        (chained && head
+          ? ',"previous_response_id":'.length + head.responseIDBytes
+          : 0) -
+        arrayBytes(0, input.length)
+      : input.reduce<number>((bytes, item) => bytes + jsonBytes(item), 0)
     this.keep(sessionID, {
-      fields: chained && prior ? prior.fields : fields,
-      fieldsBytes:
+      fields:
         chained && prior
-          ? prior.fieldsBytes
-          : (wireFieldsBytes ?? jsonBytes(fields)),
+          ? prior.fields
+          : packFields(fields, fieldsText, prefixHash, matched !== undefined),
       ...(chained && head ? { head } : {}),
       pending: {
         ...(order === undefined ? {} : { order }),
         input,
-        inputBytes: itemsBytes,
+        inputBytes,
         output: [],
         outputBytes: 0,
         responseIDBytes: 0,
@@ -347,20 +419,20 @@ export class FrameMirror {
           pending.responseID === response.id
             ? pending.responseIDBytes
             : jsonBytes(response.id),
-        input: [...(entry.head?.input ?? []), ...pending.input, ...output],
-        inputBytes:
-          (entry.head?.inputBytes ?? 0) +
-          pending.inputBytes +
-          inputBytes(output),
+        input: (entry.head?.input ?? PackedJsonItems.empty).append([
+          ...itemTexts(pending.input),
+          ...itemTexts(output),
+        ]),
       }
       const completed = { ...entry, head, pending: undefined }
       if (!this.keep(sessionID, completed)) return
-      const model = entry.fields.model
       track?.({
         sessionID,
         responseID: head.responseID,
-        bodyText: this.body(entry.fields, head),
-        ...(typeof model === 'string' ? { modelHint: model } : {}),
+        body: replayBody(entry.fields, head.input),
+        ...(entry.fields.modelHint === undefined
+          ? {}
+          : { modelHint: entry.fields.modelHint }),
         ...(pending.order === undefined ? {} : { order: pending.order }),
       })
     }
@@ -372,7 +444,7 @@ export class FrameMirror {
     if (!entry?.head) return undefined
     this.entries.delete(sessionID)
     this.entries.set(sessionID, entry)
-    return this.body(entry.fields, entry.head)
+    return replayBody(entry.fields, entry.head.input).text()
   }
 
   forget(sessionID: string): void {
@@ -397,10 +469,6 @@ export class FrameMirror {
         pending: entry.pending !== undefined,
       })),
     }
-  }
-
-  private body(fields: Fields, head: Head): string {
-    return JSON.stringify({ ...fields, input: head.input, stream: true })
   }
 
   private invalidate(sessionID: string, reason: InvalidationReason): void {
@@ -449,7 +517,7 @@ export class FrameMirror {
 
 const registryKey = Symbol.for('@cortexkit/openai-auth/opencode2-frame-mirror')
 // Bump when the retained state or capture rules change across plugin copies.
-const registryShape = 2
+const registryShape = 3
 type RegisteredMirror = FrameMirror & { registryShape: number }
 const processState = globalThis as typeof globalThis & {
   [registryKey]?: Map<string, RegisteredMirror>

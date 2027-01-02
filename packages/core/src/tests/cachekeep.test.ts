@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, mock, test } from 'bun:test'
 import {
   CacheKeepManager,
   createCacheKeepManager,
@@ -101,14 +101,18 @@ for (const hadWarm of [false, true]) {
       return manager.tick()
     }
     try {
+      const bodyText = '{"model":"gpt-5.4","previous_response_id":"prev"}'
+      const text = mock(() => bodyText)
       manager.track({
         sessionKey,
         accountId: 'main',
-        bodyText: '{"model":"gpt-5.4"}',
-        meta: { replayHeaders: {} },
+        body: { bytes: Buffer.byteLength(bodyText), text },
+        meta: { replayHeaders: {}, modelHint: 'gpt-5.4' },
       })
+      expect(text).not.toHaveBeenCalled()
       if (hadWarm) {
         await tick()
+        expect(text).toHaveBeenCalledTimes(1)
         expect(manager.status().targets[0]?.warmCount).toBe(1)
         expect(reports).toEqual([
           { kind: 'cache_touch', at: now, ttl_ms: 'implicit', source: 'warm' },
@@ -118,6 +122,7 @@ for (const hadWarm of [false, true]) {
       const priorActivity = activity.get(sessionKey)
       expect(priorActivity?.lastAcceptedAt).toBe(hadWarm ? now : undefined)
       await tick()
+      expect(text).toHaveBeenCalledTimes(hadWarm ? 2 : 1)
       expect(manager.status().tracked).toBe(0)
       expect(reports).toEqual(
         hadWarm

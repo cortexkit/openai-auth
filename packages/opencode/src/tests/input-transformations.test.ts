@@ -138,7 +138,7 @@ async function opencode2(
 
 type Host = 'opencode1' | 'opencode2'
 
-function keepWarm(frame: string, host: Host, chained = false): void {
+async function keepWarm(frame: string, host: Host, chained = false) {
   const text = sse(frame)
   const adapter = createOpenAICacheKeepAdapter({
     ...(host === 'opencode2' ? { host } : {}),
@@ -147,19 +147,21 @@ function keepWarm(frame: string, host: Host, chained = false): void {
     getMainToken: async () => 'unused',
     refreshFallback: async () => 'unused',
   })
+  const target = {
+    sessionKey: 'warm-test',
+    accountId: 'main',
+    bodyText: chained ? '{"previous_response_id":"resp_previous"}' : '{}',
+    isSubagent: false,
+    warmCount: 0,
+    ttlMs: 300_000,
+    meta: { replayHeaders: {} },
+  }
+  await adapter.buildBody(target)
   expect(
     adapter.readUsage?.({
       text,
       response: reply(text),
-      target: {
-        sessionKey: 'warm-test',
-        accountId: 'main',
-        bodyText: chained ? '{"previous_response_id":"resp_previous"}' : '{}',
-        isSubagent: false,
-        warmCount: 0,
-        ttlMs: 300_000,
-        meta: { replayHeaders: {} },
-      },
+      target,
     }),
   ).toMatchObject({ input_tokens: 42, output_tokens: 100 })
 }

@@ -17,6 +17,7 @@ import {
   type OpenAICacheKeepManagerOptions,
   type OpenAICacheKeepMeta,
   type OpenAiVault,
+  readModelFromBody,
   type SessionActivityStore,
   shouldCaptureSessionCache,
   VaultBillingAttempt,
@@ -183,8 +184,8 @@ export class PiCacheKeep {
     >
   ) {
     if (!receipt.credentialId || !hasVaultRoutingAccessor()) return undefined
-    const model: unknown = JSON.parse(body).model
-    if (typeof model !== 'string') return undefined
+    const model = target.meta.modelHint ?? readModelFromBody(body)
+    if (model === undefined) return undefined
     const route = this.options.vault
       .routes()
       .find(({ id }) => id === target.accountId)

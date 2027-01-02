@@ -10,27 +10,33 @@ export type {
 } from '@cortexkit/common-auth/limits'
 export { createSessionActivityStore }
 
-/** Conservative policy lifetime, not an estimate of the provider's cache tail. */
-export function is30MinCacheSupportedModel(
-  bodyText: string,
-  modelHint?: string,
-): boolean {
+export function readModelFromBody(bodyText: string): string | undefined {
   try {
-    const model =
-      modelHint ?? (JSON.parse(bodyText) as { model?: unknown })?.model
-    if (typeof model !== 'string') return false
-    const match = /^gpt-(\d+)(?:\.(\d+))?(?:-|$)/.exec(model)
-    if (!match) return false
-    const major = Number(match[1])
-    const minor = Number(match[2] ?? 0)
-    return major > 5 || (major === 5 && minor >= 6)
-  } catch {
-    return false
-  }
+    const model = (JSON.parse(bodyText) as { model?: unknown })?.model
+    if (typeof model === 'string') return model
+  } catch {}
+  return undefined
+}
+
+/** Use the conservative policy rather than an observed provider cache lifetime. */
+export function is30MinCacheSupportedModel(model: string | undefined): boolean {
+  if (model === undefined) return false
+  const match = /^gpt-(\d+)(?:\.(\d+))?(?:-|$)/.exec(model)
+  if (!match) return false
+  const major = Number(match[1])
+  const minor = Number(match[2] ?? 0)
+  return major > 5 || (major === 5 && minor >= 6)
 }
 
 export function ttlForModel(bodyText: string, defaultTtlMs = 300_000): number {
-  return is30MinCacheSupportedModel(bodyText) ? 1_800_000 : defaultTtlMs
+  return ttlForModelHint(readModelFromBody(bodyText), defaultTtlMs)
+}
+
+export function ttlForModelHint(
+  model: string | undefined,
+  defaultTtlMs = 300_000,
+): number {
+  return is30MinCacheSupportedModel(model) ? 1_800_000 : defaultTtlMs
 }
 
 export interface SessionDispatch {

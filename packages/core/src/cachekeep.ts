@@ -42,9 +42,9 @@ import {
 import { normalizeQuotaHeaders } from './quota-normalize'
 import {
   is30MinCacheSupportedModel,
+  readModelFromBody,
   recordSessionCompletion,
   type SessionDispatch,
-  ttlForModel,
 } from './session-cache-activity'
 import {
   reportSessionCacheWarmed,
@@ -55,7 +55,6 @@ import {
   redactCredentialError,
   redactCredentialResponse,
 } from './util/credential-redaction'
-import { isRecord } from './util/record'
 import type { OpenAiVault } from './vault'
 
 export {
@@ -73,7 +72,7 @@ export {
 export interface OpenAICacheKeepMeta {
   /** Captured request headers; only cache identity and Lite can be replayed. */
   replayHeaders: Record<string, string>
-  /** The model in the captured body, if the request shaper already read it. */
+  /** The model in the captured body, without rebuilding the conversation. */
   modelHint?: string
   /** The ChatGPT account header sent by the captured request, if any. */
   chatgptAccountId?: string
@@ -155,8 +154,8 @@ export function openaiCacheKeepProfile(input: {
   isSubagent: boolean
   meta?: Pick<OpenAICacheKeepMeta, 'modelHint'>
 }): CacheKeepProfile | undefined {
-  if (!is30MinCacheSupportedModel(input.bodyText, input.meta?.modelHint))
-    return undefined
+  const model = input.meta?.modelHint ?? readModelFromBody(input.bodyText)
+  if (!is30MinCacheSupportedModel(model)) return undefined
   if (!input.isSubagent) return { ttlMs: THIRTY_MIN_CACHE_TTL_MS }
   return {
     ttlMs: THIRTY_MIN_CACHE_TTL_MS,
@@ -169,14 +168,17 @@ export function openaiCacheKeepProfile(input: {
 // HTTP replay
 // ---------------------------------------------------------------------------
 
-export function buildKeepwarmBody(bodyText: string): string {
-  const parsed = JSON.parse(bodyText)
-  const clone = parsed as Record<string, unknown>
+function prepareKeepwarmBody(bodyText: string): Record<string, unknown> {
+  const clone = JSON.parse(bodyText) as Record<string, unknown>
   clone.store = false
   delete clone.max_output_tokens
   delete clone.max_tokens
   delete clone.max_completion_tokens
-  return JSON.stringify(orderCodexBody(clone))
+  return orderCodexBody(clone)
+}
+
+export function buildKeepwarmBody(bodyText: string): string {
+  return JSON.stringify(prepareKeepwarmBody(bodyText))
 }
 
 const KEEPWARM_REPLAY_HEADERS = new Set([
@@ -488,11 +490,35 @@ export function createOpenAICacheKeepAdapter(
   const log = options.logger
   const activeAccount = options.activeAccount
   const observedReplies = new WeakMap<Response, KeepwarmReply>()
+  // The manager uses the same view for buildBody, send and readUsage. Keep
+  // only diagnostic fields from that parse, not a second copy of the input.
+  const built = new WeakMap<
+    CacheKeepTargetView<OpenAICacheKeepMeta>,
+    {
+      chained: boolean
+      shape: Record<string, unknown>
+    }
+  >()
   return {
     plan: sessionCacheKeepPlan,
     onWarmed: reportSessionCacheWarmed,
     onWarmStopped: reportSessionCacheWarmStopped,
-    buildBody: (target) => buildKeepwarmBody(target.bodyText),
+    buildBody(target) {
+      const body = prepareKeepwarmBody(target.bodyText)
+      built.set(target, {
+        chained: 'previous_response_id' in body,
+        shape: {
+          warmBodyKeys: Object.keys(body),
+          stream: body.stream,
+          max_output_tokens: body.max_output_tokens,
+          store: body.store,
+          has_stream_options: 'stream_options' in body,
+          has_max_tokens: 'max_tokens' in body,
+          model: body.model,
+        },
+      })
+      return JSON.stringify(body)
+    },
 
     async send({ target, body, signal }) {
       const url = target.meta.url ?? options.codexResponsesUrl
@@ -553,11 +579,10 @@ export function createOpenAICacheKeepAdapter(
               sessionId: target.meta.routingSessionId ?? target.sessionKey,
               accountKey,
               dispatchedAt: (options.now ?? Date.now)(),
-              ttlMs: ttlForModel(target.bodyText, target.ttlMs),
+              ttlMs: target.ttlMs,
             }
           : undefined
 
-        let warmBodyShape: Record<string, unknown> | undefined
         const billing =
           vaultAttempt && options.observeBillingSend
             ? options.observeBillingSend(
@@ -567,20 +592,6 @@ export function createOpenAICacheKeepAdapter(
                 ++physicalAttempt,
               )
             : undefined
-        try {
-          const parsed = JSON.parse(body) as Record<string, unknown>
-          warmBodyShape = {
-            warmBodyKeys: Object.keys(parsed),
-            stream: parsed.stream,
-            max_output_tokens: parsed.max_output_tokens,
-            store: parsed.store,
-            has_stream_options: 'stream_options' in parsed,
-            has_max_tokens: 'max_tokens' in parsed,
-            model: parsed.model,
-          }
-        } catch {
-          // Diagnostic logging must never block the warm.
-        }
         try {
           // Matching the account does not mean the foreground sent a header.
           // Preserve that omission even when the fresh token names the account.
@@ -595,7 +606,7 @@ export function createOpenAICacheKeepAdapter(
             signal,
           })
           log?.debug('cachekeep warm request', {
-            ...warmBodyShape,
+            ...built.get(target)?.shape,
             headerKeys: [...new Headers(request.headers).keys()],
             hasChatGptAccountId: headerIdentity !== undefined,
           })
@@ -731,20 +742,13 @@ export function createOpenAICacheKeepAdapter(
       }
       if (reply.transformedResponse) {
         dropTarget?.(target.sessionKey, 'provider transformed input')
-        let chained: boolean | undefined
-        try {
-          const request: unknown = JSON.parse(target.bodyText)
-          if (isRecord(request)) chained = 'previous_response_id' in request
-        } catch {
-          // A non-JSON capture cannot establish whether the request chained.
-        }
         logInputTransformations(
           reply.transformedResponse,
           'http',
           options.host ?? 'opencode1',
           {
             warm: true,
-            chained,
+            chained: built.get(target)?.chained,
           },
         )
       }

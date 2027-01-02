@@ -301,13 +301,16 @@ interface PrepareCodexRequestOptions {
  */
 export function prepareCodexRequest(
   input: PrepareCodexRequestOptions & { init: RequestInit | undefined },
-): { init: RequestInit | undefined } {
+): { init: RequestInit | undefined; modelHint?: string } {
   const body = input.metadata ? parseJsonObject(input.init?.body) : undefined
   const prepared = prepareCodexRequestBody({ ...input, body })
   return {
     init: prepared
       ? { ...input.init, body: JSON.stringify(prepared) }
       : input.init,
+    ...(typeof prepared?.model === 'string'
+      ? { modelHint: prepared.model }
+      : {}),
   }
 }
 

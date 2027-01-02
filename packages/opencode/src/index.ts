@@ -71,6 +71,7 @@ import {
   QuotaManager,
   type RefreshAllQuotaResult,
   type RoutingMode,
+  readModelFromBody,
   recordSessionCompletion,
   redactCredentialError,
   redactCredentialResponse,
@@ -88,7 +89,7 @@ import {
   type TokenResponse,
   TombstoneRefreshError,
   tryRefreshFileLock,
-  ttlForModel,
+  ttlForModelHint,
   vaultModeNoRouteCause,
   vaultModeRefusalText,
   vaultStateDir,
@@ -2769,6 +2770,11 @@ export async function CodexAuthPlugin(
             turnStartedAt: codexMetadata.turnStartedAt,
           }
           const requestInit = prepared.init
+          const modelHint =
+            prepared.modelHint ??
+            (sessionID && typeof requestInit?.body === 'string'
+              ? readModelFromBody(requestInit.body)
+              : undefined)
           if (limitsRequest) {
             const bindingIsActive = () => {
               if (!binding) return true
@@ -2832,7 +2838,7 @@ export async function CodexAuthPlugin(
                   sessionId: sessionID,
                   accountKey: activityKey,
                   dispatchedAt: Date.now(),
-                  ttlMs: ttlForModel(requestInit.body),
+                  ttlMs: ttlForModelHint(modelHint),
                 }
               : undefined
           if (sessionID) sessionAccounts.delete(sessionID)
@@ -2980,6 +2986,7 @@ export async function CodexAuthPlugin(
               isSubagent: keepwarmCapture.isSubagent,
               meta: {
                 replayHeaders: keepwarmCapture.replayHeaders,
+                ...(modelHint === undefined ? {} : { modelHint }),
                 chatgptAccountId,
                 ...(chatgptAccountId === undefined
                   ? {

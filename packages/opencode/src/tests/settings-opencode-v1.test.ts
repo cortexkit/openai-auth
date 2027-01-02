@@ -220,10 +220,13 @@ function context() {
   }
 }
 
-function request(send: Awaited<ReturnType<typeof loader>>) {
+function request(send: Awaited<ReturnType<typeof loader>>, sessionID?: string) {
   return send('https://api.openai.com/v1/responses', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      ...(sessionID === undefined ? {} : { 'session-id': sessionID }),
+    },
     body: JSON.stringify({
       model: 'gpt-5.4',
       input: [{ role: 'user', content: 'hello' }],
@@ -423,18 +426,24 @@ describe('OpenCode 1 preference readers', () => {
     await liveSnapshot.refresh()
     const capture = spyOn(cachekeep, 'buildKeepwarmCapture')
     restores.push(() => capture.mockRestore())
+    const track = spyOn(cachekeep.CacheKeepManager.prototype, 'track')
+    restores.push(() => track.mockRestore())
     const send = await loader(hooks)
     const ctx = context()
     expect(
       configReader.getResolvedSettingsView(null, config).cacheKeep?.enabled,
     ).toBe(true)
-    const response = await request(send)
+    const response = await request(send, 'session-cache-keep')
     expect(response.status).toBe(200)
     expect(configReader.getSettings(config).codexApiEndpoint).toBe(
       'https://entry.invalid/responses',
     )
     expect(urls.at(-1)).toBe('https://entry.invalid/responses')
     expect(capture.mock.calls.at(-1)?.[0].includeSubagents).toBe(true)
+    expect(track.mock.calls.at(-1)?.[0]).toMatchObject({
+      bodyText: expect.any(String),
+      meta: { modelHint: 'gpt-5.4' },
+    })
     await put(target, {
       cache_keep_subagents: false,
       refresh_before_expiry_minutes: 100000,

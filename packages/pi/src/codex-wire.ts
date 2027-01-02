@@ -201,6 +201,7 @@ export function shapePiCacheCapture(
   const shaped = shapePiCodexBody(body, headers, session, false, liteHttp)
   return {
     bodyText: JSON.stringify(shaped),
+    ...(typeof shaped?.model === 'string' ? { modelHint: shaped.model } : {}),
     replayHeaders: keepwarmReplayHeaders(headers),
     identity: sentHeaders.get('chatgpt-account-id') ?? undefined,
   }
