@@ -38,6 +38,6 @@
   },
   "devDependencies": {
     "@cortexkit/claustrum-client": "^0.29.1",
-    "@cortexkit/common-auth": "^0.85.1"
+    "@cortexkit/common-auth": "^0.85.2"
   }
 }
