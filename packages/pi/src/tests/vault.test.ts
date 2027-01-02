@@ -382,7 +382,10 @@ describe('Pi Thalamus placement', () => {
         expect(daemon.lists).toBe(lists)
         allowRefresh.resolve()
         await refreshed.promise
-        expect(daemon.lists).toBe(lists + 1)
+        // The background poll can read the list at the same moment, so only the
+        // mock above shows that both refusals share one refresh.
+        expect(daemon.lists).toBeGreaterThan(lists)
+        expect(refresh).toHaveBeenCalledTimes(1)
         expect(target.routes().map((route) => route.identity)).toEqual([
           'chatgpt-main',
         ])
